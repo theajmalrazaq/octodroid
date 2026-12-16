@@ -20,6 +20,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -56,11 +57,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.ExperimentalTextApi
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,7 +65,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.agentdroid.mobile.R
 import com.agentdroid.mobile.bridge.BridgeForegroundService
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.bridge.ConnectionMode
@@ -81,46 +77,10 @@ private val BgCanvas = Color(0xFF000000)
 private val CardSurface = Color(0x0DFFFFFF)     // 5% white, borderless
 private val CardActive = Color(0x14FFFFFF)      // 8% white when active
 private val InnerCodeBg = Color(0x12FFFFFF)
+private val AccentBlue = Color(0xFFADD0FF)      // App icon blue shade
 private val TextPrimary = Color(0xFFFAFAFA)
 private val TextMuted = Color(0xFFA1A1AA)
 private val TextSubtle = Color(0xFF71717A)
-
-@OptIn(ExperimentalTextApi::class)
-private val GoogleSansFlex = FontFamily(
-    Font(
-        resId = R.font.google_sans_flex,
-        weight = FontWeight.Normal,
-        variationSettings = FontVariation.Settings(FontVariation.weight(400)),
-    ),
-    Font(
-        resId = R.font.google_sans_flex,
-        weight = FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(500)),
-    ),
-    Font(
-        resId = R.font.google_sans_flex,
-        weight = FontWeight.SemiBold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(600)),
-    ),
-    Font(
-        resId = R.font.google_sans_flex,
-        weight = FontWeight.Bold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(700)),
-    ),
-)
-
-private val AppTypography = Typography(
-    displayLarge = TextStyle(fontFamily = GoogleSansFlex),
-    headlineMedium = TextStyle(fontFamily = GoogleSansFlex),
-    titleLarge = TextStyle(fontFamily = GoogleSansFlex),
-    titleMedium = TextStyle(fontFamily = GoogleSansFlex),
-    bodyLarge = TextStyle(fontFamily = GoogleSansFlex),
-    bodyMedium = TextStyle(fontFamily = GoogleSansFlex),
-    bodySmall = TextStyle(fontFamily = GoogleSansFlex),
-    labelLarge = TextStyle(fontFamily = GoogleSansFlex),
-    labelMedium = TextStyle(fontFamily = GoogleSansFlex),
-    labelSmall = TextStyle(fontFamily = GoogleSansFlex),
-)
 
 class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
@@ -146,14 +106,14 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val scheme = darkColorScheme(
-                primary = Color.White,
+                primary = AccentBlue,
                 onPrimary = Color.Black,
                 background = BgCanvas,
                 surface = CardSurface,
                 onBackground = TextPrimary,
                 onSurface = TextPrimary,
             )
-            MaterialTheme(colorScheme = scheme, typography = AppTypography) {
+            MaterialTheme(colorScheme = scheme) {
                 Surface(modifier = Modifier.fillMaxSize(), color = BgCanvas) {
                     OctodroidScreen()
                 }
@@ -199,16 +159,23 @@ fun OctodroidScreen() {
     var ignoringBattery by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
     var copiedMsg by remember(bridge.url, bridge.mode) { mutableStateOf(false) }
 
-    // Animate octopus on open and while online
+    // Black splash screen + animated octopus intro
+    var showSplash by remember { mutableStateOf(true) }
     var introPlaying by remember { mutableStateOf(true) }
-    var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        entered = true
-        delay(1800L)
+        delay(650L)
+        showSplash = false
+        delay(1200L)
         introPlaying = false
     }
+
+    val logoSize by animateDpAsState(
+        targetValue = if (showSplash) 88.dp else 66.dp,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
+        label = "logoSize",
+    )
     val logoScale by animateFloatAsState(
-        targetValue = if (entered) 1f else 0.8f,
+        targetValue = 1f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
         label = "logoScale",
     )
@@ -235,13 +202,13 @@ fun OctodroidScreen() {
 
     val switchColors = SwitchDefaults.colors(
         checkedThumbColor = Color.Black,
-        checkedTrackColor = Color.White,
-        checkedBorderColor = Color.White,
+        checkedTrackColor = AccentBlue,
+        checkedBorderColor = AccentBlue,
         uncheckedThumbColor = Color(0x99FFFFFF),
         uncheckedTrackColor = Color(0x1FFFFFFF),
         uncheckedBorderColor = Color.Transparent,
         disabledCheckedThumbColor = Color(0x66000000),
-        disabledCheckedTrackColor = Color(0x40FFFFFF),
+        disabledCheckedTrackColor = Color(0x40ADD0FF),
         disabledUncheckedThumbColor = Color(0x40FFFFFF),
         disabledUncheckedTrackColor = Color(0x0DFFFFFF),
         disabledUncheckedBorderColor = Color.Transparent,
@@ -252,6 +219,34 @@ fun OctodroidScreen() {
         animationSpec = tween(300),
         label = "dotColor",
     )
+
+    if (showSplash) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgCanvas),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(logoSize)
+                    .scale(logoScale)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(AccentBlue, Color(0xFFFFFFFF)),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                HeaderOctopus(
+                    animate = true,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+        return
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -272,12 +267,11 @@ fun OctodroidScreen() {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(66.dp)
-                        .scale(logoScale)
+                        .size(logoSize)
                         .clip(RoundedCornerShape(18.dp))
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color(0xFFADD0FF), Color(0xFFFFFFFF)),
+                                listOf(AccentBlue, Color(0xFFFFFFFF)),
                             ),
                         ),
                     contentAlignment = Alignment.Center,
@@ -415,7 +409,7 @@ fun OctodroidScreen() {
                         "Clear",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
-                        color = TextMuted,
+                        color = AccentBlue,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { BridgeState.clearLogs() }
@@ -479,7 +473,7 @@ private fun ModeToggleCard(
         label = "cardBg",
     )
     val iconTint by animateColorAsState(
-        targetValue = if (active) TextPrimary else TextMuted,
+        targetValue = if (active) AccentBlue else TextMuted,
         animationSpec = tween(250),
         label = "iconTint",
     )
@@ -577,7 +571,7 @@ private fun ModeToggleCard(
                             onClick = { onCopy(pairCmd) },
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
+                                containerColor = AccentBlue,
                                 contentColor = Color.Black,
                             ),
                             modifier = Modifier.fillMaxWidth().height(40.dp),
@@ -624,7 +618,7 @@ private fun PermissionCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+                Icon(icon, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(18.dp))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
                     Text(description, fontSize = 12.sp, color = TextMuted)
@@ -634,7 +628,7 @@ private fun PermissionCard(
                         onClick = onPrimary,
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
+                            containerColor = AccentBlue,
                             contentColor = Color.Black,
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
@@ -665,7 +659,7 @@ private fun PermissionCard(
                         onClick = onPrimary,
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
+                            containerColor = AccentBlue,
                             contentColor = Color.Black,
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -704,13 +698,14 @@ private fun HeaderOctopus(
         val sz = minOf(size.width, size.height)
         val pad = sz * 0.18f
         val cell = (sz - pad * 2f) / 12f
+        val overlap = 0.75f
         val color = Color(0xFF040404)
 
         fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
             drawRect(
                 color = color,
-                topLeft = Offset(pad + gx * cell, pad + gy * cell),
-                size = Size(gw * cell, gh * cell),
+                topLeft = Offset(pad + gx * cell - overlap, pad + gy * cell - overlap),
+                size = Size(gw * cell + overlap * 2f, gh * cell + overlap * 2f),
             )
         }
 
@@ -719,7 +714,7 @@ private fun HeaderOctopus(
         val waveInnerR = if (animate) (sin(phase.toDouble() + 2.2) * 0.40).toFloat() else 0f
         val waveOuterR = if (animate) (sin(phase.toDouble() + 3.3) * 0.45).toFloat() else 0f
 
-        // Head & body
+        // Head & body (seam-free)
         px(3f, 1f, 5f, 1f)
         px(2f, 2f, 1f, 5f)
         px(8f, 2f, 1f, 5f)
@@ -727,20 +722,19 @@ private fun HeaderOctopus(
         px(3f, 4f, 1f, 2f)
         px(5f, 4f, 1f, 2f)
         px(7f, 4f, 1f, 2f)
-        px(3f, 6f, 5f, 1f)
-        px(3f, 7f, 5f, 1f)
+        px(3f, 6f, 5f, 2f)
 
-        // Animated tentacles
-        px(2f, 8f + waveOuterL * 0.5f, 1f, 2f)
-        px(0f, 10f + waveOuterL, 2f, 1f)
+        // Animated tentacles with overlapping joints so bg never bleeds through
+        px(2f, 7.6f, 1f, 2.8f + waveOuterL)
+        px(0f, 9.6f + waveOuterL, 2.6f, 1f)
 
-        px(4f, 8f + waveInnerL * 0.5f, 1f, 3f)
-        px(3f, 11f + waveInnerL, 1f, 1f)
+        px(4f, 7.6f, 1f, 3.8f + waveInnerL)
+        px(3f, 10.6f + waveInnerL, 1.6f, 1f)
 
-        px(6f, 8f + waveInnerR * 0.5f, 1f, 3f)
-        px(7f, 11f + waveInnerR, 1f, 1f)
+        px(6f, 7.6f, 1f, 3.8f + waveInnerR)
+        px(6.4f, 10.6f + waveInnerR, 1.6f, 1f)
 
-        px(8f, 8f + waveOuterR * 0.5f, 1f, 2f)
-        px(9f, 10f + waveOuterR, 2f, 1f)
+        px(8f, 7.6f, 1f, 2.8f + waveOuterR)
+        px(8.4f, 9.6f + waveOuterR, 2.6f, 1f)
     }
 }

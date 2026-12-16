@@ -326,13 +326,14 @@ class WorkingOverlay(private val context: Context) {
 
             val pad = size * 0.18f
             val cell = (size - pad * 2f) / 12f
+            val overlap = 0.75f // prevent sub-pixel background seams between blocks
 
             fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
                 canvas.drawRect(
-                    pad + gx * cell,
-                    pad + gy * cell,
-                    pad + (gx + gw) * cell,
-                    pad + (gy + gh) * cell,
+                    pad + gx * cell - overlap,
+                    pad + gy * cell - overlap,
+                    pad + (gx + gw) * cell + overlap,
+                    pad + (gy + gh) * cell + overlap,
                     paint,
                 )
             }
@@ -342,7 +343,7 @@ class WorkingOverlay(private val context: Context) {
             val waveInnerR = if (paused) 0f else (sin(phase.toDouble() + 2.2) * 0.40).toFloat()
             val waveOuterR = if (paused) 0f else (sin(phase.toDouble() + 3.3) * 0.45).toFloat()
 
-            // Head & body (rows 1..7)
+            // Head & body (solid, seam-free blocks)
             px(3f, 1f, 5f, 1f)     // top crown
             px(2f, 2f, 1f, 5f)     // left wall
             px(8f, 2f, 1f, 5f)     // right wall
@@ -350,21 +351,20 @@ class WorkingOverlay(private val context: Context) {
             px(3f, 4f, 1f, 2f)     // left cheek
             px(5f, 4f, 1f, 2f)     // nose bridge
             px(7f, 4f, 1f, 2f)     // right cheek
-            px(3f, 6f, 5f, 1f)     // chin
-            px(3f, 7f, 5f, 1f)     // base
+            px(3f, 6f, 5f, 2f)     // chin + base
 
-            // Animated tentacles / hands (4 arms waving independently)
-            px(2f, 8f + waveOuterL * 0.5f, 1f, 2f)
-            px(0f, 10f + waveOuterL, 2f, 1f)
+            // Animated tentacles with overlapping joints so bg never bleeds through
+            px(2f, 7.6f, 1f, 2.8f + waveOuterL)
+            px(0f, 9.6f + waveOuterL, 2.6f, 1f)
 
-            px(4f, 8f + waveInnerL * 0.5f, 1f, 3f)
-            px(3f, 11f + waveInnerL, 1f, 1f)
+            px(4f, 7.6f, 1f, 3.8f + waveInnerL)
+            px(3f, 10.6f + waveInnerL, 1.6f, 1f)
 
-            px(6f, 8f + waveInnerR * 0.5f, 1f, 3f)
-            px(7f, 11f + waveInnerR, 1f, 1f)
+            px(6f, 7.6f, 1f, 3.8f + waveInnerR)
+            px(6.4f, 10.6f + waveInnerR, 1.6f, 1f)
 
-            px(8f, 8f + waveOuterR * 0.5f, 1f, 2f)
-            px(9f, 10f + waveOuterR, 2f, 1f)
+            px(8f, 7.6f, 1f, 2.8f + waveOuterR)
+            px(8.4f, 9.6f + waveOuterR, 2.6f, 1f)
         }
     }
 }
