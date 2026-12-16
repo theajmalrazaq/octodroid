@@ -13,6 +13,7 @@ enum class ConnectionMode(val label: String) {
 
 data class BridgeUiState(
     val running: Boolean = false,
+    val started: Boolean = false,
     val mode: ConnectionMode = ConnectionMode.WIFI,
     val url: String = "",
     val token: String = "",
@@ -28,6 +29,10 @@ object BridgeState {
         _state.update { it.copy(mode = mode) }
     }
 
+    fun setStarted(started: Boolean) {
+        _state.update { it.copy(started = started) }
+    }
+
     fun setRunning(
         running: Boolean,
         url: String = "",
@@ -38,6 +43,7 @@ object BridgeState {
         _state.update {
             it.copy(
                 running = running,
+                started = if (running) it.started else false,
                 mode = mode,
                 url = url,
                 token = token,

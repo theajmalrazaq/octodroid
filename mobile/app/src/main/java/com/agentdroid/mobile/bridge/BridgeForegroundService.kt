@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import com.agentdroid.mobile.kernel.AgentAccessibilityService
 import com.agentdroid.mobile.ui.MainActivity
 
 /**
@@ -155,10 +156,12 @@ class BridgeForegroundService : Service() {
     }
 
     private fun stopAll() {
+        AgentAccessibilityService.instance?.hideWorkingOverlay()
         pinggyTunnel?.stop()
         pinggyTunnel = null
         bridgeServer?.stop()
         bridgeServer = null
+        BridgeState.setStarted(false)
         BridgeState.setRunning(false)
     }
 

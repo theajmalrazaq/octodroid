@@ -228,6 +228,9 @@ class PhoneBridgeServer(
                 method == "GET" && path == "/health" -> {
                     writeJson(output, 200, """{"ok":true,"service":"agentdroid-mobile"}""", keepAlive = keepAlive)
                 }
+                !BridgeState.state.value.started && path != "/unlock" -> {
+                    writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
+                }
                 method == "GET" && path == "/apps" -> {
                     val refresh = rawTarget.contains("refresh=1")
                     val apps = svc.listInstalledApps(forceRefresh = refresh)

@@ -206,8 +206,9 @@ fun OctodroidScreen() {
         }
     }
 
+    val isOnline = bridge.running && bridge.started
     val dotColor by animateColorAsState(
-        targetValue = if (bridge.running) Color(0xFF22C55E) else Color(0xFFEF4444),
+        targetValue = if (isOnline) Color(0xFF22C55E) else Color(0xFFEF4444),
         animationSpec = tween(300),
         label = "dotColor",
     )
@@ -296,7 +297,7 @@ fun OctodroidScreen() {
                                 .background(dotColor),
                         )
                         AnimatedContent(
-                            targetState = if (bridge.running) "Online · ${bridge.mode.label}" else "Offline",
+                            targetState = if (isOnline) "Online · ${bridge.mode.label}" else "Offline",
                             transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
                             label = "statusText",
                         ) { label ->
@@ -412,6 +413,7 @@ fun OctodroidScreen() {
                         ModeToggleRow(
                             mode = mode,
                             active = isActive,
+                            started = bridge.started,
                             enabled = serviceConnected,
                             statusNote = if (isActive) bridge.statusNote else "",
                             pairUrl = if (isActive) bridge.url else "",
@@ -430,6 +432,9 @@ fun OctodroidScreen() {
                             },
                             onStartControl = {
                                 AgentAccessibilityService.instance?.startIdleControlOverlay()
+                            },
+                            onStopControl = {
+                                AgentAccessibilityService.instance?.hideWorkingOverlay()
                             },
                         )
                         if (index < ConnectionMode.entries.lastIndex) {
@@ -513,6 +518,7 @@ fun OctodroidScreen() {
 private fun ModeToggleRow(
     mode: ConnectionMode,
     active: Boolean,
+    started: Boolean,
     enabled: Boolean,
     statusNote: String,
     pairUrl: String,
@@ -521,6 +527,7 @@ private fun ModeToggleRow(
     onToggle: (Boolean) -> Unit,
     onCopy: (String) -> Unit,
     onStartControl: () -> Unit,
+    onStopControl: () -> Unit,
 ) {
     val bgColor by animateColorAsState(
         targetValue = if (active) CardActive else Color.Transparent,
@@ -657,22 +664,22 @@ private fun ModeToggleRow(
                         )
                     }
                     Button(
-                        onClick = onStartControl,
+                        onClick = if (started) onStopControl else onStartControl,
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = BtnPrimaryBg,
-                            contentColor = BtnPrimaryText,
+                            containerColor = if (started) Color(0xFFEF4444) else BtnPrimaryBg,
+                            contentColor = if (started) Color.White else BtnPrimaryText,
                         ),
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.PlayArrow,
+                            if (started) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Start",
+                            if (started) "Stop" else "Start",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )

@@ -15,6 +15,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -96,11 +97,17 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     fun startIdleControlOverlay() {
-        overlay.show("Idle · Waiting for task…", autoHideMs = 0L, persistent = true)
+        BridgeState.setStarted(true)
+        overlay.show("Idle · Waiting for task…", autoHideMs = 0L, persistent = true) {
+            BridgeState.setStarted(false)
+        }
     }
 
     override fun showWorkingOverlay(status: String, onStop: () -> Unit) {
-        overlay.show(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L, onSkip = onStop)
+        overlay.show(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L) {
+            BridgeState.setStarted(false)
+            onStop()
+        }
     }
 
     override fun updateWorkingOverlay(status: String) {
@@ -112,6 +119,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override fun hideWorkingOverlay() {
+        BridgeState.setStarted(false)
         overlay.hide()
     }
 
