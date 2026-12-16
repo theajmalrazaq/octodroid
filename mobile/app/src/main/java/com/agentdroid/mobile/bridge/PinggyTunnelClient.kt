@@ -3,6 +3,7 @@ package com.agentdroid.mobile.bridge
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.Executors
@@ -37,8 +38,17 @@ class PinggyTunnelClient(
             try {
                 val jsch = JSch()
                 val s = jsch.getSession("octodroid", host, port).apply {
+                    setPassword("")
                     setConfig("StrictHostKeyChecking", "no")
-                    setConfig("PreferredAuthentications", "none,keyboard-interactive,password")
+                    setConfig("PreferredAuthentications", "password,keyboard-interactive")
+                    userInfo = object : UserInfo {
+                        override fun getPassphrase(): String? = null
+                        override fun getPassword(): String = ""
+                        override fun promptPassword(message: String?): Boolean = true
+                        override fun promptPassphrase(message: String?): Boolean = false
+                        override fun promptYesNo(message: String?): Boolean = true
+                        override fun showMessage(message: String?) {}
+                    }
                     serverAliveInterval = 25_000
                     serverAliveCountMax = 3
                 }
