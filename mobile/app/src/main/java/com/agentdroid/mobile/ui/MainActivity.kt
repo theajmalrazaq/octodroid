@@ -75,7 +75,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 // Ding Dang / Oura Color Palette
-private val BgGradientTop = Color(0xFF00114F)
+private val BgGradientTop = Color(0x38ADD0FF)    // Faded #ADD0FF top glow over black
 private val BgCanvas = Color(0xFF000000)
 private val CardSurface = Color(0xFF111216)     // --surface-card
 private val CardActive = Color(0xFF1A1B22)      // --surface-card-selected
