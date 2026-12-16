@@ -786,13 +786,15 @@ private fun HeaderOctopus(
         val sz = minOf(size.width, size.height)
         val pad = sz * 0.16f
         val cell = (sz - pad * 2f) / 12.5f
+        val xShift = 0.75f
+        val yShift = -0.45f
         val overlap = 0.75f
         val color = Color(0xFF040404)
 
         fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
             drawRect(
                 color = color,
-                topLeft = Offset(pad + gx * cell - overlap, pad + gy * cell - overlap),
+                topLeft = Offset(pad + (gx + xShift) * cell - overlap, pad + (gy + yShift) * cell - overlap),
                 size = Size(gw * cell + overlap * 2f, gh * cell + overlap * 2f),
             )
         }
@@ -800,7 +802,7 @@ private fun HeaderOctopus(
         fun tentacle(gx: Float, gy: Float, gw: Float, gh: Float) {
             drawRect(
                 color = color,
-                topLeft = Offset(pad + gx * cell, pad + gy * cell - overlap),
+                topLeft = Offset(pad + (gx + xShift) * cell, pad + (gy + yShift) * cell - overlap),
                 size = Size(gw * cell, gh * cell + overlap * 2f),
             )
         }

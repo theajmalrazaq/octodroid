@@ -104,7 +104,7 @@ class WorkingOverlay(private val context: Context) {
             val badgeBg = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
-                    Color.rgb(173, 208, 255), // #ADD0FF
+                    Color.rgb(156, 174, 255), // #9CAEFF
                     Color.WHITE,
                 ),
             ).apply {
@@ -326,24 +326,26 @@ class WorkingOverlay(private val context: Context) {
 
             val pad = size * 0.16f
             val cell = (size - pad * 2f) / 12.5f
+            val xShift = 0.75f
+            val yShift = -0.45f
             val overlap = 0.75f // prevent sub-pixel background seams between blocks
 
             fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
                 canvas.drawRect(
-                    pad + gx * cell - overlap,
-                    pad + gy * cell - overlap,
-                    pad + (gx + gw) * cell + overlap,
-                    pad + (gy + gh) * cell + overlap,
+                    pad + (gx + xShift) * cell - overlap,
+                    pad + (gy + yShift) * cell - overlap,
+                    pad + (gx + xShift + gw) * cell + overlap,
+                    pad + (gy + yShift + gh) * cell + overlap,
                     paint,
                 )
             }
 
             fun tentacle(gx: Float, gy: Float, gw: Float, gh: Float) {
                 canvas.drawRect(
-                    pad + gx * cell,
-                    pad + gy * cell - overlap,
-                    pad + (gx + gw) * cell,
-                    pad + (gy + gh) * cell + overlap,
+                    pad + (gx + xShift) * cell,
+                    pad + (gy + yShift) * cell - overlap,
+                    pad + (gx + xShift + gw) * cell,
+                    pad + (gy + yShift + gh) * cell + overlap,
                     paint,
                 )
             }
