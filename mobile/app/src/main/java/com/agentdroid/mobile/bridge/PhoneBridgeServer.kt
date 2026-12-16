@@ -249,11 +249,16 @@ class PhoneBridgeServer(
                         writeJson(output, 400, """{"ok":false,"error":"Missing actions[]"}""")
                         return
                     }
-                    svc.showWorkingOverlay("AgentDroid (Laptop Brain)…")
+                    var userCancelled = false
+                    svc.showWorkingOverlay("AgentDroid is working…") {
+                        userCancelled = true
+                        BridgeState.appendLog("User took control via overlay")
+                    }
                     val outcomes = mutableListOf<ActionOutcome>()
                     try {
                         runBlocking {
                             for (act in req.actions) {
+                                if (userCancelled) break
                                 svc.updateWorkingOverlay("AgentDroid: ${act.type} ${act.selector.take(18)}")
                                 val out = svc.execute(
                                     type = act.type,

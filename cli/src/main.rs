@@ -22,6 +22,7 @@ const CHEATSHEET: &str = r#"AgentDroid Rust CLI (Zero ADB, Zero MCP):
     scroll:<down|up>                     Scroll screen
     scroll_to:<selector>                 Scroll until selector appears
     capture:<regex>                      Extract regex group from screen
+    hitl:<reason>                        Unlock screen & wait for user input (Resume)
     tap:<x>,<y> | tap_pct:<x>,<y>        Coordinate or percentage tap
     back | home | dismiss | hide_keyboard
 "#;
@@ -230,7 +231,7 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
         "back" | "home" | "recents" | "dismiss" | "hide_keyboard" | "wait" => {
             format!("{{\"type\":{}}}", json_escape(&verb))
         }
-        "launch" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any" | "wait_gone" => {
+        "launch" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any" | "wait_gone" | "hitl" | "wait_human" => {
             if arg.is_empty() {
                 return Err(format!("Step '{raw}' requires an argument"));
             }

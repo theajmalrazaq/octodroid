@@ -394,10 +394,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
                 }
             }
+            "hitl", "wait_human" -> {
+                val reason = selector.ifBlank { text }.trim()
+                ok = overlay.awaitHumanInput(reason)
+                if (!ok) err = "Human-in-the-loop cancelled"
+            }
             else -> err = "Unknown action type: $type"
         }
 
-        val skipSettle = type.lowercase() in setOf("wait", "wait_for", "wait_text", "wait_any", "wait_gone", "capture", "scroll_to")
+        val skipSettle = type.lowercase() in setOf("wait", "wait_for", "wait_text", "wait_any", "wait_gone", "hitl", "wait_human", "capture", "scroll_to")
         var settledBy = "skipped"
         val effectiveSettleMs = if (type.equals("launch", ignoreCase = true)) maxOf(settleMs, 2500L) else settleMs
         val settleElapsed = if (ok && !skipSettle) {
@@ -537,50 +542,62 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     private suspend fun dispatchTap(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val done = CompletableDeferred<Boolean>()
-        val accepted = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    done.complete(true)
-                }
+        overlay.setTouchBlocking(false)
+        delay(20L)
+        try {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val done = CompletableDeferred<Boolean>()
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        done.complete(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    done.complete(false)
-                }
-            },
-            null,
-        )
-        if (!accepted) return false
-        return withTimeoutOrNull(1000L) { done.await() } ?: false
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        done.complete(false)
+                    }
+                },
+                null,
+            )
+            if (!accepted) return false
+            return withTimeoutOrNull(1000L) { done.await() } ?: false
+        } finally {
+            overlay.setTouchBlocking(true)
+        }
     }
 
     private suspend fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
-        val path = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val done = CompletableDeferred<Boolean>()
-        val accepted = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    done.complete(true)
-                }
+        overlay.setTouchBlocking(false)
+        delay(20L)
+        try {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val done = CompletableDeferred<Boolean>()
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        done.complete(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    done.complete(false)
-                }
-            },
-            null,
-        )
-        if (!accepted) return false
-        return withTimeoutOrNull(durationMs + 1000L) { done.await() } ?: false
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        done.complete(false)
+                    }
+                },
+                null,
+            )
+            if (!accepted) return false
+            return withTimeoutOrNull(durationMs + 1000L) { done.await() } ?: false
+        } finally {
+            overlay.setTouchBlocking(true)
+        }
     }
 
     private fun getDisplaySize(): Pair<Int, Int> {
