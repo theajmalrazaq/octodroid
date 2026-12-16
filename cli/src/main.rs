@@ -1,7 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
@@ -114,17 +113,37 @@ fn resolve_connection() -> Result<(String, String), String> {
     Ok((url, token))
 }
 
-fn parse_host_port(url: &str) -> Result<(String, String), String> {
-    let stripped = url
-        .trim()
+fn normalize_base_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn try_adb_forward_for_localhost(base_url: &str) -> bool {
+    let without_scheme = base_url
         .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or(url.trim());
-    let (host_port, base_path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, ""),
+        .or_else(|| base_url.strip_prefix("https://"))
+        .unwrap_or(base_url);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p),
+        None => (host_port, "18999"),
     };
-    Ok((host_port.to_string(), base_path.trim_end_matches('/').to_string()))
+    if host != "127.0.0.1" && host != "localhost" {
+        return false;
+    }
+    if port.parse::<u16>().is_err() {
+        return false;
+    }
+    let spec = format!("tcp:{port}");
+    process::Command::new("adb")
+        .args(["forward", &spec, &spec])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn http_request_raw(
@@ -133,48 +152,53 @@ fn http_request_raw(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let (host_port, base_path) = parse_host_port(base_url)?;
-    let full_path = format!("{}{}", base_path, path);
+) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+    let base = normalize_base_url(base_url);
+    let full_url = format!("{base}{path}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(10))
+        .build();
 
-    let mut stream = TcpStream::connect(&host_port)
-        .map_err(|e| format!("Failed to connect to {}: {}", host_port, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let body_bytes = body.unwrap_or("").as_bytes();
-    let req = if body.is_some() {
-        format!(
-            "{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body_bytes.len()
-        )
-    } else {
-        format!(
-            "{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-        )
+    let send_once = || {
+        let mut req = agent
+            .request(method, &full_url)
+            .set("Authorization", &format!("Bearer {token}"));
+        if body.is_some() {
+            req = req.set("Content-Type", "application/json");
+        }
+        if let Some(b) = body {
+            req.send_string(b)
+        } else {
+            req.call()
+        }
     };
 
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    if !body_bytes.is_empty() {
-        stream.write_all(body_bytes).map_err(|e| e.to_string())?;
-    }
-    stream.flush().map_err(|e| e.to_string())?;
+    let resp = match send_once() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_code, r)) => r,
+        Err(ureq::Error::Transport(e)) => {
+            if try_adb_forward_for_localhost(&base) {
+                match send_once() {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(_code, r)) => r,
+                    Err(err) => return Err(format!("Failed to connect to {base}: {err}")),
+                }
+            } else {
+                return Err(format!("Failed to connect to {base}: {e}"));
+            }
+        }
+    };
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed HTTP response".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let resp_bytes = raw[sep + 4..].to_vec();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    Ok((status, head, resp_bytes))
+    let status = resp.status();
+    let sw = resp.header("X-Screen-Width").and_then(|v| v.parse::<u32>().ok());
+    let sh = resp.header("X-Screen-Height").and_then(|v| v.parse::<u32>().ok());
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading response from {base}: {e}"))?;
+    Ok((status, sw, sh, bytes))
 }
 
 fn http_request(
@@ -184,20 +208,8 @@ fn http_request(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let (status, _head, bytes) = http_request_raw(base_url, token, method, path, body)?;
+    let (status, _sw, _sh, bytes) = http_request_raw(base_url, token, method, path, body)?;
     Ok((status, String::from_utf8_lossy(&bytes).to_string()))
-}
-
-fn parse_header_int(head: &str, name: &str) -> Option<u32> {
-    let target = name.to_lowercase();
-    for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().to_lowercase() == target {
-                return v.trim().parse::<u32>().ok();
-            }
-        }
-    }
-    None
 }
 
 pub fn parse_tesseract_tsv(tsv: &str, img_w: u32, img_h: u32, screen_w: u32, screen_h: u32) -> Vec<String> {
@@ -342,13 +354,13 @@ fn run() -> Result<(), String> {
         "screenshot" => {
             let (url, token) = resolve_connection()?;
             let out_path = args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/agentdroid_screen.jpg");
-            let (status, head, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            let (status, sw_opt, sh_opt, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
             if status >= 400 {
                 return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
             }
             fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
-            let sw = parse_header_int(&head, "X-Screen-Width").unwrap_or(1080);
-            let sh = parse_header_int(&head, "X-Screen-Height").unwrap_or(2400);
+            let sw = sw_opt.unwrap_or(1080);
+            let sh = sh_opt.unwrap_or(2400);
             println!(
                 "{{\"ok\":true,\"path\":{},\"screenWidth\":{sw},\"screenHeight\":{sh},\"bytes\":{}}}",
                 json_escape(out_path),
@@ -358,13 +370,13 @@ fn run() -> Result<(), String> {
         "ocr" => {
             let (url, token) = resolve_connection()?;
             let tmp_path = "/tmp/agentdroid_screen.jpg";
-            let (status, head, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            let (status, sw_opt, sh_opt, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
             if status >= 400 {
                 return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
             }
             fs::write(tmp_path, &bytes).map_err(|e| e.to_string())?;
-            let sw = parse_header_int(&head, "X-Screen-Width").unwrap_or(1080);
-            let sh = parse_header_int(&head, "X-Screen-Height").unwrap_or(2400);
+            let sw = sw_opt.unwrap_or(1080);
+            let sh = sh_opt.unwrap_or(2400);
             let img_w = sw.min(720);
             let img_h = ((sh as f64 / sw as f64) * img_w as f64).round() as u32;
 
@@ -455,6 +467,13 @@ mod tests {
         let raw = r#"{"url":"http://192.168.1.7:18888","token":"abc123"}"#;
         assert_eq!(extract_json_field(raw, "url").as_deref(), Some("http://192.168.1.7:18888"));
         assert_eq!(extract_json_field(raw, "token").as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn normalizes_urls() {
+        assert_eq!(normalize_base_url("https://abc.free.pinggy.net/"), "https://abc.free.pinggy.net");
+        assert_eq!(normalize_base_url("http://192.168.1.7:18999/"), "http://192.168.1.7:18999");
+        assert_eq!(normalize_base_url("127.0.0.1:18999"), "http://127.0.0.1:18999");
     }
 
     #[test]

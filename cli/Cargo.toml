@@ -8,6 +8,9 @@ description = "Fast CLI for Octodroid"
 name = "octodroid"
 path = "src/main.rs"
 
+[dependencies]
+ureq = "2"
+
 [profile.release]
 opt-level = 3
 lto = true
