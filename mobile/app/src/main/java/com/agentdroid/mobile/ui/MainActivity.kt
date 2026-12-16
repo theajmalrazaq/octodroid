@@ -59,6 +59,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -335,8 +336,8 @@ fun OctodroidScreen() {
                             if (!serviceConnected) {
                                 PermissionRow(
                                     icon = Icons.Rounded.AccessibilityNew,
-                                    title = "Accessibility service",
-                                    subtitle = "Required to view and tap screens",
+                                    title = "Accessibility",
+                                    subtitle = "View and tap screens",
                                     primaryLabel = "Enable",
                                     onPrimary = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                                     secondaryLabel = "App Info",
@@ -356,8 +357,8 @@ fun OctodroidScreen() {
                             if (!ignoringBattery) {
                                 PermissionRow(
                                     icon = Icons.Rounded.BatteryChargingFull,
-                                    title = "Background activity",
-                                    subtitle = "Keep Octodroid ready without pauses",
+                                    title = "Background",
+                                    subtitle = "Stay active in background",
                                     primaryLabel = "Allow",
                                     onPrimary = {
                                         context.startActivity(
@@ -531,17 +532,17 @@ private fun ModeToggleRow(
         ConnectionMode.WIFI -> Triple(
             Icons.Rounded.Wifi,
             "Wi-Fi",
-            "Connect over your local network",
+            "Local Wi-Fi connection",
         )
         ConnectionMode.PUBLIC -> Triple(
             Icons.Rounded.Public,
             "Public",
-            "Shareable HTTPS link via Pinggy",
+            "Public HTTPS link",
         )
         ConnectionMode.USB -> Triple(
             Icons.Rounded.Usb,
             "USB",
-            "Direct cable connection",
+            "Direct USB cable",
         )
     }
 
@@ -578,8 +579,14 @@ private fun ModeToggleRow(
                     )
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(title, fontWeight = FontWeight.Medium, fontSize = 15.5.sp, color = TextPrimary)
-                    Text(subtitle, fontSize = 13.sp, color = TextMuted)
+                    Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = TextPrimary, maxLines = 1)
+                    Text(
+                        subtitle,
+                        fontSize = 11.5.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             SleekToggle(
@@ -727,8 +734,14 @@ private fun PermissionRow(
                 Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(19.dp))
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, fontSize = 15.sp, fontWeight = FontWeight.Normal, color = TextPrimary)
-                Text(subtitle, fontSize = 12.5.sp, color = TextMuted)
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.Normal, color = TextPrimary, maxLines = 1)
+                Text(
+                    subtitle,
+                    fontSize = 11.5.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         Row(
