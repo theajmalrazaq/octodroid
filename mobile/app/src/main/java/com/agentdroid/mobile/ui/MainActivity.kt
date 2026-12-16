@@ -200,20 +200,6 @@ fun OctodroidScreen() {
         }
     }
 
-    val switchColors = SwitchDefaults.colors(
-        checkedThumbColor = Color.Black,
-        checkedTrackColor = AccentBlue,
-        checkedBorderColor = AccentBlue,
-        uncheckedThumbColor = Color(0x99FFFFFF),
-        uncheckedTrackColor = Color(0x1FFFFFFF),
-        uncheckedBorderColor = Color.Transparent,
-        disabledCheckedThumbColor = Color(0x66000000),
-        disabledCheckedTrackColor = Color(0x40ADD0FF),
-        disabledUncheckedThumbColor = Color(0x40FFFFFF),
-        disabledUncheckedTrackColor = Color(0x0DFFFFFF),
-        disabledUncheckedBorderColor = Color.Transparent,
-    )
-
     val dotColor by animateColorAsState(
         targetValue = if (bridge.running) Color(0xFF22C55E) else Color(0xFFEF4444),
         animationSpec = tween(300),
@@ -363,7 +349,17 @@ fun OctodroidScreen() {
             }
         }
 
-        // 3 Separate Mode Toggle Cards (one active at a time, borderless, smooth animations)
+        // 3 Separate dingdang/Oura-style Toggle Cards (one active at a time, borderless)
+        item {
+            Text(
+                "Connection",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextMuted,
+                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+            )
+        }
+
         items(ConnectionMode.entries, key = { it.name }) { mode ->
             val isActive = bridge.running && bridge.mode == mode
             ModeToggleCard(
@@ -374,7 +370,6 @@ fun OctodroidScreen() {
                 pairUrl = if (isActive) bridge.url else "",
                 pairToken = if (isActive) bridge.token else "",
                 copied = copiedMsg,
-                switchColors = switchColors,
                 onToggle = { turnOn ->
                     if (turnOn) {
                         startBridge(context, mode)
@@ -463,7 +458,6 @@ private fun ModeToggleCard(
     pairUrl: String,
     pairToken: String,
     copied: Boolean,
-    switchColors: SwitchColors,
     onToggle: (Boolean) -> Unit,
     onCopy: (String) -> Unit,
 ) {
@@ -472,8 +466,13 @@ private fun ModeToggleCard(
         animationSpec = tween(250),
         label = "cardBg",
     )
+    val avatarBg by animateColorAsState(
+        targetValue = if (active) AccentBlue.copy(alpha = 0.16f) else Color(0x14FFFFFF),
+        animationSpec = tween(250),
+        label = "avatarBg",
+    )
     val iconTint by animateColorAsState(
-        targetValue = if (active) AccentBlue else TextMuted,
+        targetValue = if (active) AccentBlue else TextPrimary,
         animationSpec = tween(250),
         label = "iconTint",
     )
@@ -497,7 +496,7 @@ private fun ModeToggleCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         color = bgColor,
         modifier = Modifier
             .fillMaxWidth()
@@ -508,32 +507,41 @@ private fun ModeToggleCard(
                 ),
             ),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = enabled) { onToggle(!active) },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(
-                        icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(avatarBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = TextPrimary)
-                        Text(subtitle, fontSize = 12.5.sp, color = TextMuted)
+                        Text(title, fontWeight = FontWeight.Medium, fontSize = 15.5.sp, color = TextPrimary)
+                        Text(subtitle, fontSize = 13.sp, color = TextMuted)
                     }
                 }
-                Switch(
+                SleekToggle(
                     checked = active,
                     enabled = enabled,
-                    colors = switchColors,
                     onCheckedChange = onToggle,
                 )
             }
@@ -544,17 +552,17 @@ private fun ModeToggleCard(
                 exit = fadeOut(tween(150)) + shrinkVertically(),
             ) {
                 Column(
-                    modifier = Modifier.padding(top = 12.dp),
+                    modifier = Modifier.padding(top = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (statusNote.isNotBlank()) {
-                        Text(statusNote, fontSize = 12.sp, color = TextMuted)
+                        Text(statusNote, fontSize = 12.5.sp, color = AccentBlue)
                     }
 
                     if (pairUrl.isNotBlank()) {
                         val pairCmd = "octodroid pair $pairUrl $pairToken"
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             color = InnerCodeBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -569,29 +577,78 @@ private fun ModeToggleCard(
                         }
                         Button(
                             onClick = { onCopy(pairCmd) },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = AccentBlue,
                                 contentColor = Color.Black,
                             ),
-                            modifier = Modifier.fillMaxWidth().height(40.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
                         ) {
                             Icon(
                                 if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                                 contentDescription = null,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(16.dp),
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 if (copied) "Copied to clipboard" else "Copy pair command",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SleekToggle(
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val trackColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color(0x0DFFFFFF)
+            checked -> AccentBlue
+            else -> Color(0x24FFFFFF)
+        },
+        animationSpec = tween(220),
+        label = "trackColor",
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color(0x40FFFFFF)
+            checked -> Color.Black
+            else -> Color.White
+        },
+        animationSpec = tween(220),
+        label = "thumbColor",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 22.dp else 3.dp,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+        label = "thumbOffset",
+    )
+
+    Box(
+        modifier = Modifier
+            .width(48.dp)
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .clickable(enabled = enabled) { onCheckedChange(!checked) },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(thumbColor),
+        )
     }
 }
 
