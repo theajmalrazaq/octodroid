@@ -6,3 +6,4 @@ local.properties
 .DS_Store
 .env
 __pycache__/
+cli/target/

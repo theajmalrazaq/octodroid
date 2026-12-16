@@ -1,25 +1,10 @@
 # AgentDroid
 
-**Zero-ADB, Zero-MCP Android Automation powered by Cloudflare-style Code Mode.**
+**Zero-ADB, Zero-MCP Android Automation with a Native Rust CLI + On-Device Accessibility Kernel.**
 
 AgentDroid splits the runtime cleanly:
-- **On-Device Hands & Eyes (`mobile/`):** A lightweight Kotlin Android app running an in-process `AccessibilityService` kernel, event-driven settle, structural UI diffs, a floating `"AgentDroid is working…"` overlay, and a token-authenticated Wi-Fi server.
-- **Laptop Brain (`bridge/codemode.py`):** Any frontier AI agent on your laptop (Antigravity, Claude Code, Codex, Cursor) writes compact Python snippets against the typed `phone` SDK over Wi-Fi—no USB cable, no ADB, no MCP tool-schema bloat, and no on-phone API keys.
-
----
-
-## Architecture
-
-- **On-Device Kernel (`mobile/.../kernel/`)**:
-  - `AgentAccessibilityService`: In-process UI perception, `ACTION_CLICK`, `ACTION_SET_TEXT`, `dispatchGesture` tap/swipe, `scroll_to`, `capture`, `dismiss`, and smart app-name launching (`launch("Google Maps")`).
-  - `EventDrivenSettler`: `AccessibilityEvent`-driven quiescence settle (replaces fixed polling loops).
-  - `SelectorResolver`: `#idx`, `#res_id`, `id:`, `btn:`, `edit:`, `exact:`, and spatial selectors (`edit:below:Email`, `btn:right-of:Total`) with automatic duplicate-label disambiguation.
-  - `WorkingOverlay`: Non-intrusive `TYPE_ACCESSIBILITY_OVERLAY` status pill while actions run.
-- **Diff Engine (`mobile/.../tokens/`)**:
-  - `ScreenDiffEngine`: Interactive-only, viewport-only structural diffs (`diff (+a ~c -r =u)`) and `truncated: N` markers.
-- **Wi-Fi Bridge (`mobile/.../bridge/` & `bridge/codemode.py`)**:
-  - `PhoneBridgeServer` + `BridgeForegroundService`: Token-authenticated HTTP/JSON server on `:18888` that stays alive in the background.
-  - `bridge/codemode.py`: Zero-dependency Python 3 Code Mode CLI (`pair`, `run`, `sdk`).
+- **On-Device Hands & Eyes (`mobile/`):** A lightweight Kotlin Android app running an in-process `AccessibilityService` kernel, event-driven settle & dynamic waits (`wait_for`, `wait_any`, `wait_gone`), structural UI diffs, a floating `"AgentDroid is working…"` overlay, and a Wi-Fi server.
+- **Native Rust CLI (`cli/` → `agentdroid`):** A zero-dependency native Rust binary on your laptop that any AI agent (Antigravity, Claude Code, Codex, Cursor) invokes directly—no Python, no USB cable, no ADB, no MCP tool-schema bloat.
 
 ---
 
@@ -30,24 +15,26 @@ AgentDroid splits the runtime cleanly:
    - Enable **AgentDroid Action Kernel** in **Settings → Accessibility** *(on Android 13+, tap `⋮ → Allow restricted settings` in App Info first)*.
    - Toggle **Code Mode Wi-Fi Bridge** ON and tap **Copy Laptop Pair Command**.
 
-2. **Pair & Run from Your Laptop**
+2. **Install & Pair the Rust `agentdroid` Binary**
    ```bash
-   python3 bridge/codemode.py pair http://<PHONE_IP>:18888 <TOKEN>
-   python3 bridge/codemode.py run -c "phone.launch('Google Maps'); return phone.dump()"
+   cargo install --path cli
+   agentdroid pair http://<PHONE_IP>:18999 <TOKEN>
    ```
 
-3. **View the `phone` SDK Cheatsheet**
+3. **Drive Your Phone in 1 Batched Call**
    ```bash
-   python3 bridge/codemode.py sdk
+   agentdroid apps
+   agentdroid dump
+   agentdroid do "launch:com.google.android.apps.maps" "wait_for:#search_omnibox_text_box" "click:#search_omnibox_text_box" "fill:#search_omnibox_edit_text=Lahore"
    ```
 
 ---
 
 ## Build & Test
 
-- **Laptop Code Mode tests:**
+- **Rust CLI:**
   ```bash
-  python3 -m unittest bridge/test_codemode.py -v
+  cd cli && cargo test && cargo build --release
   ```
 - **Android APK & unit tests** (JDK 17 + Android SDK 35 + Gradle 8.10+):
   ```bash

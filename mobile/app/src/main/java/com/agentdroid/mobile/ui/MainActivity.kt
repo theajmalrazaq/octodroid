@@ -182,7 +182,7 @@ fun AgentDroidBridgeScreen() {
                         Button(
                             onClick = {
                                 clipboard.setText(
-                                    AnnotatedString("python3 bridge/codemode.py pair ${bridge.url} ${bridge.token}"),
+                                    AnnotatedString("agentdroid pair ${bridge.url} ${bridge.token}"),
                                 )
                                 copiedMsg = true
                             },
