@@ -1,0 +1,2 @@
+-keep class com.agentdroid.mobile.** { *; }
+-keepattributes *Annotation*

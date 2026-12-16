@@ -1,0 +1,22 @@
+AgentDroid
+Copyright 2026 AgentDroid Contributors
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+AgentDroid is an independent open-source project and is NOT affiliated with,
+endorsed by, or sponsored by Google LLC.
+
+================================================================================
+Third-Party Components and Attribution
+================================================================================
+
+1. Google Artemis Accessibility Helper
+   Location: agentdroid/device/artemis/ArtemisAccessibilityHelper.apk
+   Manifest: agentdroid/device/artemis/helper_manifest.json
+   Source:   https://github.com/google/artemis
+   License:  Apache License, Version 2.0
+   Copyright Google LLC.
+   This repository bundles the compiled Artemis Accessibility Helper APK
+   (com.artemis.helper v1.2.0) unmodified for local Android UI hierarchy
+   inspection and action execution. Its integrity is verified at runtime against
+   the SHA-256 digest recorded in helper_manifest.json.

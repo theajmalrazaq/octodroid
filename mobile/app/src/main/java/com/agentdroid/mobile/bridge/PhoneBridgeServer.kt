@@ -1,0 +1,265 @@
+package com.agentdroid.mobile.bridge
+
+import com.agentdroid.mobile.kernel.ActionOutcome
+import com.agentdroid.mobile.kernel.AgentAccessibilityService
+import com.agentdroid.mobile.tokens.ScreenDiffEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.BufferedInputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.SecureRandom
+
+@Serializable
+data class BridgeAction(
+    val type: String,
+    val selector: String = "",
+    val text: String = "",
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val xPct: Float = 0f,
+    val yPct: Float = 0f,
+    val direction: String = "down",
+    val expect: String = "",
+    val pattern: String = "",
+    val ifVisible: String = "",
+)
+
+@Serializable
+data class BridgeActRequest(
+    val actions: List<BridgeAction> = emptyList(),
+)
+
+@Serializable
+data class BridgeDumpResponse(
+    val ok: Boolean,
+    val packageName: String,
+    val formatted: String,
+    val elementCount: Int,
+)
+
+@Serializable
+data class BridgeActResponse(
+    val ok: Boolean,
+    val outcomes: List<ActionOutcome>,
+    val diffText: String,
+)
+
+/**
+ * Lightweight token-authenticated HTTP/JSON server running inside the mobile app
+ * so a laptop AI brain (Claude Code, Antigravity, Cursor, Codex) can drive
+ * AgentAccessibilityService over Wi-Fi with zero ADB.
+ */
+class PhoneBridgeServer(
+    private val port: Int = DEFAULT_PORT,
+) {
+    companion object {
+        const val DEFAULT_PORT = 18888
+
+        fun generateToken(): String {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun getLocalWifiIp(): String {
+            return runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList()
+                    ?.flatMap { it.inetAddresses.toList() }
+                    ?.firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+                    ?.hostAddress
+                    ?: "127.0.0.1"
+            }.getOrDefault("127.0.0.1")
+        }
+    }
+
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val diffEngine = ScreenDiffEngine()
+    private var serverSocket: ServerSocket? = null
+    private var scope: CoroutineScope? = null
+
+    @Volatile
+    var token: String = generateToken()
+        private set
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    fun start(authToken: String = token) {
+        if (isRunning) return
+        token = authToken
+        diffEngine.reset()
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = s
+        isRunning = true
+
+        s.launch {
+            runCatching {
+                val ss = ServerSocket(port)
+                serverSocket = ss
+                while (isRunning && !ss.isClosed) {
+                    val client = ss.accept()
+                    s.launch { handleClient(client) }
+                }
+            }
+            isRunning = false
+        }
+    }
+
+    fun stop() {
+        isRunning = false
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        scope?.cancel()
+        scope = null
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { sock ->
+            sock.soTimeout = 15_000
+            val input = BufferedInputStream(sock.getInputStream())
+            val output = sock.getOutputStream()
+
+            val headerBytes = readUntilHeadersEnd(input) ?: return
+            val headerText = headerBytes.toString(Charsets.UTF_8)
+            val lines = headerText.split("\r\n")
+            val reqLine = lines.firstOrNull()?.split(" ") ?: return
+            if (reqLine.size < 2) return
+            val method = reqLine[0].uppercase()
+            val path = reqLine[1].substringBefore('?')
+
+            val headers = mutableMapOf<String, String>()
+            for (line in lines.drop(1)) {
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                }
+            }
+
+            val auth = headers["authorization"].orEmpty()
+            if (auth != "Bearer $token") {
+                writeJson(output, 401, """{"ok":false,"error":"Unauthorized"}""")
+                return
+            }
+
+            val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 1_048_576) ?: 0
+            val bodyBytes = ByteArray(contentLen)
+            var readTotal = 0
+            while (readTotal < contentLen) {
+                val n = input.read(bodyBytes, readTotal, contentLen - readTotal)
+                if (n <= 0) break
+                readTotal += n
+            }
+            val body = bodyBytes.decodeToString()
+
+            val svc = AgentAccessibilityService.instance
+            if (svc == null) {
+                writeJson(output, 503, """{"ok":false,"error":"Accessibility service not enabled"}""")
+                return
+            }
+
+            when {
+                method == "GET" && path == "/health" -> {
+                    writeJson(output, 200, """{"ok":true,"service":"agentdroid-mobile"}""")
+                }
+                method == "GET" && path == "/dump" -> {
+                    val snap = svc.dumpSnapshot(interactiveOnly = true, viewportOnly = true)
+                    val formatted = diffEngine.formatObservation(snap)
+                    val resp = BridgeDumpResponse(
+                        ok = true,
+                        packageName = snap.packageName,
+                        formatted = formatted,
+                        elementCount = snap.nodes.size,
+                    )
+                    writeJson(output, 200, json.encodeToString(resp))
+                }
+                method == "POST" && path == "/act" -> {
+                    val req = runCatching { json.decodeFromString<BridgeActRequest>(body) }.getOrNull()
+                    if (req == null || req.actions.isEmpty()) {
+                        writeJson(output, 400, """{"ok":false,"error":"Missing actions[]"}""")
+                        return
+                    }
+                    svc.showWorkingOverlay("AgentDroid (Laptop Brain)…")
+                    val outcomes = mutableListOf<ActionOutcome>()
+                    try {
+                        runBlocking {
+                            for (act in req.actions) {
+                                svc.updateWorkingOverlay("AgentDroid: ${act.type} ${act.selector.take(18)}")
+                                val out = svc.execute(
+                                    type = act.type,
+                                    selector = act.selector,
+                                    text = act.text,
+                                    x = act.x,
+                                    y = act.y,
+                                    xPct = act.xPct,
+                                    yPct = act.yPct,
+                                    direction = act.direction,
+                                    expect = act.expect,
+                                    pattern = act.pattern,
+                                    ifVisible = act.ifVisible,
+                                )
+                                outcomes += out
+                                BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
+                                if (!out.ok) break
+                            }
+                        }
+                    } finally {
+                        svc.hideWorkingOverlay()
+                    }
+                    val allOk = outcomes.all { it.ok }
+                    val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
+                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, outcomes, lastDiff)))
+                }
+                else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""")
+            }
+        }
+    }
+
+    private fun readUntilHeadersEnd(input: BufferedInputStream): ByteArray? {
+        val buf = ArrayList<Byte>(512)
+        var state = 0
+        while (buf.size < 16_384) {
+            val b = input.read()
+            if (b < 0) return null
+            buf.add(b.toByte())
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> return buf.toByteArray()
+                b == '\r'.code -> 1
+                else -> 0
+            }
+        }
+        return null
+    }
+
+    private fun writeJson(output: OutputStream, status: Int, payload: String) {
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        val statusText = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            404 -> "Not Found"
+            else -> "Service Unavailable"
+        }
+        val header = "HTTP/1.1 $status $statusText\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(header.toByteArray(Charsets.US_ASCII))
+        output.write(bytes)
+        output.flush()
+    }
+}

@@ -1,0 +1,482 @@
+package com.agentdroid.mobile.kernel
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.agentdroid.mobile.tokens.ScreenDiffEngine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.system.measureTimeMillis
+
+/**
+ * Abstraction over on-device UI perception & action dispatch so the orchestrator
+ * runs identically on-device (AgentAccessibilityService) and in JVM unit tests.
+ */
+interface ScreenController {
+    fun dumpSnapshot(interactiveOnly: Boolean = true, viewportOnly: Boolean = true): ScreenSnapshot
+    suspend fun execute(
+        type: String,
+        selector: String = "",
+        text: String = "",
+        x: Float = 0f,
+        y: Float = 0f,
+        xPct: Float = 0f,
+        yPct: Float = 0f,
+        direction: String = "down",
+        expect: String = "",
+        pattern: String = "",
+        ifVisible: String = "",
+        settleMs: Long = 1200L,
+    ): ActionOutcome
+    fun launchPackage(packageName: String): Boolean
+    fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
+    fun updateWorkingOverlay(status: String) {}
+    fun hideWorkingOverlay() {}
+}
+
+class AgentAccessibilityService : AccessibilityService(), ScreenController {
+
+    companion object {
+        @Volatile
+        var instance: AgentAccessibilityService? = null
+            private set
+
+        val SYSTEM_DIALOG_DISMISS_TARGETS = listOf(
+            "While using the app",
+            "Only this time",
+            "Allow",
+            "Grant",
+            "Wait",
+            "Close app",
+            "OK",
+            "Dismiss",
+            "Got it",
+            "Not now",
+            "Skip",
+            "Continue",
+            "Accept",
+        )
+    }
+
+    private val settler = EventDrivenSettler()
+    private val diffEngine = ScreenDiffEngine()
+    private val overlay by lazy { WorkingOverlay(this) }
+    private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        overlay.hide()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    override fun showWorkingOverlay(status: String, onStop: () -> Unit) {
+        overlay.show(status, onStop)
+    }
+
+    override fun updateWorkingOverlay(status: String) {
+        overlay.update(status)
+    }
+
+    override fun hideWorkingOverlay() {
+        overlay.hide()
+    }
+
+    override fun onInterrupt() = Unit
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString()
+        val typeName = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WINDOW_CHANGED"
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "CONTENT_CHANGED"
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> "SCROLLED"
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> "CLICKED"
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> "TEXT_CHANGED"
+            else -> "OTHER"
+        }
+        settler.onAccessibilityEvent(pkg, typeName)
+    }
+
+    override fun dumpSnapshot(interactiveOnly: Boolean, viewportOnly: Boolean): ScreenSnapshot {
+        val (w, h) = getDisplaySize()
+        val root = rootInActiveWindow
+            ?: windows?.firstOrNull { it.isActive && it.root != null }?.root
+            ?: return ScreenSnapshot(
+                packageName = "",
+                timestampMs = System.currentTimeMillis(),
+                screenWidth = w,
+                screenHeight = h,
+                nodes = emptyList(),
+            )
+        val pkg = root.packageName?.toString().orEmpty()
+        val collected = mutableListOf<Pair<UiNode, AccessibilityNodeInfo>>()
+        var nextId = 1
+        var truncated = 0
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
+            val label = node.text?.toString().orEmpty().trim()
+            val desc = node.contentDescription?.toString().orEmpty().trim()
+            val resId = node.viewIdResourceName.orEmpty()
+            val cls = node.className?.toString().orEmpty()
+            val interactive = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable || node.isFocused
+            val keepByViewport = !viewportOnly || bounds.isInsideViewport(w, h)
+            val keepByRole = !interactiveOnly || interactive || (label.isNotEmpty() && bounds.height > 0)
+
+            if (keepByViewport && keepByRole && (interactive || label.isNotEmpty() || desc.isNotEmpty())) {
+                if (collected.size < 120) {
+                    val ui = UiNode(
+                        id = nextId++,
+                        cls = cls,
+                        label = label,
+                        desc = desc,
+                        resId = resId,
+                        bounds = bounds,
+                        clickable = node.isClickable,
+                        editable = node.isEditable,
+                        scrollable = node.isScrollable,
+                        checked = if (node.isCheckable) node.isChecked else null,
+                        focused = node.isFocused,
+                    )
+                    collected += ui to node
+                } else {
+                    truncated++
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+
+        walk(root)
+        lastRawNodes = collected
+        return ScreenSnapshot(
+            packageName = pkg,
+            timestampMs = System.currentTimeMillis(),
+            screenWidth = w,
+            screenHeight = h,
+            nodes = collected.map { it.first },
+            truncatedCount = truncated,
+        )
+    }
+
+    override suspend fun execute(
+        type: String,
+        selector: String,
+        text: String,
+        x: Float,
+        y: Float,
+        xPct: Float,
+        yPct: Float,
+        direction: String,
+        expect: String,
+        pattern: String,
+        ifVisible: String,
+        settleMs: Long,
+    ): ActionOutcome {
+        val totalStart = System.currentTimeMillis()
+        var resolveMs = 0L
+        var dispatchMs = 0L
+        var matchedId: Int? = null
+        var ok = false
+        var err: String? = null
+        var captured: String? = null
+
+        val snap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+        val uiNodes = snap.nodes
+
+        // Conditional guard: if_visible only runs when needle is present on screen
+        if (ifVisible.isNotBlank() && SelectorResolver.resolve(ifVisible, uiNodes) == null) {
+            return ActionOutcome(
+                ok = true,
+                action = type,
+                settledBy = "skipped_if_visible",
+                diffText = diffEngine.formatObservation(snap),
+                timings = ActionTimings(0, 0, 0, 0, System.currentTimeMillis() - totalStart),
+            )
+        }
+
+        when (type.lowercase()) {
+            "click" -> {
+                var target: UiNode? = null
+                resolveMs = measureTimeMillis { target = SelectorResolver.resolve(selector, uiNodes) }
+                if (target == null) {
+                    err = "Element not found: $selector"
+                } else {
+                    matchedId = target!!.id
+                    val rawNode = lastRawNodes.firstOrNull { it.first.id == target!!.id }?.second
+                    dispatchMs = measureTimeMillis { ok = clickNodeOrTap(rawNode, target!!) }
+                    if (!ok) err = "Click dispatch failed for $selector"
+                }
+            }
+            "fill" -> {
+                var target: UiNode? = null
+                resolveMs = measureTimeMillis { target = SelectorResolver.resolve(selector, uiNodes) }
+                if (target == null) {
+                    err = "Input element not found: $selector"
+                } else {
+                    matchedId = target!!.id
+                    val rawNode = lastRawNodes.firstOrNull { it.first.id == target!!.id }?.second
+                    dispatchMs = measureTimeMillis {
+                        if (rawNode != null) {
+                            rawNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                            val args = Bundle().apply {
+                                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                            }
+                            ok = rawNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        }
+                    }
+                    if (!ok) err = "ACTION_SET_TEXT failed for $selector"
+                }
+            }
+            "tap" -> {
+                dispatchMs = measureTimeMillis { ok = dispatchTap(x, y) }
+                if (!ok) err = "Gesture tap failed at ($x, $y)"
+            }
+            "tap_pct" -> {
+                val tx = (xPct / 100f) * snap.screenWidth
+                val ty = (yPct / 100f) * snap.screenHeight
+                dispatchMs = measureTimeMillis { ok = dispatchTap(tx, ty) }
+                if (!ok) err = "Gesture tap_pct failed at ($xPct%, $yPct%)"
+            }
+            "scroll" -> {
+                dispatchMs = measureTimeMillis { ok = performScroll(snap.screenWidth, snap.screenHeight, direction) }
+                if (!ok) err = "Scroll gesture failed"
+            }
+            "scroll_to" -> {
+                val targetQuery = selector.ifBlank { text }
+                var found: UiNode? = SelectorResolver.resolve(targetQuery, uiNodes)
+                dispatchMs = measureTimeMillis {
+                    var attempts = 0
+                    while (found == null && attempts < 6) {
+                        attempts++
+                        if (!performScroll(snap.screenWidth, snap.screenHeight, direction)) break
+                        settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
+                        val nextSnap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+                        found = SelectorResolver.resolve(targetQuery, nextSnap.nodes)
+                    }
+                }
+                if (found != null) {
+                    ok = true
+                    matchedId = found!!.id
+                } else {
+                    err = "scroll_to('$targetQuery') not found after scrolling"
+                }
+            }
+            "capture" -> {
+                val haystack = if (selector.isNotBlank()) {
+                    val node = SelectorResolver.resolve(selector, uiNodes)
+                    matchedId = node?.id
+                    listOfNotNull(node?.label, node?.desc).joinToString(" ")
+                } else {
+                    uiNodes.joinToString("\n") { "${it.label} ${it.desc}".trim() }
+                }
+                val regex = runCatching { Regex(pattern) }.getOrNull()
+                val match = regex?.find(haystack)
+                captured = match?.groupValues?.getOrNull(1) ?: match?.value ?: ""
+                ok = captured.isNotEmpty()
+                if (!ok) err = "capture('$pattern') matched nothing"
+            }
+            "dismiss" -> {
+                var dismissedAny = false
+                dispatchMs = measureTimeMillis {
+                    for (candidate in SYSTEM_DIALOG_DISMISS_TARGETS) {
+                        val hit = SelectorResolver.resolve("exact:$candidate", uiNodes)
+                        if (hit != null) {
+                            val rawNode = lastRawNodes.firstOrNull { it.first.id == hit.id }?.second
+                            if (clickNodeOrTap(rawNode, hit)) {
+                                dismissedAny = true
+                                matchedId = hit.id
+                                break
+                            }
+                        }
+                    }
+                }
+                ok = dismissedAny
+                if (!ok) err = "No system dialog found to dismiss"
+            }
+            "hide_keyboard" -> {
+                dispatchMs = measureTimeMillis {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        softKeyboardController.showMode = SHOW_MODE_HIDDEN
+                        ok = true
+                    } else {
+                        ok = performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
+                }
+            }
+            "back" -> dispatchMs = measureTimeMillis { ok = performGlobalAction(GLOBAL_ACTION_BACK) }
+            "home" -> dispatchMs = measureTimeMillis { ok = performGlobalAction(GLOBAL_ACTION_HOME) }
+            "recents" -> dispatchMs = measureTimeMillis { ok = performGlobalAction(GLOBAL_ACTION_RECENTS) }
+            "launch" -> {
+                dispatchMs = measureTimeMillis { ok = launchPackage(selector.ifBlank { text }) }
+                if (!ok) err = "Could not launch package '${selector.ifBlank { text }}'"
+            }
+            "wait" -> {
+                delay(450L)
+                ok = true
+            }
+            else -> err = "Unknown action type: $type"
+        }
+
+        val skipSettle = type.lowercase() in setOf("wait", "capture", "scroll_to")
+        var settledBy = "skipped"
+        val effectiveSettleMs = if (type.equals("launch", ignoreCase = true)) maxOf(settleMs, 2500L) else settleMs
+        val settleElapsed = if (ok && !skipSettle) {
+            measureTimeMillis {
+                settledBy = settler.awaitSettle(quietWindowMs = 150L, maxWaitMs = effectiveSettleMs)
+            }
+        } else 0L
+
+        var diffText = ""
+        val diffMs = measureTimeMillis {
+            val after = dumpSnapshot(interactiveOnly = true, viewportOnly = true)
+            diffText = diffEngine.formatObservation(after)
+            if (ok && expect.isNotBlank() && !diffText.contains(expect, ignoreCase = true)) {
+                val fullText = after.nodes.joinToString(" ") { "${it.label} ${it.desc}" }
+                if (!fullText.contains(expect, ignoreCase = true)) {
+                    ok = false
+                    err = "Expected '$expect' after $type($selector) not found"
+                }
+            }
+        }
+
+        return ActionOutcome(
+            ok = ok,
+            action = type,
+            error = err,
+            matchedNodeId = matchedId,
+            settledBy = settledBy,
+            diffText = diffText,
+            capturedValue = captured,
+            ocrFallbackUsed = false,
+            timings = ActionTimings(
+                resolveMs = resolveMs,
+                dispatchMs = dispatchMs,
+                settleMs = settleElapsed,
+                diffMs = diffMs,
+                totalMs = System.currentTimeMillis() - totalStart,
+            ),
+        )
+    }
+
+    override fun launchPackage(packageName: String): Boolean {
+        val query = packageName.trim()
+        if (query.isEmpty()) return false
+        var intent = packageManager.getLaunchIntentForPackage(query)
+        if (intent == null) {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(launcherIntent, 0)
+            }
+            val match = resolved.firstOrNull {
+                it.loadLabel(packageManager).toString().equals(query, ignoreCase = true)
+            } ?: resolved.firstOrNull {
+                it.loadLabel(packageManager).toString().contains(query, ignoreCase = true)
+            }
+            if (match != null) {
+                intent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+            }
+        }
+        if (intent == null) return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        return true
+    }
+
+    private suspend fun performScroll(screenW: Int, screenH: Int, direction: String): Boolean {
+        val cx = screenW * 0.5f
+        val (sy, ey) = when (direction.lowercase()) {
+            "up" -> screenH * 0.35f to screenH * 0.75f
+            else -> screenH * 0.75f to screenH * 0.35f
+        }
+        return dispatchSwipe(cx, sy, cx, ey, 200L)
+    }
+
+    private suspend fun clickNodeOrTap(raw: AccessibilityNodeInfo?, node: UiNode): Boolean {
+        var cur = raw
+        while (cur != null) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            cur = cur.parent
+        }
+        return dispatchTap(node.bounds.centerX.toFloat(), node.bounds.centerY.toFloat())
+    }
+
+    private suspend fun dispatchTap(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val done = CompletableDeferred<Boolean>()
+        val accepted = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    done.complete(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    done.complete(false)
+                }
+            },
+            null,
+        )
+        if (!accepted) return false
+        return withTimeoutOrNull(1000L) { done.await() } ?: false
+    }
+
+    private suspend fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val done = CompletableDeferred<Boolean>()
+        val accepted = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    done.complete(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    done.complete(false)
+                }
+            },
+            null,
+        )
+        if (!accepted) return false
+        return withTimeoutOrNull(durationMs + 1000L) { done.await() } ?: false
+    }
+
+    private fun getDisplaySize(): Pair<Int, Int> {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+}
