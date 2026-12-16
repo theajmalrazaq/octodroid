@@ -171,57 +171,63 @@ class PhoneBridgeServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 15_000
+            sock.tcpNoDelay = true
+            sock.soTimeout = 60_000
             val input = BufferedInputStream(sock.getInputStream())
             val output = sock.getOutputStream()
 
-            val headerBytes = readUntilHeadersEnd(input) ?: return
-            val headerText = headerBytes.toString(Charsets.UTF_8)
-            val lines = headerText.split("\r\n")
-            val reqLine = lines.firstOrNull()?.split(" ") ?: return
-            if (reqLine.size < 2) return
-            val method = reqLine[0].uppercase()
-            val path = reqLine[1].substringBefore('?')
+            while (isRunning && !sock.isClosed) {
+                val headerBytes = readUntilHeadersEnd(input) ?: break
+                val headerText = headerBytes.toString(Charsets.UTF_8)
+                val lines = headerText.split("\r\n")
+                val reqLine = lines.firstOrNull()?.split(" ") ?: break
+                if (reqLine.size < 2) break
+                val method = reqLine[0].uppercase()
+                val rawTarget = reqLine[1]
+                val path = rawTarget.substringBefore('?')
 
-            val headers = mutableMapOf<String, String>()
-            for (line in lines.drop(1)) {
-                val idx = line.indexOf(':')
-                if (idx > 0) {
-                    headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                val headers = mutableMapOf<String, String>()
+                for (line in lines.drop(1)) {
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                    }
                 }
-            }
 
-            val auth = headers["authorization"].orEmpty()
-            if (auth != "Bearer $token") {
-                writeJson(output, 401, """{"ok":false,"error":"Unauthorized"}""")
-                return
-            }
+                val keepAlive = !headers["connection"].orEmpty().equals("close", ignoreCase = true)
 
-            val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 1_048_576) ?: 0
-            val bodyBytes = ByteArray(contentLen)
-            var readTotal = 0
-            while (readTotal < contentLen) {
-                val n = input.read(bodyBytes, readTotal, contentLen - readTotal)
-                if (n <= 0) break
-                readTotal += n
-            }
-            val body = bodyBytes.decodeToString()
+                val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 1_048_576) ?: 0
+                val bodyBytes = ByteArray(contentLen)
+                var readTotal = 0
+                while (readTotal < contentLen) {
+                    val n = input.read(bodyBytes, readTotal, contentLen - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                val body = bodyBytes.decodeToString()
 
-            val svc = AgentAccessibilityService.instance
-            if (svc == null) {
-                writeJson(output, 503, """{"ok":false,"error":"Accessibility service not enabled"}""")
-                return
-            }
+                val auth = headers["authorization"].orEmpty()
+                if (auth != "Bearer $token") {
+                    writeJson(output, 401, """{"ok":false,"error":"Unauthorized"}""", keepAlive = false)
+                    break
+                }
+
+                val svc = AgentAccessibilityService.instance
+                if (svc == null) {
+                    writeJson(output, 503, """{"ok":false,"error":"Accessibility service not enabled"}""", keepAlive = keepAlive)
+                    if (!keepAlive) break
+                    continue
+                }
 
             when {
                 method == "GET" && path == "/health" -> {
-                    writeJson(output, 200, """{"ok":true,"service":"agentdroid-mobile"}""")
+                    writeJson(output, 200, """{"ok":true,"service":"agentdroid-mobile"}""", keepAlive = keepAlive)
                 }
                 method == "GET" && path == "/apps" -> {
-                    val refresh = reqLine[1].contains("refresh=1")
+                    val refresh = rawTarget.contains("refresh=1")
                     val apps = svc.listInstalledApps(forceRefresh = refresh)
                         .map { (name, pkg) -> BridgeAppEntry(name = name, packageName = pkg) }
-                    writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)))
+                    writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)), keepAlive = keepAlive)
                 }
                 method == "GET" && path == "/dump" -> {
                     val snap = svc.dumpSnapshot(interactiveOnly = true, viewportOnly = true)
@@ -232,26 +238,34 @@ class PhoneBridgeServer(
                         formatted = formatted,
                         elementCount = snap.nodes.size,
                     )
-                    writeJson(output, 200, json.encodeToString(resp))
+                    writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }
                 method == "GET" && path == "/screenshot" -> {
                     val shot = runBlocking { svc.captureLazyScreenshot() }
                     if (shot == null) {
-                        writeJson(output, 503, """{"ok":false,"error":"Screenshot failed or requires Android 11+"}""")
+                        writeJson(output, 503, """{"ok":false,"error":"Screenshot failed or requires Android 11+"}""", keepAlive = keepAlive)
                     } else {
                         val (bytes, w, h) = shot
-                        writeBytes(output, 200, "image/jpeg", bytes, mapOf("X-Screen-Width" to w.toString(), "X-Screen-Height" to h.toString()))
+                        writeBytes(
+                            output,
+                            200,
+                            "image/jpeg",
+                            bytes,
+                            mapOf("X-Screen-Width" to w.toString(), "X-Screen-Height" to h.toString()),
+                            keepAlive = keepAlive,
+                        )
                     }
                 }
                 method == "POST" && path == "/unlock" -> {
                     svc.hideWorkingOverlay()
-                    writeJson(output, 200, """{"ok":true}""")
+                    writeJson(output, 200, """{"ok":true}""", keepAlive = keepAlive)
                 }
                 method == "POST" && path == "/act" -> {
                     val req = runCatching { json.decodeFromString<BridgeActRequest>(body) }.getOrNull()
                     if (req == null || req.actions.isEmpty()) {
-                        writeJson(output, 400, """{"ok":false,"error":"Missing actions[]"}""")
-                        return
+                        writeJson(output, 400, """{"ok":false,"error":"Missing actions[]"}""", keepAlive = keepAlive)
+                        if (!keepAlive) break
+                        continue
                     }
                     var userCancelled = false
                     svc.showWorkingOverlay("Octodroid is working…") {
@@ -283,9 +297,11 @@ class PhoneBridgeServer(
                     }
                     val allOk = outcomes.all { it.ok }
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
-                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, outcomes, lastDiff)))
+                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, outcomes, lastDiff)), keepAlive = keepAlive)
                 }
-                else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""")
+                else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""", keepAlive = keepAlive)
+            }
+            if (!keepAlive) break
             }
         }
     }
@@ -309,8 +325,8 @@ class PhoneBridgeServer(
         return null
     }
 
-    private fun writeJson(output: OutputStream, status: Int, payload: String) {
-        writeBytes(output, status, "application/json; charset=utf-8", payload.toByteArray(Charsets.UTF_8))
+    private fun writeJson(output: OutputStream, status: Int, payload: String, keepAlive: Boolean = true) {
+        writeBytes(output, status, "application/json; charset=utf-8", payload.toByteArray(Charsets.UTF_8), keepAlive = keepAlive)
     }
 
     private fun writeBytes(
@@ -319,6 +335,7 @@ class PhoneBridgeServer(
         contentType: String,
         bytes: ByteArray,
         extraHeaders: Map<String, String> = emptyMap(),
+        keepAlive: Boolean = true,
     ) {
         val statusText = when (status) {
             200 -> "OK"
@@ -328,11 +345,13 @@ class PhoneBridgeServer(
             else -> "Service Unavailable"
         }
         val extra = extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
+        val connHeader = if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100\r\n" else "Connection: close\r\n"
         val header = "HTTP/1.1 $status $statusText\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             extra +
-            "Connection: close\r\n\r\n"
+            connHeader +
+            "\r\n"
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
         output.flush()
