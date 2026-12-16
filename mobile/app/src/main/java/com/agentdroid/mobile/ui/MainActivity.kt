@@ -85,6 +85,7 @@ private val BtnPrimaryText = Color(0xFF0E1014)  // --btn-primary-text
 private val TextPrimary = Color(0xFFF4F1EC)     // --text-primary
 private val TextMuted = Color(0xFF9AA0AC)       // --text-secondary
 private val TextSubtle = Color(0xFF6B7280)      // --text-muted
+private val DividerColor = Color(0x14FFFFFF)    // --border-divider rgba(255,255,255,0.08)
 
 class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
@@ -359,10 +360,10 @@ fun OctodroidScreen() {
             }
         }
 
-        // 3 Separate dingdang/Oura-style Toggle Cards (one active at a time, borderless)
+        // Ding Dang grouped Oura-card for the 3 connection modes
         item {
             Text(
-                "Connection",
+                "Connection mode",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 color = TextMuted,
@@ -370,28 +371,48 @@ fun OctodroidScreen() {
             )
         }
 
-        items(ConnectionMode.entries, key = { it.name }) { mode ->
-            val isActive = bridge.running && bridge.mode == mode
-            ModeToggleCard(
-                mode = mode,
-                active = isActive,
-                enabled = serviceConnected,
-                statusNote = if (isActive) bridge.statusNote else "",
-                pairUrl = if (isActive) bridge.url else "",
-                pairToken = if (isActive) bridge.token else "",
-                copied = copiedMsg,
-                onToggle = { turnOn ->
-                    if (turnOn) {
-                        startBridge(context, mode)
-                    } else {
-                        stopBridge(context)
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = CardSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    ConnectionMode.entries.forEachIndexed { index, mode ->
+                        val isActive = bridge.running && bridge.mode == mode
+                        ModeToggleRow(
+                            mode = mode,
+                            active = isActive,
+                            enabled = serviceConnected,
+                            statusNote = if (isActive) bridge.statusNote else "",
+                            pairUrl = if (isActive) bridge.url else "",
+                            pairToken = if (isActive) bridge.token else "",
+                            copied = copiedMsg,
+                            onToggle = { turnOn ->
+                                if (turnOn) {
+                                    startBridge(context, mode)
+                                } else {
+                                    stopBridge(context)
+                                }
+                            },
+                            onCopy = { cmd ->
+                                clipboard.setText(AnnotatedString(cmd))
+                                copiedMsg = true
+                            },
+                        )
+                        if (index < ConnectionMode.entries.lastIndex) {
+                            HorizontalDivider(color = DividerColor)
+                        }
                     }
-                },
-                onCopy = { cmd ->
-                    clipboard.setText(AnnotatedString(cmd))
-                    copiedMsg = true
-                },
-            )
+                }
+            }
         }
 
         // Activity Section
@@ -460,7 +481,7 @@ fun OctodroidScreen() {
 }
 
 @Composable
-private fun ModeToggleCard(
+private fun ModeToggleRow(
     mode: ConnectionMode,
     active: Boolean,
     enabled: Boolean,
@@ -472,9 +493,9 @@ private fun ModeToggleCard(
     onCopy: (String) -> Unit,
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (active) CardActive else CardSurface,
+        targetValue = if (active) CardActive else Color.Transparent,
         animationSpec = tween(250),
-        label = "cardBg",
+        label = "rowBg",
     )
     val avatarBg by animateColorAsState(
         targetValue = if (active) AccentBlue.copy(alpha = 0.16f) else Color(0x14FFFFFF),
@@ -505,107 +526,99 @@ private fun ModeToggleCard(
         )
     }
 
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = bgColor,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
-            ),
+            .background(bgColor)
+            .padding(horizontal = 18.dp, vertical = 16.dp),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled) { onToggle(!active) },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = enabled) { onToggle(!active) },
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.weight(1f),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.weight(1f),
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(avatarBg),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(avatarBg),
-                        contentAlignment = Alignment.Center,
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, fontWeight = FontWeight.Medium, fontSize = 15.5.sp, color = TextPrimary)
+                    Text(subtitle, fontSize = 13.sp, color = TextMuted)
+                }
+            }
+            SleekToggle(
+                checked = active,
+                enabled = enabled,
+                onCheckedChange = onToggle,
+            )
+        }
+
+        AnimatedVisibility(
+            visible = active && (statusNote.isNotBlank() || pairUrl.isNotBlank()),
+            enter = fadeIn(tween(220)) + expandVertically(),
+            exit = fadeOut(tween(150)) + shrinkVertically(),
+        ) {
+            Column(
+                modifier = Modifier.padding(top = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (statusNote.isNotBlank()) {
+                    Text(statusNote, fontSize = 12.5.sp, color = AccentBlue)
+                }
+
+                if (pairUrl.isNotBlank()) {
+                    val pairCmd = "octodroid pair $pairUrl $pairToken"
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = InnerCodeBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(
-                            icon,
-                            contentDescription = null,
-                            tint = iconTint,
-                            modifier = Modifier.size(19.dp),
+                        Text(
+                            pairCmd,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = TextPrimary,
+                            modifier = Modifier.padding(12.dp),
                         )
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(title, fontWeight = FontWeight.Medium, fontSize = 15.5.sp, color = TextPrimary)
-                        Text(subtitle, fontSize = 13.sp, color = TextMuted)
-                    }
-                }
-                SleekToggle(
-                    checked = active,
-                    enabled = enabled,
-                    onCheckedChange = onToggle,
-                )
-            }
-
-            AnimatedVisibility(
-                visible = active && (statusNote.isNotBlank() || pairUrl.isNotBlank()),
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(150)) + shrinkVertically(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(top = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (statusNote.isNotBlank()) {
-                        Text(statusNote, fontSize = 12.5.sp, color = AccentBlue)
-                    }
-
-                    if (pairUrl.isNotBlank()) {
-                        val pairCmd = "octodroid pair $pairUrl $pairToken"
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = InnerCodeBg,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                pairCmd,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
-                                color = TextPrimary,
-                                modifier = Modifier.padding(12.dp),
-                            )
-                        }
-                        Button(
-                            onClick = { onCopy(pairCmd) },
-                            shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = BtnPrimaryBg,
-                                contentColor = BtnPrimaryText,
-                            ),
-                            modifier = Modifier.fillMaxWidth().height(50.dp),
-                        ) {
-                            Icon(
-                                if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                if (copied) "Copied to clipboard" else "Copy pair command",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                    Button(
+                        onClick = { onCopy(pairCmd) },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BtnPrimaryBg,
+                            contentColor = BtnPrimaryText,
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                    ) {
+                        Icon(
+                            if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (copied) "Copied to clipboard" else "Copy pair command",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
             }
