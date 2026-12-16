@@ -1,3 +1,7 @@
+mod ground;
+mod smart;
+mod ui;
+
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::env;
@@ -17,14 +21,22 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
+  octodroid ui [--json]                 Full accessibility tree with ids, bounds & normalized coords
+  octodroid find [--role btn|edit] [--limit N] <text>
+                                        Rank fuzzy element candidates (no exact selector needed)
+  octodroid ground [--backend som|ui-tars|uground] [--model M] [--click] <intent>
+                                        VLM grounding via OpenAI-compatible endpoint (Ollama/vLLM/etc.)
   octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
-  octodroid do [--fast] [--compact] [--verbose] <step1> [<step2> ...]
+  octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
     fill:<selector>=<text>               Focus + set text
+    smart_click:<text>                   Fuzzy-resolve intent against UI tree, auto-scroll, click
+    smart_fill:<text>=<value>            Fuzzy-resolve input field (edit-first) & fill
+    smart_wait:<text>                    Wait until a fuzzy-matched element appears
     wait_for:<selector>                  Event-driven on-device wait until visible
     wait_any:<a|b|c>                     Wait until any '|' option appears
     wait_gone:<selector>                 Wait until selector disappears
@@ -34,6 +46,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     hitl:<reason>                        Unlock screen & wait for user input (Resume)
     tap:<x>,<y> | tap_pct:<x>,<y>        Coordinate or percentage tap
     back | home | dismiss | hide_keyboard
+  --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
 "#;
 
 fn pair_file_path() -> PathBuf {
@@ -96,7 +109,7 @@ fn extract_json_field(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-fn resolve_connection() -> Result<(String, String), String> {
+pub(crate) fn resolve_connection() -> Result<(String, String), String> {
     let mut url = env::var("AGENTDROID_URL")
         .unwrap_or_default()
         .trim()
@@ -237,7 +250,7 @@ fn http_request_raw_with_agent(
     Ok((status, sw, sh, bytes))
 }
 
-fn http_request_raw(
+pub(crate) fn http_request_raw(
     base_url: &str,
     token: &str,
     method: &str,
@@ -276,7 +289,7 @@ fn direct_http_raw(
     http_request_raw_with_agent(&agent, base_url, token, method, path, body)
 }
 
-fn http_request(
+pub(crate) fn http_request(
     base_url: &str,
     token: &str,
     method: &str,
@@ -668,13 +681,27 @@ fn compact_act_response(raw: &str) -> String {
             .and_then(|e| e.as_str())
             .map(|s| s.to_string());
     }
-    json!({
+    let compact_value = json!({
         "ok": ok,
         "captured": captured,
         "error": first_err,
         "diffText": diff,
-    })
-    .to_string()
+    });
+    let mut obj = compact_value.as_object().cloned().unwrap_or_default();
+    if let Some(candidates) = v
+        .get("diagnostics")
+        .and_then(|d| d.get("candidates"))
+        .filter(|c| c.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+    {
+        obj.insert("candidates".to_string(), candidates.clone());
+    }
+    if let Some(recoveries) = v
+        .get("recoveries")
+        .filter(|r| r.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+    {
+        obj.insert("recoveries".to_string(), recoveries.clone());
+    }
+    Value::Object(obj).to_string()
 }
 
 fn retry_or_error(
@@ -1252,6 +1279,99 @@ fn run() -> Result<(), String> {
                 json_escape(&formatted)
             );
         }
+        "ui" => {
+            let (url, token) = resolve_connection()?;
+            let as_json = args.iter().skip(1).any(|a| a == "--json");
+            let state = ui::fetch_state(&url, &token)?;
+            if as_json {
+                let mut v = serde_json::to_value(&state).map_err(|e| e.to_string())?;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                }
+                println!("{v}");
+            } else {
+                println!("{}", ui::format_ui_state(&state));
+            }
+        }
+        "find" => {
+            let mut role: Option<String> = None;
+            let mut limit = 5usize;
+            let mut query_parts: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--role requires btn|edit|any".to_string())?;
+                        let r = raw.trim().to_lowercase();
+                        role = match r.as_str() {
+                            "any" | "" => None,
+                            "btn" | "button" => Some("btn".to_string()),
+                            "edit" | "input" | "textfield" => Some("edit".to_string()),
+                            other => {
+                                return Err(format!(
+                                    "Unsupported --role '{other}'. Use: btn | edit | any"
+                                ))
+                            }
+                        };
+                    }
+                    "--limit" => {
+                        i += 1;
+                        limit = args
+                            .get(i)
+                            .ok_or_else(|| "--limit requires a number".to_string())?
+                            .parse::<usize>()
+                            .map_err(|_| "--limit expects a number".to_string())?
+                            .clamp(1, 50);
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: octodroid find [--role btn|edit|any] [--limit N] <query>"
+                        );
+                        return Ok(());
+                    }
+                    other => query_parts.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ").trim().to_string();
+            if query.is_empty() {
+                return Err("Usage: octodroid find [--role btn|edit|any] [--limit N] <query>".to_string());
+            }
+            let (url, token) = resolve_connection()?;
+            let state = ui::fetch_state(&url, &token)?;
+            let cands = ui::resolve_ranked(
+                &query,
+                role.as_deref(),
+                &state.nodes,
+                state.screen_width,
+                state.screen_height,
+            );
+            let top_score = cands.first().map(|c| c.score).unwrap_or(0.0);
+            let top_ok = top_score >= ui::DEFAULT_MIN_SCORE;
+            let out = json!({
+                "ok": top_ok,
+                "packageName": state.package_name,
+                "query": query,
+                "role": role,
+                "screenWidth": state.screen_width,
+                "screenHeight": state.screen_height,
+                "nodeCount": state.nodes.len(),
+                "candidates": ui::candidates_json(&cands, limit),
+            });
+            println!("{out}");
+            if !top_ok {
+                return Err(format!(
+                    "No confident match for '{}' (best score {:.2})",
+                    query, top_score
+                ));
+            }
+        }
+        "ground" => {
+            ground::run_ground(&args[1..])?;
+        }
         "unlock" => {
             let (url, token) = resolve_connection()?;
             let (status, body) = http_request(&url, &token, "POST", "/unlock", Some("{}"))?;
@@ -1267,39 +1387,69 @@ fn run() -> Result<(), String> {
             let mut fast_batch = false;
             let mut compact = false;
             let mut verbose = false;
+            let mut recover = false;
             let mut steps = Vec::new();
             for arg in &args[1..] {
                 match arg.as_str() {
                     "--fast" => fast_batch = true,
                     "--compact" => compact = true,
                     "--verbose" => verbose = true,
+                    "--recover" => recover = true,
                     _ => steps.push(arg.clone()),
                 }
             }
             if steps.is_empty() {
                 return Err(
-                    "Usage: octodroid do [--fast] [--compact] [--verbose] <step1> [<step2> ...]"
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]"
                         .to_string(),
                 );
             }
-            let (url, token) = resolve_connection()?;
-            let mut action_jsons = Vec::with_capacity(steps.len());
+            let mut has_smart = false;
             for step in &steps {
-                action_jsons.push(step_to_action_json(step)?);
+                if smart::parse_smart_step(step)?.is_some() {
+                    has_smart = true;
+                }
             }
-            let payload = format!(
-                "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
-                action_jsons.join(",")
-            );
-            let (status, raw_body) = http_request(&url, &token, "POST", "/act", Some(&payload))?;
-            let body = if compact {
-                compact_act_response(&raw_body)
+            let (url, token) = resolve_connection()?;
+            if recover || has_smart {
+                let (ok, response) = smart::execute_custom_do(
+                    &url,
+                    &token,
+                    &steps,
+                    fast_batch,
+                    verbose,
+                    recover,
+                )?;
+                let raw_body = response.to_string();
+                let body = if compact {
+                    compact_act_response(&raw_body)
+                } else {
+                    raw_body
+                };
+                println!("{body}");
+                if !ok {
+                    return Err("Action failed".to_string());
+                }
             } else {
-                raw_body
-            };
-            println!("{body}");
-            if status >= 400 || body.contains("\"ok\":false") {
-                return Err(format!("Action failed (HTTP {status})"));
+                let mut action_jsons = Vec::with_capacity(steps.len());
+                for step in &steps {
+                    action_jsons.push(step_to_action_json(step)?);
+                }
+                let payload = format!(
+                    "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
+                    action_jsons.join(",")
+                );
+                let (status, raw_body) =
+                    http_request(&url, &token, "POST", "/act", Some(&payload))?;
+                let body = if compact {
+                    compact_act_response(&raw_body)
+                } else {
+                    raw_body
+                };
+                println!("{body}");
+                if status >= 400 || body.contains("\"ok\":false") {
+                    return Err(format!("Action failed (HTTP {status})"));
+                }
             }
         }
         other => {

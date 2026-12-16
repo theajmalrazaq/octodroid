@@ -2,6 +2,7 @@ package com.agentdroid.mobile.bridge
 
 import com.agentdroid.mobile.kernel.ActionOutcome
 import com.agentdroid.mobile.kernel.AgentAccessibilityService
+import com.agentdroid.mobile.kernel.UiNode
 import com.agentdroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,16 @@ data class BridgeDumpResponse(
     val packageName: String,
     val formatted: String,
     val elementCount: Int,
+)
+
+@Serializable
+data class BridgeNodesResponse(
+    val ok: Boolean,
+    val packageName: String,
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val nodes: List<UiNode>,
+    val truncatedCount: Int,
 )
 
 @Serializable
@@ -237,8 +248,22 @@ class PhoneBridgeServer(
                         .map { (name, pkg) -> BridgeAppEntry(name = name, packageName = pkg) }
                     writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)), keepAlive = keepAlive)
                 }
+                method == "GET" && path == "/nodes" -> {
+                    val snap = svc.dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+                    val resp = BridgeNodesResponse(
+                        ok = true,
+                        packageName = snap.packageName,
+                        screenWidth = snap.screenWidth,
+                        screenHeight = snap.screenHeight,
+                        nodes = snap.nodes,
+                        truncatedCount = snap.truncatedCount,
+                    )
+                    writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
+                }
                 method == "GET" && path == "/dump" -> {
-                    val snap = svc.dumpSnapshot(interactiveOnly = true, viewportOnly = true)
+                    // Match the snapshot mode used by /act resolution so #id
+                    // selectors printed by /dump stay aligned with execute().
+                    val snap = svc.dumpSnapshot(interactiveOnly = false, viewportOnly = true)
                     val formatted = diffEngine.formatObservation(snap)
                     val resp = BridgeDumpResponse(
                         ok = true,

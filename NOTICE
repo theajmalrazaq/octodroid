@@ -20,3 +20,32 @@ Third-Party Components and Attribution
    (com.artemis.helper v1.2.0) unmodified for local Android UI hierarchy
    inspection and action execution. Its integrity is verified at runtime against
    the SHA-256 digest recorded in helper_manifest.json.
+
+2. UI-TARS
+   Source:   https://github.com/bytedance/UI-TARS
+   License:  Apache License, Version 2.0
+   Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
+   `cli/src/ground.rs` adapts the GROUNDING action prompt format and the
+   coordinate parsing / smart_resize logic from `codes/ui_tars/prompt.py` and
+   `codes/ui_tars/action_parser.py` (Apache-2.0).
+
+3. UGround
+   Source:   https://github.com/OSU-NLP-Group/UGround
+   License:  MIT
+   Copyright (c) 2025 OSU Natural Language Processing.
+   `cli/src/ground.rs` adapts the grounding prompt and 0-1000 normalized
+   coordinate conversion from `grounding/uground_qwen2vl.py` (MIT).
+
+4. AppAgent
+   Source:   https://github.com/mnotgod96/AppAgent
+   License:  MIT
+   Copyright (c) 2023 Jiaxuan Liu.
+   `cli/src/ground.rs` adopts the numbered set-of-mark screenshot overlay
+   concept for the `som` backend (MIT).
+
+5. DroidRun / MobileRun
+   Source:   https://github.com/droidrun/mobilerun
+   License:  MIT
+   Copyright (c) 2025 Niels Schmidt.
+   `cli/src/ui.rs` adopts the structured accessibility tree view and 0-1000
+   normalized coordinate convention for UI state representation (MIT).
