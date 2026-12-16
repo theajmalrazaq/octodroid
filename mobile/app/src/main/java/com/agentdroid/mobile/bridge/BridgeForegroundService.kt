@@ -27,7 +27,7 @@ class BridgeForegroundService : Service() {
     }
 
     private var bridgeServer: PhoneBridgeServer? = null
-    private var boreTunnel: BoreTunnelClient? = null
+    private var pinggyTunnel: PinggyTunnelClient? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -62,9 +62,9 @@ class BridgeForegroundService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
 
-                // Always tear down any previous bore tunnel when switching modes
-                boreTunnel?.stop()
-                boreTunnel = null
+                // Always tear down any previous public tunnel when switching modes
+                pinggyTunnel?.stop()
+                pinggyTunnel = null
 
                 val server = bridgeServer ?: PhoneBridgeServer().also { bridgeServer = it }
                 if (BridgeState.state.value.running && server.boundPort > 0) {
@@ -118,26 +118,26 @@ class BridgeForegroundService : Service() {
                     url = "",
                     token = server.token,
                     mode = ConnectionMode.PUBLIC,
-                    statusNote = "Connecting to bore.pub…",
+                    statusNote = "Connecting to Pinggy…",
                 )
-                val tunnel = BoreTunnelClient(localPort = server.boundPort)
-                boreTunnel = tunnel
+                val tunnel = PinggyTunnelClient(localPort = server.boundPort)
+                pinggyTunnel = tunnel
                 tunnel.start(
                     onReady = { publicUrl ->
-                        if (boreTunnel === tunnel) {
+                        if (pinggyTunnel === tunnel) {
                             BridgeState.setRunning(
                                 running = true,
                                 url = publicUrl,
                                 token = server.token,
                                 mode = ConnectionMode.PUBLIC,
-                                statusNote = "Public link active",
+                                statusNote = "Public link active (60 min free session)",
                             )
                             updateNotification("Public link active")
                             BridgeState.appendLog("Public link ready: $publicUrl")
                         }
                     },
                     onError = { err ->
-                        if (boreTunnel === tunnel) {
+                        if (pinggyTunnel === tunnel) {
                             BridgeState.setRunning(
                                 running = true,
                                 url = "",
@@ -155,8 +155,8 @@ class BridgeForegroundService : Service() {
     }
 
     private fun stopAll() {
-        boreTunnel?.stop()
-        boreTunnel = null
+        pinggyTunnel?.stop()
+        pinggyTunnel = null
         bridgeServer?.stop()
         bridgeServer = null
         BridgeState.setRunning(false)

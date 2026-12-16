@@ -294,7 +294,7 @@ fun OctodroidScreen() {
                             Text(
                                 when (bridge.mode) {
                                     ConnectionMode.WIFI -> "Connect over local Wi-Fi"
-                                    ConnectionMode.PUBLIC -> "Public shareable link via bore.pub"
+                                    ConnectionMode.PUBLIC -> "Public shareable HTTPS link via Pinggy"
                                     ConnectionMode.USB -> "Direct cable connection via USB"
                                 },
                                 fontSize = 13.sp,
