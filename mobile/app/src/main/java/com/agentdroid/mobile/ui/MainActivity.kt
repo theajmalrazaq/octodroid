@@ -238,9 +238,18 @@ fun OctodroidScreen() {
             ShadcnAlert(
                 icon = Icons.Rounded.AccessibilityNew,
                 title = "Accessibility required",
-                description = "Allow Octodroid to view and control your screen.",
+                description = "On Android 13+, open App Info → ⋮ → Allow restricted settings first.",
                 actionLabel = "Enable",
                 onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                secondaryActionLabel = "App Info",
+                onSecondaryClick = {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}"),
+                        ),
+                    )
+                },
             )
         }
 
@@ -499,6 +508,8 @@ private fun ShadcnAlert(
     description: String,
     actionLabel: String,
     onClick: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryClick: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -506,25 +517,60 @@ private fun ShadcnAlert(
         border = BorderStroke(1.dp, BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                Text(description, fontSize = 12.sp, color = TextMuted)
-            }
-            OutlinedButton(
-                onClick = onClick,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, BorderSubtle),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier.height(32.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                    Text(description, fontSize = 12.sp, color = TextMuted)
+                }
+                if (secondaryActionLabel == null) {
+                    OutlinedButton(
+                        onClick = onClick,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+            if (secondaryActionLabel != null && onSecondaryClick != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onSecondaryClick,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f).height(34.dp),
+                    ) {
+                        Text(secondaryActionLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                    Button(
+                        onClick = onClick,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = Color.Black,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f).height(34.dp),
+                    ) {
+                        Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
             }
         }
     }
