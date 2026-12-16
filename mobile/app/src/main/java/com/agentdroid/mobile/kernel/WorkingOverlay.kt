@@ -108,7 +108,8 @@ class WorkingOverlay(private val context: Context) {
                     Color.WHITE,
                 ),
             ).apply {
-                shape = GradientDrawable.OVAL
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
             }
             val pillBg = GradientDrawable().apply {
                 setColor(Color.WHITE)

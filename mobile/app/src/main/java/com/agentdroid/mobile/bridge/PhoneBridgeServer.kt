@@ -262,7 +262,7 @@ class PhoneBridgeServer(
                     runBlocking {
                         for (act in req.actions) {
                             if (userCancelled) break
-                            svc.updateWorkingOverlay("Octodroid: ${act.type} ${act.selector.take(18)}")
+                            svc.updateWorkingOverlay(formatHumanStatus(act))
                             val out = svc.execute(
                                 type = act.type,
                                 selector = act.selector,
@@ -336,5 +336,49 @@ class PhoneBridgeServer(
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
         output.flush()
+    }
+
+    private fun formatHumanStatus(act: BridgeAction): String = when (act.type) {
+        "launch" -> "Opening ${friendlyAppName(act.selector)}…"
+        "open_url" -> "Opening browser…"
+        "click" -> {
+            val label = cleanHumanLabel(act.selector)
+            if (label.isNotEmpty()) "Tapping $label…" else "Tapping button…"
+        }
+        "fill" -> "Typing text…"
+        "wait_for", "wait_any", "wait_gone" -> "Waiting for screen…"
+        "scroll", "scroll_to" -> {
+            val label = cleanHumanLabel(act.selector)
+            if (label.isNotEmpty()) "Finding $label…" else "Scrolling…"
+        }
+        "capture" -> "Reading screen…"
+        "back" -> "Going back…"
+        "home" -> "Going home…"
+        "hide_keyboard" -> "Hiding keyboard…"
+        "hitl" -> "Waiting for your input…"
+        "tap", "tap_pct" -> "Tapping screen…"
+        else -> "Octodroid is working…"
+    }
+
+    private fun friendlyAppName(raw: String): String {
+        val lower = raw.lowercase()
+        return when {
+            "maps" in lower -> "Google Maps"
+            "whatsapp" in lower -> "WhatsApp"
+            "chrome" in lower -> "Chrome"
+            "settings" in lower -> "Settings"
+            "calculator" in lower -> "Calculator"
+            "youtube" in lower -> "YouTube"
+            "." in raw -> raw.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+            else -> raw.ifBlank { "app" }
+        }
+    }
+
+    private fun cleanHumanLabel(selector: String): String {
+        val s = selector.trim()
+        if (s.isEmpty() || s.startsWith("#") || s.startsWith("id:") || "|" in s) return ""
+        val stripped = s.removePrefix("btn:").removePrefix("edit:").removePrefix("exact:")
+        if (stripped.startsWith("#") || ":" in stripped) return ""
+        return stripped.take(24)
     }
 }

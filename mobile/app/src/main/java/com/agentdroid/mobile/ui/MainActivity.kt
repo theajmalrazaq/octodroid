@@ -46,11 +46,14 @@ import com.agentdroid.mobile.bridge.BridgeForegroundService
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.kernel.AgentAccessibilityService
 
-private val CardBg = Color(0x0DFFFFFF)       // 5% white
-private val CardBorder = Color(0x14FFFFFF)   // 8% white
-private val PillBg = Color(0x14FFFFFF)       // 8% white
-private val MutedText = Color(0x8CFFFFFF)    // 55% white
-private val SubtleDivider = Color(0x14FFFFFF)
+// shadcn/ui inspired dark tokens on pure black canvas
+private val BgCanvas = Color(0xFF000000)
+private val CardSurface = Color(0x0DFFFFFF)     // 5% white
+private val InnerCodeBg = Color(0x14FFFFFF)     // 8% white
+private val BorderSubtle = Color(0x1AFFFFFF)    // 10% white
+private val TextPrimary = Color(0xFFFAFAFA)
+private val TextMuted = Color(0xFFA1A1AA)       // zinc-400
+private val TextSubtle = Color(0xFF71717A)      // zinc-500
 
 class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
@@ -77,13 +80,13 @@ class MainActivity : ComponentActivity() {
             val scheme = darkColorScheme(
                 primary = Color.White,
                 onPrimary = Color.Black,
-                background = Color.Black,
-                surface = CardBg,
-                onBackground = Color.White,
-                onSurface = Color.White,
+                background = BgCanvas,
+                surface = CardSurface,
+                onBackground = TextPrimary,
+                onSurface = TextPrimary,
             )
             MaterialTheme(colorScheme = scheme) {
-                Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
+                Surface(modifier = Modifier.fillMaxSize(), color = BgCanvas) {
                     OctodroidScreen()
                 }
             }
@@ -119,23 +122,23 @@ fun OctodroidScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(BgCanvas)
             .systemBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Centered Header
+        // Centered Squircle Header + shadcn Badge
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp, bottom = 6.dp),
+                .padding(top = 12.dp, bottom = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
                     .size(64.dp)
-                    .clip(CircleShape)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(
                         Brush.verticalGradient(
                             listOf(Color(0xFFADD0FF), Color(0xFFFFFFFF)),
@@ -153,42 +156,45 @@ fun OctodroidScreen() {
 
             Surface(
                 shape = CircleShape,
-                color = PillBg,
+                color = CardSurface,
+                border = BorderStroke(1.dp, BorderSubtle),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(7.dp)
                             .clip(CircleShape)
                             .background(if (bridge.running) Color(0xFF22C55E) else Color(0xFFEF4444)),
                     )
                     Text(
                         if (bridge.running) "Online" else "Offline",
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
-                        color = Color.White,
+                        color = TextPrimary,
                     )
                 }
             }
         }
 
         if (!serviceConnected) {
-            ActionBanner(
+            ShadcnAlert(
                 icon = Icons.Rounded.AccessibilityNew,
-                text = "Allow Octodroid to view and control your screen",
+                title = "Accessibility required",
+                description = "Allow Octodroid to view and control your screen.",
                 actionLabel = "Enable",
                 onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
             )
         }
 
         if (!ignoringBattery) {
-            ActionBanner(
+            ShadcnAlert(
                 icon = Icons.Rounded.BatteryChargingFull,
-                text = "Allow background activity so Octodroid stays ready",
+                title = "Background activity",
+                description = "Keep Octodroid ready without battery pauses.",
                 actionLabel = "Allow",
                 onClick = {
                     context.startActivity(
@@ -202,14 +208,14 @@ fun OctodroidScreen() {
             )
         }
 
-        // Control Card
+        // shadcn Card: Bridge Control
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = CardBg,
-            border = BorderStroke(1.dp, CardBorder),
+            shape = RoundedCornerShape(12.dp),
+            color = CardSurface,
+            border = BorderStroke(1.dp, BorderSubtle),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -218,15 +224,17 @@ fun OctodroidScreen() {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(
                             Icons.Rounded.Wifi,
                             contentDescription = null,
-                            tint = if (bridge.running) Color.White else MutedText,
+                            tint = if (bridge.running) TextPrimary else TextMuted,
+                            modifier = Modifier.size(20.dp),
                         )
-                        Column {
-                            Text("Octodroid", fontWeight = FontWeight.Medium, fontSize = 15.sp, color = Color.White)
-                            Text("Connect your computer over Wi-Fi", fontSize = 12.sp, color = MutedText)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Octodroid", fontWeight = FontWeight.Medium, fontSize = 15.sp, color = TextPrimary)
+                            Text("Allow remote control over Wi-Fi", fontSize = 13.sp, color = TextMuted)
                         }
                     }
                     Switch(
@@ -243,78 +251,115 @@ fun OctodroidScreen() {
                 }
 
                 if (bridge.running && bridge.url.isNotBlank()) {
-                    HorizontalDivider(color = SubtleDivider)
-                    Text(
-                        "Run this on your computer to pair",
-                        fontSize = 12.sp,
-                        color = MutedText,
-                    )
-                    Text(
-                        "${bridge.url}\n${bridge.token}",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = Color.White,
-                    )
-                    Button(
-                        onClick = {
-                            clipboard.setText(
-                                AnnotatedString("octodroid pair ${bridge.url} ${bridge.token}"),
+                    HorizontalDivider(color = BorderSubtle)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Pair command",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextMuted,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = InnerCodeBg,
+                            border = BorderStroke(1.dp, BorderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "octodroid pair ${bridge.url} ${bridge.token}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(12.dp),
                             )
-                            copiedMsg = true
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
-                            contentColor = Color.Black,
-                        ),
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (copiedMsg) "Copied" else "Copy Pair Command", fontWeight = FontWeight.Medium)
+                        }
+                        Button(
+                            onClick = {
+                                clipboard.setText(
+                                    AnnotatedString("octodroid pair ${bridge.url} ${bridge.token}"),
+                                )
+                                copiedMsg = true
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color.Black,
+                            ),
+                            modifier = Modifier.fillMaxWidth().height(40.dp),
+                        ) {
+                            Icon(
+                                if (copiedMsg) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (copiedMsg) "Copied to clipboard" else "Copy pair command",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Activity Header
+        // Activity Section
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "Recent Activity (${bridge.logs.size})",
+                "Activity",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
-                color = MutedText,
+                color = TextMuted,
             )
             if (bridge.logs.isNotEmpty()) {
                 TextButton(
                     onClick = { BridgeState.clearLogs() },
-                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-                ) { Text("Clear") }
+                    colors = ButtonDefaults.textButtonColors(contentColor = TextMuted),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) { Text("Clear", fontSize = 12.sp) }
             }
         }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(bridge.logs.reversed()) { line ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = CardBg,
-                    border = BorderStroke(1.dp, CardBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        line,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
+        if (bridge.logs.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CardSurface,
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "No recent actions yet.",
+                    fontSize = 13.sp,
+                    color = TextSubtle,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(bridge.logs.reversed()) { line ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = CardSurface,
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = TextPrimary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        )
+                    }
                 }
             }
         }
@@ -322,29 +367,39 @@ fun OctodroidScreen() {
 }
 
 @Composable
-private fun ActionBanner(
+private fun ShadcnAlert(
     icon: ImageVector,
-    text: String,
+    title: String,
+    description: String,
     actionLabel: String,
     onClick: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = CardBg,
-        border = BorderStroke(1.dp, CardBorder),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-            Text(text, modifier = Modifier.weight(1f), fontSize = 13.sp, color = Color.White)
-            TextButton(
+            Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                Text(description, fontSize = 12.sp, color = TextMuted)
+            }
+            OutlinedButton(
                 onClick = onClick,
-                colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-            ) { Text(actionLabel) }
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.height(32.dp),
+            ) {
+                Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
         }
     }
 }
