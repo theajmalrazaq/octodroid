@@ -104,7 +104,7 @@ class WorkingOverlay(private val context: Context) {
             val badgeBg = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
-                    Color.rgb(156, 174, 255), // #9CAEFF
+                    Color.rgb(173, 208, 255), // #ADD0FF
                     Color.WHITE,
                 ),
             ).apply {
@@ -324,10 +324,10 @@ class WorkingOverlay(private val context: Context) {
             val size = minOf(width, height).toFloat()
             if (size <= 0f) return
 
-            val pad = size * 0.16f
-            val cell = (size - pad * 2f) / 12.5f
-            val xShift = 0.75f
-            val yShift = -0.45f
+            val pad = size * 0.18f
+            val cell = (size - pad * 2f) / 12f
+            val xShift = 0.5f
+            val yShift = -0.25f
             val overlap = 0.75f // prevent sub-pixel background seams between blocks
 
             fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
@@ -365,18 +365,18 @@ class WorkingOverlay(private val context: Context) {
             px(7f, 4f, 1f, 2f)     // right cheek
             px(3f, 6f, 5f, 2f)     // chin + base
 
-            // Animated tentacles: center 2 & 3 are longer so feet never collide during animation
-            tentacle(2f, 7.6f, 1f, 2.6f + waveOuterL)
-            tentacle(0f, 9.4f + waveOuterL, 2.15f, 1f)
+            // Initial Frame 1.svg tentacle proportions
+            tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
+            tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
 
-            tentacle(4f, 7.6f, 1f, 4.8f + waveInnerL)
-            tentacle(3f, 11.4f + waveInnerL, 1.15f, 1f)
+            tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
+            tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
 
-            tentacle(6f, 7.6f, 1f, 4.8f + waveInnerR)
-            tentacle(6.85f, 11.4f + waveInnerR, 1.15f, 1f)
+            tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
+            tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
 
-            tentacle(8f, 7.6f, 1f, 2.6f + waveOuterR)
-            tentacle(8.85f, 9.4f + waveOuterR, 2.15f, 1f)
+            tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
+            tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
         }
     }
 }

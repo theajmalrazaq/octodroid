@@ -80,7 +80,7 @@ private val BgCanvas = Color(0xFF000000)
 private val CardSurface = Color(0xFF111216)     // --surface-card
 private val CardActive = Color(0xFF1A1B22)      // --surface-card-selected
 private val InnerCodeBg = Color(0xFF15161C)     // --surface-input
-private val AccentBlue = Color(0xFF9CAEFF)      // --text-accent-blue
+private val AccentBlue = Color(0xFFADD0FF)      // Initial app icon blue shade
 private val BtnPrimaryBg = Color(0xFFF4F1EC)    // --btn-primary-bg
 private val BtnPrimaryText = Color(0xFF0E1014)  // --btn-primary-text
 private val TextPrimary = Color(0xFFF4F1EC)     // --text-primary
@@ -797,10 +797,10 @@ private fun HeaderOctopus(
 
     Canvas(modifier = modifier) {
         val sz = minOf(size.width, size.height)
-        val pad = sz * 0.16f
-        val cell = (sz - pad * 2f) / 12.5f
-        val xShift = 0.75f
-        val yShift = -0.45f
+        val pad = sz * 0.18f
+        val cell = (sz - pad * 2f) / 12f
+        val xShift = 0.5f
+        val yShift = -0.25f
         val overlap = 0.75f
         val color = Color(0xFF040404)
 
@@ -835,17 +835,17 @@ private fun HeaderOctopus(
         px(7f, 4f, 1f, 2f)
         px(3f, 6f, 5f, 2f)
 
-        // Animated tentacles: center 2 & 3 are longer so feet never collide during animation
-        tentacle(2f, 7.6f, 1f, 2.6f + waveOuterL)
-        tentacle(0f, 9.4f + waveOuterL, 2.15f, 1f)
+        // Initial Frame 1.svg tentacle proportions
+        tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
+        tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
 
-        tentacle(4f, 7.6f, 1f, 4.8f + waveInnerL)
-        tentacle(3f, 11.4f + waveInnerL, 1.15f, 1f)
+        tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
+        tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
 
-        tentacle(6f, 7.6f, 1f, 4.8f + waveInnerR)
-        tentacle(6.85f, 11.4f + waveInnerR, 1.15f, 1f)
+        tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
+        tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
 
-        tentacle(8f, 7.6f, 1f, 2.6f + waveOuterR)
-        tentacle(8.85f, 9.4f + waveOuterR, 2.15f, 1f)
+        tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
+        tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
     }
 }
