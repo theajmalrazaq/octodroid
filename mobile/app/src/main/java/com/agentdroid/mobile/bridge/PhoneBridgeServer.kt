@@ -282,7 +282,8 @@ class PhoneBridgeServer(
                         for ((idx, act) in req.actions.withIndex()) {
                             if (userCancelled) break
                             val isLast = idx == req.actions.lastIndex
-                            val isFast = act.fast || (req.fastBatch && !isLast)
+                            val isFast = act.fast || req.fastBatch
+                            val skipDiff = isFast && !isLast && !req.verbose
                             if (!req.fastBatch || idx == 0 || isLast) {
                                 svc.updateWorkingOverlay(formatHumanStatus(act))
                             }
@@ -298,9 +299,9 @@ class PhoneBridgeServer(
                                 expect = act.expect,
                                 pattern = act.pattern,
                                 ifVisible = act.ifVisible,
-                                settleMs = act.settleMs ?: if (isFast) 90L else 1200L,
-                                quietWindowMs = act.quietWindowMs ?: if (isFast) 25L else 120L,
-                                skipDiff = isFast && !req.verbose,
+                                settleMs = act.settleMs ?: if (isFast) 200L else 1200L,
+                                quietWindowMs = act.quietWindowMs ?: if (isFast) 35L else 120L,
+                                skipDiff = skipDiff,
                             )
                             outcomes += out
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")

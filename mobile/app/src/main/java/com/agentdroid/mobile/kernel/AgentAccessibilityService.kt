@@ -135,6 +135,23 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         settler.onAccessibilityEvent(pkg, typeName)
     }
 
+    private fun activePackageName(): String =
+        rootInActiveWindow?.packageName?.toString()
+            ?: windows?.firstOrNull { it.isActive && it.root != null }
+                ?.root?.packageName?.toString()
+            ?: ""
+
+    private fun emptySnapshot(): ScreenSnapshot {
+        val (w, h) = getDisplaySize()
+        return ScreenSnapshot(
+            packageName = activePackageName(),
+            timestampMs = System.currentTimeMillis(),
+            screenWidth = w,
+            screenHeight = h,
+            nodes = emptyList(),
+        )
+    }
+
     override fun dumpSnapshot(interactiveOnly: Boolean, viewportOnly: Boolean): ScreenSnapshot {
         val (w, h) = getDisplaySize()
         val root = rootInActiveWindow
@@ -256,7 +273,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         val snap = if (needsPreSnapshot) {
             dumpSnapshot(interactiveOnly = false, viewportOnly = true)
         } else {
-            ScreenSnapshot(currentPackageName(), emptyList())
+            emptySnapshot()
         }
         val uiNodes = snap.nodes
 
@@ -390,23 +407,32 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 if (!ok) {
                     err = "Could not launch package '$query'"
                 } else {
+                    var ready = false
                     val deadline = System.currentTimeMillis() + maxOf(settleMs, 3000L)
                     while (System.currentTimeMillis() < deadline) {
-                        val curPkg = currentPackageName()
+                        val curPkg = activePackageName()
                         val pkgReady = if (targetPkg != null) {
                             curPkg.equals(targetPkg, ignoreCase = true)
                         } else {
                             curPkg.isNotBlank() && !curPkg.contains("launcher")
                         }
-                        if (pkgReady && rootInActiveWindow != null) break
+                        if (pkgReady && rootInActiveWindow != null) {
+                            ready = true
+                            break
+                        }
                         settler.awaitSettle(quietWindowMs = 80L, maxWaitMs = 300L)
                     }
-                    settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
+                    if (!ready) {
+                        ok = false
+                        err = "Timed out waiting for '${targetPkg ?: query}' to open"
+                    } else {
+                        settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
+                    }
                 }
             }
             "open_url" -> {
                 val url = selector.ifBlank { text }.trim()
-                val prevPkg = currentPackageName()
+                val prevPkg = activePackageName()
                 dispatchMs = measureTimeMillis {
                     ok = runCatching {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -418,18 +444,27 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 if (!ok) {
                     err = "Could not open URL '$url'"
                 } else {
+                    var ready = false
                     val deadline = System.currentTimeMillis() + maxOf(settleMs, 2500L)
                     while (System.currentTimeMillis() < deadline) {
-                        val curPkg = currentPackageName()
-                        if ((curPkg.isNotBlank() && curPkg != prevPkg) ||
-                            curPkg.contains("chrome", ignoreCase = true) ||
-                            curPkg.contains("browser", ignoreCase = true)
-                        ) {
+                        val curPkg = activePackageName()
+                        val changedApp = curPkg.isNotBlank() && curPkg != prevPkg
+                        if (changedApp && rootInActiveWindow != null) {
+                            ready = true
                             break
                         }
-                        settler.awaitSettle(quietWindowMs = 80L, maxWaitMs = 300L)
+                        val settled = settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
+                        if (prevPkg.contains("chrome", ignoreCase = true) && settled.startsWith("event:")) {
+                            ready = true
+                            break
+                        }
                     }
-                    settler.awaitSettle(quietWindowMs = 120L, maxWaitMs = 500L)
+                    if (!ready) {
+                        ok = false
+                        err = "Timed out waiting for browser to open '$url'"
+                    } else {
+                        settler.awaitSettle(quietWindowMs = 120L, maxWaitMs = 500L)
+                    }
                 }
             }
             "wait" -> {
