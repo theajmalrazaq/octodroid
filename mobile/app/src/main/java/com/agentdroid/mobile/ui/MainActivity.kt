@@ -100,7 +100,6 @@ fun OctodroidScreen() {
     val serviceConnected = AgentAccessibilityService.instance != null
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var ignoringBattery by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
-    var skipGlow by remember { mutableStateOf(false) }
     var copiedMsg by remember { mutableStateOf(false) }
 
     val switchColors = SwitchDefaults.colors(
@@ -239,27 +238,6 @@ fun OctodroidScreen() {
                                 action = if (start) BridgeForegroundService.ACTION_START else BridgeForegroundService.ACTION_STOP
                             }
                             if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
-                        },
-                    )
-                }
-
-                HorizontalDivider(color = SubtleDivider)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text("Minimal Overlay", fontWeight = FontWeight.Medium, fontSize = 14.sp, color = Color.White)
-                        Text("Hide edge glow while working", fontSize = 12.sp, color = MutedText)
-                    }
-                    Switch(
-                        checked = skipGlow,
-                        colors = switchColors,
-                        onCheckedChange = { checked ->
-                            skipGlow = checked
-                            AgentAccessibilityService.instance?.setSkipEdgeGlow(checked)
                         },
                     )
                 }
