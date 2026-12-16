@@ -15,6 +15,7 @@ import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -74,9 +75,13 @@ class PhoneBridgeServer(
 
         fun getLocalWifiIp(): String {
             return runCatching {
-                NetworkInterface.getNetworkInterfaces()?.toList()
-                    ?.flatMap { it.inetAddresses.toList() }
+                val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                val wlan = ifaces.firstOrNull { it.name.startsWith("wlan", ignoreCase = true) && it.isUp }
+                    ?.inetAddresses?.toList()
                     ?.firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+                    ?.hostAddress
+                wlan ?: ifaces.flatMap { it.inetAddresses.toList() }
+                    .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
                     ?.hostAddress
                     ?: "127.0.0.1"
             }.getOrDefault("127.0.0.1")
@@ -96,22 +101,32 @@ class PhoneBridgeServer(
     var isRunning: Boolean = false
         private set
 
-    fun start(authToken: String = token) {
-        if (isRunning) return
+    fun start(authToken: String = token, onReady: ((Boolean, String?) -> Unit)? = null) {
+        if (isRunning) {
+            onReady?.invoke(true, null)
+            return
+        }
         token = authToken
         diffEngine.reset()
         val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = s
-        isRunning = true
 
         s.launch {
             runCatching {
-                val ss = ServerSocket(port)
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
                 serverSocket = ss
+                isRunning = true
+                onReady?.invoke(true, null)
                 while (isRunning && !ss.isClosed) {
                     val client = ss.accept()
                     s.launch { handleClient(client) }
                 }
+            }.onFailure { err ->
+                isRunning = false
+                onReady?.invoke(false, err.message ?: err::class.simpleName)
             }
             isRunning = false
         }

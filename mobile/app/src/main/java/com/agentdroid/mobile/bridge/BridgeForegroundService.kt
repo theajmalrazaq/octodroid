@@ -52,13 +52,22 @@ class BridgeForegroundService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
                 val server = bridgeServer ?: PhoneBridgeServer().also { bridgeServer = it }
-                if (!server.isRunning) server.start()
-                val ip = PhoneBridgeServer.getLocalWifiIp()
-                BridgeState.setRunning(
-                    running = true,
-                    url = "http://$ip:${PhoneBridgeServer.DEFAULT_PORT}",
-                    token = server.token,
-                )
+                server.start { ok, err ->
+                    if (ok) {
+                        val ip = PhoneBridgeServer.getLocalWifiIp()
+                        BridgeState.setRunning(
+                            running = true,
+                            url = "http://$ip:${PhoneBridgeServer.DEFAULT_PORT}",
+                            token = server.token,
+                        )
+                        BridgeState.appendLog("Bridge listening on http://$ip:${PhoneBridgeServer.DEFAULT_PORT}")
+                    } else {
+                        BridgeState.setRunning(running = false)
+                        BridgeState.appendLog("Bridge failed to bind :${PhoneBridgeServer.DEFAULT_PORT}: $err")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
                 return START_STICKY
             }
         }
