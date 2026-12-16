@@ -73,14 +73,18 @@ import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.sin
 
+// Ding Dang / Oura Color Palette
+private val BgGradientTop = Color(0xFF00114F)
 private val BgCanvas = Color(0xFF000000)
-private val CardSurface = Color(0x0DFFFFFF)     // 5% white, borderless
-private val CardActive = Color(0x14FFFFFF)      // 8% white when active
-private val InnerCodeBg = Color(0x12FFFFFF)
-private val AccentBlue = Color(0xFFADD0FF)      // App icon blue shade
-private val TextPrimary = Color(0xFFFAFAFA)
-private val TextMuted = Color(0xFFA1A1AA)
-private val TextSubtle = Color(0xFF71717A)
+private val CardSurface = Color(0xFF111216)     // --surface-card
+private val CardActive = Color(0xFF1A1B22)      // --surface-card-selected
+private val InnerCodeBg = Color(0xFF15161C)     // --surface-input
+private val AccentBlue = Color(0xFF9CAEFF)      // --text-accent-blue
+private val BtnPrimaryBg = Color(0xFFF4F1EC)    // --btn-primary-bg
+private val BtnPrimaryText = Color(0xFF0E1014)  // --btn-primary-text
+private val TextPrimary = Color(0xFFF4F1EC)     // --text-primary
+private val TextMuted = Color(0xFF9AA0AC)       // --text-secondary
+private val TextSubtle = Color(0xFF6B7280)      // --text-muted
 
 class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
@@ -237,7 +241,13 @@ fun OctodroidScreen() {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgCanvas)
+            .background(
+                Brush.verticalGradient(
+                    0.0f to BgGradientTop,
+                    0.35f to BgCanvas,
+                    1.0f to BgCanvas,
+                ),
+            )
             .systemBarsPadding(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -579,10 +589,10 @@ private fun ModeToggleCard(
                             onClick = { onCopy(pairCmd) },
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = AccentBlue,
-                                contentColor = Color.Black,
+                                containerColor = BtnPrimaryBg,
+                                contentColor = BtnPrimaryText,
                             ),
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp),
                         ) {
                             Icon(
                                 if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
@@ -621,8 +631,8 @@ private fun SleekToggle(
     val thumbColor by animateColorAsState(
         targetValue = when {
             !enabled -> Color(0x40FFFFFF)
-            checked -> Color.Black
-            else -> Color.White
+            checked -> BtnPrimaryText
+            else -> TextPrimary
         },
         animationSpec = tween(220),
         label = "thumbColor",
@@ -683,10 +693,10 @@ private fun PermissionCard(
                 if (secondaryLabel == null) {
                     Button(
                         onClick = onPrimary,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentBlue,
-                            contentColor = Color.Black,
+                            containerColor = BtnPrimaryBg,
+                            contentColor = BtnPrimaryText,
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.height(32.dp),
@@ -702,25 +712,25 @@ private fun PermissionCard(
                 ) {
                     Button(
                         onClick = onSecondary,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = InnerCodeBg,
                             contentColor = TextPrimary,
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f).height(34.dp),
+                        modifier = Modifier.weight(1f).height(36.dp),
                     ) {
                         Text(secondaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                     Button(
                         onClick = onPrimary,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentBlue,
-                            contentColor = Color.Black,
+                            containerColor = BtnPrimaryBg,
+                            contentColor = BtnPrimaryText,
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f).height(34.dp),
+                        modifier = Modifier.weight(1f).height(36.dp),
                     ) {
                         Text(primaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
@@ -753,8 +763,8 @@ private fun HeaderOctopus(
 
     Canvas(modifier = modifier) {
         val sz = minOf(size.width, size.height)
-        val pad = sz * 0.18f
-        val cell = (sz - pad * 2f) / 12f
+        val pad = sz * 0.16f
+        val cell = (sz - pad * 2f) / 12.5f
         val overlap = 0.75f
         val color = Color(0xFF040404)
 
@@ -789,17 +799,17 @@ private fun HeaderOctopus(
         px(7f, 4f, 1f, 2f)
         px(3f, 6f, 5f, 2f)
 
-        // Animated tentacles with clean horizontal spacing and solid vertical joints
-        tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
-        tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
+        // Animated tentacles: center 2 & 3 are longer so feet never collide during animation
+        tentacle(2f, 7.6f, 1f, 2.6f + waveOuterL)
+        tentacle(0f, 9.4f + waveOuterL, 2.15f, 1f)
 
-        tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
-        tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
+        tentacle(4f, 7.6f, 1f, 4.8f + waveInnerL)
+        tentacle(3f, 11.4f + waveInnerL, 1.15f, 1f)
 
-        tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
-        tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
+        tentacle(6f, 7.6f, 1f, 4.8f + waveInnerR)
+        tentacle(6.85f, 11.4f + waveInnerR, 1.15f, 1f)
 
-        tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
-        tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
+        tentacle(8f, 7.6f, 1f, 2.6f + waveOuterR)
+        tentacle(8.85f, 9.4f + waveOuterR, 2.15f, 1f)
     }
 }
