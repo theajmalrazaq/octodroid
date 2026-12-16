@@ -4,11 +4,13 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,6 +18,7 @@ import com.agentdroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import kotlin.system.measureTimeMillis
 
 /**
@@ -40,6 +43,7 @@ interface ScreenController {
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
+    suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75): Triple<ByteArray, Int, Int>? = null
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
     fun hideWorkingOverlay() {}
@@ -448,6 +452,40 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
         cachedApps = list
         return list
+    }
+
+    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int): Triple<ByteArray, Int, Int>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val (screenW, screenH) = getDisplaySize()
+        val deferred = CompletableDeferred<Bitmap?>()
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val hw = screenshot.hardwareBuffer
+                    val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
+                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, false)
+                    hw.close()
+                    deferred.complete(copy)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    deferred.complete(null)
+                }
+            },
+        )
+        val raw = withTimeoutOrNull(1200L) { deferred.await() } ?: return null
+        val scaled = if (raw.width > maxWidth && maxWidth > 0) {
+            val targetH = ((raw.height.toFloat() / raw.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(raw, maxWidth, targetH, true).also { raw.recycle() }
+        } else {
+            raw
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
+        scaled.recycle()
+        return Triple(out.toByteArray(), screenW, screenH)
     }
 
     override fun launchPackage(packageName: String): Boolean {

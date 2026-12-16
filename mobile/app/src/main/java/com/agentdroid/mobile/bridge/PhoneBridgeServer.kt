@@ -234,6 +234,15 @@ class PhoneBridgeServer(
                     )
                     writeJson(output, 200, json.encodeToString(resp))
                 }
+                method == "GET" && path == "/screenshot" -> {
+                    val shot = runBlocking { svc.captureLazyScreenshot() }
+                    if (shot == null) {
+                        writeJson(output, 503, """{"ok":false,"error":"Screenshot failed or requires Android 11+"}""")
+                    } else {
+                        val (bytes, w, h) = shot
+                        writeBytes(output, 200, "image/jpeg", bytes, mapOf("X-Screen-Width" to w.toString(), "X-Screen-Height" to h.toString()))
+                    }
+                }
                 method == "POST" && path == "/act" -> {
                     val req = runCatching { json.decodeFromString<BridgeActRequest>(body) }.getOrNull()
                     if (req == null || req.actions.isEmpty()) {
@@ -296,7 +305,16 @@ class PhoneBridgeServer(
     }
 
     private fun writeJson(output: OutputStream, status: Int, payload: String) {
-        val bytes = payload.toByteArray(Charsets.UTF_8)
+        writeBytes(output, status, "application/json; charset=utf-8", payload.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeBytes(
+        output: OutputStream,
+        status: Int,
+        contentType: String,
+        bytes: ByteArray,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) {
         val statusText = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
@@ -304,9 +322,11 @@ class PhoneBridgeServer(
             404 -> "Not Found"
             else -> "Service Unavailable"
         }
+        val extra = extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
         val header = "HTTP/1.1 $status $statusText\r\n" +
-            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Type: $contentType\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
+            extra +
             "Connection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bytes)

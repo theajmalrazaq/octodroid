@@ -10,6 +10,8 @@ const CHEATSHEET: &str = r#"AgentDroid Rust CLI (Zero ADB, Zero MCP):
   agentdroid pair <URL> <TOKEN>          Save phone Wi-Fi URL & token
   agentdroid apps                        List all installed apps on phone
   agentdroid dump                        Get compact interactive/viewport screen diff
+  agentdroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
+  agentdroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   agentdroid do <step1> [<step2> ...]    Execute batched steps in 1 HTTP round-trip:
     launch:<app_or_pkg>                  Open app by name or package
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -114,13 +116,13 @@ fn parse_host_port(url: &str) -> Result<(String, String), String> {
     Ok((host_port.to_string(), base_path.trim_end_matches('/').to_string()))
 }
 
-fn http_request(
+fn http_request_raw(
     base_url: &str,
     token: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String, Vec<u8>), String> {
     let (host_port, base_path) = parse_host_port(base_url)?;
     let full_path = format!("{}{}", base_path, path);
 
@@ -149,17 +151,69 @@ fn http_request(
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "Malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+    let resp_bytes = raw[sep + 4..].to_vec();
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
-    Ok((status, resp_body.to_string()))
+    Ok((status, head, resp_bytes))
+}
+
+fn http_request(
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let (status, _head, bytes) = http_request_raw(base_url, token, method, path, body)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
+fn parse_header_int(head: &str, name: &str) -> Option<u32> {
+    let target = name.to_lowercase();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().to_lowercase() == target {
+                return v.trim().parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_tesseract_tsv(tsv: &str, img_w: u32, img_h: u32, screen_w: u32, screen_h: u32) -> Vec<String> {
+    let sx = if img_w > 0 { screen_w as f64 / img_w as f64 } else { 1.0 };
+    let sy = if img_h > 0 { screen_h as f64 / img_h as f64 } else { 1.0 };
+    let mut out = Vec::new();
+    let mut idx = 1usize;
+    for line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let conf: f64 = cols[10].trim().parse().unwrap_or(-1.0);
+        let text = cols[11].trim();
+        if conf < 40.0 || text.is_empty() {
+            continue;
+        }
+        let left: f64 = cols[6].trim().parse().unwrap_or(0.0);
+        let top: f64 = cols[7].trim().parse().unwrap_or(0.0);
+        let width: f64 = cols[8].trim().parse().unwrap_or(0.0);
+        let height: f64 = cols[9].trim().parse().unwrap_or(0.0);
+        let cx = ((left + width / 2.0) * sx).round() as u32;
+        let cy = ((top + height / 2.0) * sy).round() as u32;
+        out.push(format!("[OCR #{idx}] '{}' @{cx},{cy}", text.replace('\'', "")));
+        idx += 1;
+    }
+    out
 }
 
 pub fn step_to_action_json(step: &str) -> Result<String, String> {
@@ -273,6 +327,51 @@ fn run() -> Result<(), String> {
                 return Err(format!("HTTP {status}"));
             }
         }
+        "screenshot" => {
+            let (url, token) = resolve_connection()?;
+            let out_path = args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/agentdroid_screen.jpg");
+            let (status, head, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            if status >= 400 {
+                return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
+            }
+            fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+            let sw = parse_header_int(&head, "X-Screen-Width").unwrap_or(1080);
+            let sh = parse_header_int(&head, "X-Screen-Height").unwrap_or(2400);
+            println!(
+                "{{\"ok\":true,\"path\":{},\"screenWidth\":{sw},\"screenHeight\":{sh},\"bytes\":{}}}",
+                json_escape(out_path),
+                bytes.len()
+            );
+        }
+        "ocr" => {
+            let (url, token) = resolve_connection()?;
+            let tmp_path = "/tmp/agentdroid_screen.jpg";
+            let (status, head, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            if status >= 400 {
+                return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
+            }
+            fs::write(tmp_path, &bytes).map_err(|e| e.to_string())?;
+            let sw = parse_header_int(&head, "X-Screen-Width").unwrap_or(1080);
+            let sh = parse_header_int(&head, "X-Screen-Height").unwrap_or(2400);
+            let img_w = sw.min(720);
+            let img_h = ((sh as f64 / sw as f64) * img_w as f64).round() as u32;
+
+            let output = process::Command::new("tesseract")
+                .args([tmp_path, "stdout", "--psm", "11", "tsv"])
+                .output()
+                .map_err(|e| format!("Failed to run tesseract (install tesseract-ocr): {e}"))?;
+            if !output.status.success() {
+                return Err(format!("tesseract failed: {}", String::from_utf8_lossy(&output.stderr)));
+            }
+            let tsv = String::from_utf8_lossy(&output.stdout);
+            let lines = parse_tesseract_tsv(&tsv, img_w, img_h, sw, sh);
+            let formatted = lines.join("\n");
+            println!(
+                "{{\"ok\":true,\"ocrCount\":{},\"formatted\":{}}}",
+                lines.len(),
+                json_escape(&formatted)
+            );
+        }
         "do" => {
             if args.len() < 2 {
                 return Err("Usage: agentdroid do <step1> [<step2> ...]".to_string());
@@ -336,5 +435,12 @@ mod tests {
         let raw = r#"{"url":"http://192.168.1.7:18888","token":"abc123"}"#;
         assert_eq!(extract_json_field(raw, "url").as_deref(), Some("http://192.168.1.7:18888"));
         assert_eq!(extract_json_field(raw, "token").as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn parses_tesseract_tsv_and_scales_coords() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t300\t750\t120\t100\t92\tPlay\n";
+        let lines = parse_tesseract_tsv(tsv, 720, 1600, 1080, 2400);
+        assert_eq!(lines, vec!["[OCR #1] 'Play' @540,1200"]);
     }
 }
