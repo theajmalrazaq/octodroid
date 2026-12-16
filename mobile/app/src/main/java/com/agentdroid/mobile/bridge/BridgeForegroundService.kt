@@ -71,7 +71,7 @@ class BridgeForegroundService : Service() {
                 if (BridgeState.state.value.running && server.boundPort > 0) {
                     configureMode(server, mode)
                 } else {
-                    server.start { ok, err ->
+                    server.start(authToken = persistedBridgeToken()) { ok, err ->
                         if (ok) {
                             configureMode(server, mode)
                         } else {
@@ -85,6 +85,15 @@ class BridgeForegroundService : Service() {
                 return START_STICKY
             }
         }
+    }
+
+    private fun persistedBridgeToken(): String {
+        val prefs = getSharedPreferences("octodroid_bridge", Context.MODE_PRIVATE)
+        val saved = prefs.getString("token", null)
+        if (!saved.isNullOrBlank()) return saved
+        val fresh = PhoneBridgeServer.generateToken()
+        prefs.edit().putString("token", fresh).apply()
+        return fresh
     }
 
     private fun configureMode(server: PhoneBridgeServer, mode: ConnectionMode) {
