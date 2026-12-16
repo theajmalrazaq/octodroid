@@ -1,8 +1,8 @@
-# OctoDroid
+# Octodroid
 
 **Zero-ADB, Zero-MCP Android Automation with a Native Rust CLI + On-Device Accessibility Kernel.**
 
-OctoDroid splits the runtime cleanly:
+Octodroid splits the runtime cleanly:
 - **On-Device Hands & Eyes (`mobile/`):** A lightweight Kotlin Android app running an in-process `AccessibilityService` kernel, event-driven settle & dynamic waits (`wait_for`, `wait_any`, `wait_gone`), structural UI diffs, a soft edge-glow overlay with an animated octopus badge, and a Wi-Fi server.
 - **Native Rust CLI (`cli/` → `octodroid`):** A zero-dependency native Rust binary on your laptop that any AI agent (Antigravity, Claude Code, Codex, Cursor) invokes directly—no Python, no USB cable, no ADB, no MCP tool-schema bloat.
 
@@ -12,7 +12,7 @@ OctoDroid splits the runtime cleanly:
 
 1. **Install the Android App**
    - Download `octodroid-mobile.apk` from [GitHub Releases](../../releases) and install it on your Android device.
-   - Enable **OctoDroid Action Kernel** in **Settings → Accessibility** *(on Android 13+, tap `⋮ → Allow restricted settings` in App Info first)*.
+   - Enable **Octodroid** in **Settings → Accessibility** *(on Android 13+, tap `⋮ → Allow restricted settings` in App Info first)*.
    - Toggle **Wi-Fi Bridge** ON and tap **Copy Pair Command**.
 
 2. **Install & Pair the Rust `octodroid` Binary**

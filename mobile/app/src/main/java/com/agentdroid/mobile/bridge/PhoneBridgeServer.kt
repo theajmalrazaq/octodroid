@@ -254,7 +254,7 @@ class PhoneBridgeServer(
                         return
                     }
                     var userCancelled = false
-                    svc.showWorkingOverlay("OctoDroid is working…") {
+                    svc.showWorkingOverlay("Octodroid is working…") {
                         userCancelled = true
                         BridgeState.appendLog("User skipped/took control via overlay")
                     }
@@ -262,7 +262,7 @@ class PhoneBridgeServer(
                     runBlocking {
                         for (act in req.actions) {
                             if (userCancelled) break
-                            svc.updateWorkingOverlay("OctoDroid: ${act.type} ${act.selector.take(18)}")
+                            svc.updateWorkingOverlay("Octodroid: ${act.type} ${act.selector.take(18)}")
                             val out = svc.execute(
                                 type = act.type,
                                 selector = act.selector,

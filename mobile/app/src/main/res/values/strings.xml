@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OctoDroid</string>
-    <string name="accessibility_service_label">OctoDroid Action Kernel</string>
-    <string name="accessibility_service_description">On-device UI perception and fast action dispatch for OctoDroid with zero ADB.</string>
+    <string name="app_name">Octodroid</string>
+    <string name="accessibility_service_label">Octodroid</string>
+    <string name="accessibility_service_description">Allows Octodroid to view and control your screen when connected.</string>
 </resources>

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
-const CHEATSHEET: &str = r#"OctoDroid Rust CLI (Zero ADB, Zero MCP):
+const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid pair <URL> <TOKEN>          Save phone Wi-Fi URL & token
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff

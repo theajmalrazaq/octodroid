@@ -60,7 +60,7 @@ class WorkingOverlay(private val context: Context) {
     ).toInt()
 
     fun show(
-        initialText: String = "OctoDroid is working…",
+        initialText: String = "Octodroid is working…",
         autoHideMs: Long = 12_000L,
         onSkip: (() -> Unit)? = null,
     ) {
@@ -157,7 +157,7 @@ class WorkingOverlay(private val context: Context) {
                     if (pending != null) {
                         hitlDeferred = null
                         pending.complete(true)
-                        setWorkingVisuals("OctoDroid is working…")
+                        setWorkingVisuals("Octodroid is working…")
                         setTouchBlockingInternal(true)
                     } else {
                         onSkipCallback?.invoke()
@@ -246,11 +246,11 @@ class WorkingOverlay(private val context: Context) {
         hitlDeferred = def
         mainHandler.post {
             if (edgeView == null) {
-                show("OctoDroid waiting for input…", autoHideMs = 0L)
+                show("Octodroid waiting for input…", autoHideMs = 0L)
             }
             edgeView?.setHitlMode(true)
             octopusView?.setPaused(true)
-            statusView?.text = if (prompt.isBlank()) "OctoDroid waiting for input…" else "Waiting: $prompt"
+            statusView?.text = if (prompt.isBlank()) "Octodroid waiting for input…" else "Waiting: $prompt"
             actionBtn?.text = "Resume"
             actionBtn?.textSize = 14f
             setTouchBlockingInternal(false)

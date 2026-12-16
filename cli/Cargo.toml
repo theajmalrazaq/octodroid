@@ -2,7 +2,7 @@
 name = "octodroid"
 version = "1.0.0"
 edition = "2021"
-description = "Ultra-fast zero-ADB, zero-MCP Rust CLI for OctoDroid Mobile"
+description = "Fast CLI for Octodroid"
 
 [[bin]]
 name = "octodroid"
