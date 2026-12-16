@@ -13,19 +13,21 @@ import android.os.IBinder
 import com.agentdroid.mobile.ui.MainActivity
 
 /**
- * Foreground Service keeping PhoneBridgeServer alive in the background while
- * the laptop AI brain drives other apps over Wi-Fi.
+ * Foreground Service keeping PhoneBridgeServer (and optional bore.pub tunnel)
+ * alive in the background across Wi-Fi, Public, or USB mode.
  */
 class BridgeForegroundService : Service() {
 
     companion object {
         const val ACTION_START = "com.agentdroid.mobile.START_BRIDGE"
         const val ACTION_STOP = "com.agentdroid.mobile.STOP_BRIDGE"
+        const val EXTRA_MODE = "connection_mode"
         private const val CHANNEL_ID = "agentdroid_bridge"
         private const val NOTIFICATION_ID = 1001
     }
 
     private var bridgeServer: PhoneBridgeServer? = null
+    private var boreTunnel: BoreTunnelClient? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,36 +39,46 @@ class BridgeForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                bridgeServer?.stop()
-                bridgeServer = null
-                BridgeState.setRunning(false)
+                stopAll()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
-                val notification = buildNotification("Connected on Wi-Fi")
+                val modeName = intent?.getStringExtra(EXTRA_MODE)
+                val mode = runCatching {
+                    if (modeName != null) ConnectionMode.valueOf(modeName) else BridgeState.state.value.mode
+                }.getOrDefault(ConnectionMode.WIFI)
+
+                val notifText = when (mode) {
+                    ConnectionMode.WIFI -> "Connected on Wi-Fi"
+                    ConnectionMode.PUBLIC -> "Connecting public link…"
+                    ConnectionMode.USB -> "Ready on USB"
+                }
+                val notification = buildNotification(notifText)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+
+                // Always tear down any previous bore tunnel when switching modes
+                boreTunnel?.stop()
+                boreTunnel = null
+
                 val server = bridgeServer ?: PhoneBridgeServer().also { bridgeServer = it }
-                server.start { ok, err ->
-                    if (ok) {
-                        val ip = PhoneBridgeServer.getLocalWifiIp()
-                        val url = "http://$ip:${server.boundPort}"
-                        BridgeState.setRunning(
-                            running = true,
-                            url = url,
-                            token = server.token,
-                        )
-                        BridgeState.appendLog("Bridge listening on $url")
-                    } else {
-                        BridgeState.setRunning(running = false)
-                        BridgeState.appendLog("Bridge failed to bind: $err")
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                if (BridgeState.state.value.running && server.boundPort > 0) {
+                    configureMode(server, mode)
+                } else {
+                    server.start { ok, err ->
+                        if (ok) {
+                            configureMode(server, mode)
+                        } else {
+                            BridgeState.setRunning(running = false, mode = mode, statusNote = err ?: "Failed to start")
+                            BridgeState.appendLog("Failed to start: $err")
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
                     }
                 }
                 return START_STICKY
@@ -74,10 +86,90 @@ class BridgeForegroundService : Service() {
         }
     }
 
-    override fun onDestroy() {
+    private fun configureMode(server: PhoneBridgeServer, mode: ConnectionMode) {
+        when (mode) {
+            ConnectionMode.WIFI -> {
+                val ip = PhoneBridgeServer.getLocalWifiIp()
+                val url = "http://$ip:${server.boundPort}"
+                BridgeState.setRunning(
+                    running = true,
+                    url = url,
+                    token = server.token,
+                    mode = ConnectionMode.WIFI,
+                )
+                updateNotification("Connected on Wi-Fi")
+                BridgeState.appendLog("Wi-Fi ready: $url")
+            }
+            ConnectionMode.USB -> {
+                val url = "http://127.0.0.1:${server.boundPort}"
+                BridgeState.setRunning(
+                    running = true,
+                    url = url,
+                    token = server.token,
+                    mode = ConnectionMode.USB,
+                    statusNote = "Run adb forward tcp:${server.boundPort} tcp:${server.boundPort} on your computer",
+                )
+                updateNotification("Ready on USB")
+                BridgeState.appendLog("USB ready: $url")
+            }
+            ConnectionMode.PUBLIC -> {
+                BridgeState.setRunning(
+                    running = true,
+                    url = "",
+                    token = server.token,
+                    mode = ConnectionMode.PUBLIC,
+                    statusNote = "Connecting to bore.pub…",
+                )
+                val tunnel = BoreTunnelClient(localPort = server.boundPort)
+                boreTunnel = tunnel
+                tunnel.start(
+                    onReady = { publicUrl ->
+                        if (boreTunnel === tunnel) {
+                            BridgeState.setRunning(
+                                running = true,
+                                url = publicUrl,
+                                token = server.token,
+                                mode = ConnectionMode.PUBLIC,
+                                statusNote = "Public link active",
+                            )
+                            updateNotification("Public link active")
+                            BridgeState.appendLog("Public link ready: $publicUrl")
+                        }
+                    },
+                    onError = { err ->
+                        if (boreTunnel === tunnel) {
+                            BridgeState.setRunning(
+                                running = true,
+                                url = "",
+                                token = server.token,
+                                mode = ConnectionMode.PUBLIC,
+                                statusNote = "Tunnel error: $err",
+                            )
+                            updateNotification("Public link error")
+                            BridgeState.appendLog("Public tunnel error: $err")
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun stopAll() {
+        boreTunnel?.stop()
+        boreTunnel = null
         bridgeServer?.stop()
+        bridgeServer = null
         BridgeState.setRunning(false)
+    }
+
+    override fun onDestroy() {
+        stopAll()
         super.onDestroy()
+    }
+
+    private fun updateNotification(content: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(content))
     }
 
     private fun ensureChannel() {

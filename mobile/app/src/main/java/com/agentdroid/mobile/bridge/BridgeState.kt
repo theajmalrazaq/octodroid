@@ -5,10 +5,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+enum class ConnectionMode(val label: String) {
+    WIFI("Wi-Fi"),
+    PUBLIC("Public"),
+    USB("USB"),
+}
+
 data class BridgeUiState(
     val running: Boolean = false,
+    val mode: ConnectionMode = ConnectionMode.WIFI,
     val url: String = "",
     val token: String = "",
+    val statusNote: String = "",
     val logs: List<String> = emptyList(),
 )
 
@@ -16,8 +24,26 @@ object BridgeState {
     private val _state = MutableStateFlow(BridgeUiState())
     val state: StateFlow<BridgeUiState> = _state.asStateFlow()
 
-    fun setRunning(running: Boolean, url: String = "", token: String = "") {
-        _state.update { it.copy(running = running, url = url, token = token) }
+    fun setMode(mode: ConnectionMode) {
+        _state.update { it.copy(mode = mode) }
+    }
+
+    fun setRunning(
+        running: Boolean,
+        url: String = "",
+        token: String = "",
+        mode: ConnectionMode = _state.value.mode,
+        statusNote: String = "",
+    ) {
+        _state.update {
+            it.copy(
+                running = running,
+                mode = mode,
+                url = url,
+                token = token,
+                statusNote = statusNote,
+            )
+        }
     }
 
     fun appendLog(line: String) {

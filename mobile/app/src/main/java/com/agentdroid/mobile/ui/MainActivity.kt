@@ -1,6 +1,7 @@
 package com.agentdroid.mobile.ui
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -33,6 +35,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -41,10 +44,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.agentdroid.mobile.R
 import com.agentdroid.mobile.bridge.BridgeForegroundService
 import com.agentdroid.mobile.bridge.BridgeState
+import com.agentdroid.mobile.bridge.ConnectionMode
 import com.agentdroid.mobile.kernel.AgentAccessibilityService
+import kotlinx.coroutines.delay
 
 // shadcn/ui inspired dark tokens on pure black canvas
 private val BgCanvas = Color(0xFF000000)
@@ -94,16 +101,63 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun isAccessibilityEnabled(context: Context): Boolean {
+    if (AgentAccessibilityService.instance != null) return true
+    val expected = ComponentName(context, AgentAccessibilityService::class.java).flattenToString()
+    val enabled = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+    ) ?: return false
+    return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+}
+
+private fun startBridge(context: Context, mode: ConnectionMode) {
+    val intent = Intent(context, BridgeForegroundService::class.java).apply {
+        action = BridgeForegroundService.ACTION_START
+        putExtra(BridgeForegroundService.EXTRA_MODE, mode.name)
+    }
+    ContextCompat.startForegroundService(context, intent)
+}
+
+private fun stopBridge(context: Context) {
+    val intent = Intent(context, BridgeForegroundService::class.java).apply {
+        action = BridgeForegroundService.ACTION_STOP
+    }
+    context.startService(intent)
+}
+
 @Composable
 fun OctodroidScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val bridge by BridgeState.state.collectAsState()
 
-    val serviceConnected = AgentAccessibilityService.instance != null
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    var serviceConnected by remember { mutableStateOf(isAccessibilityEnabled(context)) }
     var ignoringBattery by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
-    var copiedMsg by remember { mutableStateOf(false) }
+    var copiedMsg by remember(bridge.url, bridge.mode) { mutableStateOf(false) }
+
+    // Refresh permission states immediately whenever returning from Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                serviceConnected = isAccessibilityEnabled(context)
+                ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Also poll briefly if service was just toggled on and is still binding
+    LaunchedEffect(serviceConnected) {
+        while (!serviceConnected) {
+            delay(600L)
+            serviceConnected = isAccessibilityEnabled(context)
+            ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+        }
+    }
 
     val switchColors = SwitchDefaults.colors(
         checkedThumbColor = Color.Black,
@@ -171,7 +225,7 @@ fun OctodroidScreen() {
                             .background(if (bridge.running) Color(0xFF22C55E) else Color(0xFFEF4444)),
                     )
                     Text(
-                        if (bridge.running) "Online" else "Offline",
+                        if (bridge.running) "Online · ${bridge.mode.label}" else "Offline",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = TextPrimary,
@@ -203,12 +257,11 @@ fun OctodroidScreen() {
                             Uri.parse("package:${context.packageName}"),
                         ),
                     )
-                    ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
                 },
             )
         }
 
-        // shadcn Card: Bridge Control
+        // shadcn Card: Connection Control (1 mode active at a time)
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = CardSurface,
@@ -227,14 +280,26 @@ fun OctodroidScreen() {
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(
-                            Icons.Rounded.Wifi,
+                            when (bridge.mode) {
+                                ConnectionMode.WIFI -> Icons.Rounded.Wifi
+                                ConnectionMode.PUBLIC -> Icons.Rounded.Public
+                                ConnectionMode.USB -> Icons.Rounded.Usb
+                            },
                             contentDescription = null,
                             tint = if (bridge.running) TextPrimary else TextMuted,
                             modifier = Modifier.size(20.dp),
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("Octodroid", fontWeight = FontWeight.Medium, fontSize = 15.sp, color = TextPrimary)
-                            Text("Allow remote control over Wi-Fi", fontSize = 13.sp, color = TextMuted)
+                            Text(
+                                when (bridge.mode) {
+                                    ConnectionMode.WIFI -> "Connect over local Wi-Fi"
+                                    ConnectionMode.PUBLIC -> "Public shareable link via bore.pub"
+                                    ConnectionMode.USB -> "Direct cable connection via USB"
+                                },
+                                fontSize = 13.sp,
+                                color = TextMuted,
+                            )
                         }
                     }
                     Switch(
@@ -242,63 +307,124 @@ fun OctodroidScreen() {
                         enabled = serviceConnected,
                         colors = switchColors,
                         onCheckedChange = { start ->
-                            val intent = Intent(context, BridgeForegroundService::class.java).apply {
-                                action = if (start) BridgeForegroundService.ACTION_START else BridgeForegroundService.ACTION_STOP
-                            }
-                            if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
+                            if (start) startBridge(context, bridge.mode) else stopBridge(context)
                         },
                     )
                 }
 
-                if (bridge.running && bridge.url.isNotBlank()) {
-                    HorizontalDivider(color = BorderSubtle)
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 3-way mutually exclusive selector: Wi-Fi | Public | USB
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = InnerCodeBg,
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ConnectionMode.entries.forEach { mode ->
+                            val selected = bridge.mode == mode
+                            val icon = when (mode) {
+                                ConnectionMode.WIFI -> Icons.Rounded.Wifi
+                                ConnectionMode.PUBLIC -> Icons.Rounded.Public
+                                ConnectionMode.USB -> Icons.Rounded.Usb
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (selected) Color.White else Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        BridgeState.setMode(mode)
+                                        if (bridge.running) {
+                                            startBridge(context, mode)
+                                        }
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        icon,
+                                        contentDescription = null,
+                                        tint = if (selected) Color.Black else TextMuted,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        mode.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selected) Color.Black else TextMuted,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (bridge.running) {
+                    if (bridge.statusNote.isNotBlank()) {
                         Text(
-                            "Pair command",
+                            bridge.statusNote,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
                             color = TextMuted,
                         )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = InnerCodeBg,
-                            border = BorderStroke(1.dp, BorderSubtle),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                    }
+
+                    if (bridge.url.isNotBlank()) {
+                        val pairCmd = "octodroid pair ${bridge.url} ${bridge.token}"
+                        HorizontalDivider(color = BorderSubtle)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                "octodroid pair ${bridge.url} ${bridge.token}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
-                                color = TextPrimary,
-                                modifier = Modifier.padding(12.dp),
-                            )
-                        }
-                        Button(
-                            onClick = {
-                                clipboard.setText(
-                                    AnnotatedString("octodroid pair ${bridge.url} ${bridge.token}"),
-                                )
-                                copiedMsg = true
-                            },
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = Color.Black,
-                            ),
-                            modifier = Modifier.fillMaxWidth().height(40.dp),
-                        ) {
-                            Icon(
-                                if (copiedMsg) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                if (copiedMsg) "Copied to clipboard" else "Copy pair command",
-                                fontSize = 13.sp,
+                                if (bridge.mode == ConnectionMode.PUBLIC) "Shareable pair command" else "Pair command",
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
+                                color = TextMuted,
                             )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = InnerCodeBg,
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    pairCmd,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = TextPrimary,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(pairCmd))
+                                    copiedMsg = true
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.White,
+                                    contentColor = Color.Black,
+                                ),
+                                modifier = Modifier.fillMaxWidth().height(40.dp),
+                            ) {
+                                Icon(
+                                    if (copiedMsg) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (copiedMsg) "Copied to clipboard" else "Copy pair command",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
                     }
                 }
