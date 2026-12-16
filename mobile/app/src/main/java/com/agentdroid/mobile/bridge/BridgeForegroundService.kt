@@ -55,15 +55,16 @@ class BridgeForegroundService : Service() {
                 server.start { ok, err ->
                     if (ok) {
                         val ip = PhoneBridgeServer.getLocalWifiIp()
+                        val url = "http://$ip:${server.boundPort}"
                         BridgeState.setRunning(
                             running = true,
-                            url = "http://$ip:${PhoneBridgeServer.DEFAULT_PORT}",
+                            url = url,
                             token = server.token,
                         )
-                        BridgeState.appendLog("Bridge listening on http://$ip:${PhoneBridgeServer.DEFAULT_PORT}")
+                        BridgeState.appendLog("Bridge listening on $url")
                     } else {
                         BridgeState.setRunning(running = false)
-                        BridgeState.appendLog("Bridge failed to bind :${PhoneBridgeServer.DEFAULT_PORT}: $err")
+                        BridgeState.appendLog("Bridge failed to bind: $err")
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }

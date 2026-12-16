@@ -62,10 +62,10 @@ data class BridgeActResponse(
  * AgentAccessibilityService over Wi-Fi with zero ADB.
  */
 class PhoneBridgeServer(
-    private val port: Int = DEFAULT_PORT,
+    private val preferredPort: Int = DEFAULT_PORT,
 ) {
     companion object {
-        const val DEFAULT_PORT = 18888
+        const val DEFAULT_PORT = 18999
 
         fun generateToken(): String {
             val bytes = ByteArray(16)
@@ -98,6 +98,10 @@ class PhoneBridgeServer(
         private set
 
     @Volatile
+    var boundPort: Int = preferredPort
+        private set
+
+    @Volatile
     var isRunning: Boolean = false
         private set
 
@@ -113,15 +117,26 @@ class PhoneBridgeServer(
 
         s.launch {
             runCatching {
-                val ss = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
+                var ss: ServerSocket? = null
+                var lastErr: Exception? = null
+                for (candidatePort in preferredPort..(preferredPort + 10)) {
+                    try {
+                        ss = ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(candidatePort))
+                        }
+                        boundPort = candidatePort
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
                 }
-                serverSocket = ss
+                val boundSocket = ss ?: throw (lastErr ?: IllegalStateException("No free port"))
+                serverSocket = boundSocket
                 isRunning = true
                 onReady?.invoke(true, null)
-                while (isRunning && !ss.isClosed) {
-                    val client = ss.accept()
+                while (isRunning && !boundSocket.isClosed) {
+                    val client = boundSocket.accept()
                     s.launch { handleClient(client) }
                 }
             }.onFailure { err ->
