@@ -27,10 +27,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * Full-screen edge-to-edge TYPE_ACCESSIBILITY_OVERLAY:
- * 1. Draws a natural ambient glow around the entire physical screen (including status & nav bars).
- * 2. Locks accidental touches while working; synchronously yields for AccessibilityService gestures.
- * 3. Bottom pill with "AgentDroid is working..." + "Skip" (or "AgentDroid waiting for input" + "Resume" in HITL).
+ * Dual-window TYPE_ACCESSIBILITY_OVERLAY:
+ * 1. Soft, wide feathered edge-glow around the entire physical screen (including status & nav bars).
+ * 2. Fading black bottom scrim (no pill box) with "AgentDroid is working..." and a clean Skip (×) / Resume control.
  */
 class WorkingOverlay(private val context: Context) {
 
@@ -39,7 +38,7 @@ class WorkingOverlay(private val context: Context) {
 
     private var edgeView: EdgeGlowView? = null
     private var edgeParams: WindowManager.LayoutParams? = null
-    private var pillView: LinearLayout? = null
+    private var bottomScrim: LinearLayout? = null
     private var statusView: TextView? = null
     private var actionBtn: TextView? = null
     private var dotView: View? = null
@@ -69,7 +68,7 @@ class WorkingOverlay(private val context: Context) {
         }
 
         mainHandler.post {
-            if (edgeView != null && pillView != null) {
+            if (edgeView != null && bottomScrim != null) {
                 edgeView?.visibility = if (skipEdgeGlow) View.GONE else View.VISIBLE
                 setWorkingVisuals(initialText)
                 setTouchBlockingInternal(true)
@@ -97,51 +96,55 @@ class WorkingOverlay(private val context: Context) {
                 }
             }
 
-            val pillBg = GradientDrawable().apply {
-                setColor(Color.argb(242, 24, 24, 27))
-                cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), Color.argb(90, 255, 255, 255))
-            }
+            // Smooth fading black bottom scrim (transparent -> deep black)
+            val scrimBg = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.TRANSPARENT,
+                    Color.argb(180, 0, 0, 0),
+                    Color.argb(242, 0, 0, 0),
+                ),
+            )
             val dotBg = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.rgb(66, 133, 244))
+                setColor(Color.rgb(96, 165, 250))
             }
 
-            val pill = LinearLayout(context).apply {
+            val scrim = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = pillBg
-                setPadding(dp(14), dp(9), dp(10), dp(9))
-                elevation = dp(8).toFloat()
+                gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
+                background = scrimBg
+                setPadding(dp(24), dp(48), dp(24), dp(28))
             }
 
             val dot = View(context).apply {
                 background = dotBg
-                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+                    marginEnd = dp(12)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
             }
 
             val text = TextView(context).apply {
                 this.text = initialText
-                setTextColor(Color.rgb(244, 244, 245))
-                textSize = 13f
+                setTextColor(Color.argb(240, 255, 255, 255))
+                textSize = 14f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            }
+
+            val btn = TextView(context).apply {
+                this.text = "✕"
+                setTextColor(Color.argb(220, 255, 255, 255))
+                textSize = 18f
+                setPadding(dp(12), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { marginEnd = dp(12) }
-            }
-
-            val btnBg = GradientDrawable().apply {
-                setColor(Color.argb(40, 255, 255, 255))
-                cornerRadius = dp(14).toFloat()
-            }
-            val btn = TextView(context).apply {
-                this.text = "Skip"
-                setTextColor(Color.rgb(244, 244, 245))
-                textSize = 12f
-                background = btnBg
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                ).apply { gravity = Gravity.CENTER_VERTICAL }
                 setOnClickListener {
                     val pending = hitlDeferred
                     if (pending != null) {
@@ -156,29 +159,32 @@ class WorkingOverlay(private val context: Context) {
                 }
             }
 
-            pill.addView(dot)
-            pill.addView(text)
-            pill.addView(btn)
+            scrim.addView(dot)
+            scrim.addView(text)
+            scrim.addView(btn)
 
-            val pParams = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+            val sParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                dp(125),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                y = dp(24)
+                gravity = Gravity.BOTTOM
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fitInsetsTypes = 0
+                }
             }
 
             runCatching {
                 wm.addView(glow, eParams)
-                wm.addView(pill, pParams)
+                wm.addView(scrim, sParams)
                 edgeView = glow
                 edgeParams = eParams
-                pillView = pill
+                bottomScrim = scrim
                 statusView = text
                 actionBtn = btn
                 dotView = dot
@@ -199,9 +205,6 @@ class WorkingOverlay(private val context: Context) {
         }
     }
 
-    /**
-     * Synchronously toggle touch blocking so dispatchGesture never races with the overlay.
-     */
     fun setTouchBlocking(block: Boolean) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             setTouchBlockingInternal(block)
@@ -240,7 +243,8 @@ class WorkingOverlay(private val context: Context) {
             edgeView?.setHitlMode(true)
             statusView?.text = if (prompt.isBlank()) "AgentDroid waiting for input…" else "Waiting: $prompt"
             actionBtn?.text = "Resume"
-            (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(245, 158, 11))
+            actionBtn?.textSize = 14f
+            (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(251, 191, 36))
             setTouchBlockingInternal(false)
         }
         return def.await()
@@ -249,8 +253,9 @@ class WorkingOverlay(private val context: Context) {
     private fun setWorkingVisuals(text: String) {
         edgeView?.setHitlMode(false)
         statusView?.text = text
-        actionBtn?.text = "Skip"
-        (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(66, 133, 244))
+        actionBtn?.text = "✕"
+        actionBtn?.textSize = 18f
+        (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(96, 165, 250))
     }
 
     fun hide() {
@@ -258,10 +263,10 @@ class WorkingOverlay(private val context: Context) {
         mainHandler.post {
             edgeView?.stopAnimation()
             edgeView?.let { runCatching { wm.removeViewImmediate(it) } }
-            pillView?.let { runCatching { wm.removeViewImmediate(it) } }
+            bottomScrim?.let { runCatching { wm.removeViewImmediate(it) } }
             edgeView = null
             edgeParams = null
-            pillView = null
+            bottomScrim = null
             statusView = null
             actionBtn = null
             dotView = null
@@ -275,33 +280,29 @@ class WorkingOverlay(private val context: Context) {
         private val rect = RectF()
         private val matrix = Matrix()
 
-        // Natural Gemini / Pixel-inspired soft ambient palette
+        // Wide, soft Gemini-style ambient indigo/blue edge glow
         private val workingColors = intArrayOf(
-            Color.argb(190, 66, 133, 244),   // Google Blue
-            Color.argb(180, 125, 180, 252),  // Soft Sky
-            Color.argb(170, 226, 232, 240),  // Warm Mist
-            Color.argb(185, 52, 168, 83),    // Soft Emerald
-            Color.argb(190, 66, 133, 244),
+            Color.argb(145, 79, 134, 247),
+            Color.argb(135, 129, 140, 248),
+            Color.argb(120, 165, 180, 252),
+            Color.argb(140, 96, 165, 250),
+            Color.argb(145, 79, 134, 247),
         )
         private val hitlColors = intArrayOf(
-            Color.argb(210, 245, 158, 11),
-            Color.argb(200, 251, 191, 36),
-            Color.argb(190, 253, 230, 138),
-            Color.argb(210, 245, 158, 11),
+            Color.argb(165, 245, 158, 11),
+            Color.argb(150, 251, 191, 36),
+            Color.argb(140, 253, 224, 71),
+            Color.argb(165, 245, 158, 11),
         )
 
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val softGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 26f
-            maskFilter = BlurMaskFilter(28f, BlurMaskFilter.Blur.NORMAL)
-        }
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = 48f
+            maskFilter = BlurMaskFilter(56f, BlurMaskFilter.Blur.NORMAL)
         }
 
         private val animator = ValueAnimator.ofFloat(0f, 360f).apply {
-            duration = 3200L
+            duration = 3600L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener {
@@ -330,17 +331,13 @@ class WorkingOverlay(private val context: Context) {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (width <= 0 || height <= 0) return
-            val inset = 3f
-            rect.set(inset, inset, width - inset, height - inset)
+            rect.set(0f, 0f, width.toFloat(), height.toFloat())
             val colors = if (hitlMode) hitlColors else workingColors
             val shader = SweepGradient(width / 2f, height / 2f, colors, null)
             matrix.setRotate(angle, width / 2f, height / 2f)
             shader.setLocalMatrix(matrix)
-            glowPaint.shader = shader
-            corePaint.shader = shader
-            val radius = 72f
-            canvas.drawRoundRect(rect, radius, radius, glowPaint)
-            canvas.drawRoundRect(rect, radius, radius, corePaint)
+            softGlowPaint.shader = shader
+            canvas.drawRoundRect(rect, 84f, 84f, softGlowPaint)
         }
     }
 }
