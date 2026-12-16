@@ -324,59 +324,57 @@ class WorkingOverlay(private val context: Context) {
             val size = minOf(width, height).toFloat()
             if (size <= 0f) return
 
-            val pad = size * 0.18f
-            val cell = (size - pad * 2f) / 12f
-            val xShift = 0.5f
-            val yShift = -0.25f
+            val pad = size * 0.20f
+            val cell = (size - pad * 2f) / 11f
             val overlap = 0.75f // prevent sub-pixel background seams between blocks
 
             fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
                 canvas.drawRect(
-                    pad + (gx + xShift) * cell - overlap,
-                    pad + (gy + yShift) * cell - overlap,
-                    pad + (gx + xShift + gw) * cell + overlap,
-                    pad + (gy + yShift + gh) * cell + overlap,
+                    pad + gx * cell - overlap,
+                    pad + gy * cell - overlap,
+                    pad + (gx + gw) * cell + overlap,
+                    pad + (gy + gh) * cell + overlap,
                     paint,
                 )
             }
 
             fun tentacle(gx: Float, gy: Float, gw: Float, gh: Float) {
                 canvas.drawRect(
-                    pad + (gx + xShift) * cell,
-                    pad + (gy + yShift) * cell - overlap,
-                    pad + (gx + xShift + gw) * cell,
-                    pad + (gy + yShift + gh) * cell + overlap,
+                    pad + gx * cell,
+                    pad + gy * cell - overlap,
+                    pad + (gx + gw) * cell,
+                    pad + (gy + gh) * cell + overlap,
                     paint,
                 )
             }
 
-            val waveOuterL = if (paused) 0f else (sin(phase.toDouble()) * 0.45).toFloat()
-            val waveInnerL = if (paused) 0f else (sin(phase.toDouble() + 1.1) * 0.40).toFloat()
-            val waveInnerR = if (paused) 0f else (sin(phase.toDouble() + 2.2) * 0.40).toFloat()
-            val waveOuterR = if (paused) 0f else (sin(phase.toDouble() + 3.3) * 0.45).toFloat()
+            val waveOuterL = if (paused) 0f else (sin(phase.toDouble()) * 0.28).toFloat()
+            val waveInnerL = if (paused) 0f else (sin(phase.toDouble() + 0.8) * 0.25).toFloat()
+            val waveInnerR = if (paused) 0f else (sin(phase.toDouble() + 1.6) * 0.25).toFloat()
+            val waveOuterR = if (paused) 0f else (sin(phase.toDouble() + 2.4) * 0.28).toFloat()
 
-            // Head & body (solid, seam-free blocks)
-            px(3f, 1f, 5f, 1f)     // top crown
-            px(2f, 2f, 1f, 5f)     // left wall
-            px(8f, 2f, 1f, 5f)     // right wall
-            px(3f, 2f, 5f, 2f)     // forehead
-            px(3f, 4f, 1f, 2f)     // left cheek
-            px(5f, 4f, 1f, 2f)     // nose bridge
-            px(7f, 4f, 1f, 2f)     // right cheek
-            px(3f, 6f, 5f, 2f)     // chin + base
+            // Exact 11x11 Frame 1.svg head & body (0..11, dead-center)
+            px(3f, 0f, 5f, 1f)     // top crown
+            px(2f, 1f, 1f, 5f)     // left wall
+            px(8f, 1f, 1f, 5f)     // right wall
+            px(3f, 1f, 5f, 2f)     // forehead
+            px(3f, 3f, 1f, 2f)     // left cheek
+            px(5f, 3f, 1f, 2f)     // nose bridge
+            px(7f, 3f, 1f, 2f)     // right cheek
+            px(3f, 5f, 5f, 2f)     // chin + base
 
-            // Initial Frame 1.svg tentacle proportions
-            tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
-            tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
+            // Exact 11x11 tentacles with full 1-cell horizontal gap and gentle wave (no overlap)
+            tentacle(2f, 6.7f, 1f, 2.3f + waveOuterL)
+            tentacle(0f, 9.0f + waveOuterL, 2f, 1f)
 
-            tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
-            tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
+            tentacle(4f, 6.7f, 1f, 3.3f + waveInnerL)
+            tentacle(3f, 10.0f + waveInnerL, 1f, 1f)
 
-            tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
-            tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
+            tentacle(6f, 6.7f, 1f, 3.3f + waveInnerR)
+            tentacle(7f, 10.0f + waveInnerR, 1f, 1f)
 
-            tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
-            tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
+            tentacle(8f, 6.7f, 1f, 2.3f + waveOuterR)
+            tentacle(9f, 9.0f + waveOuterR, 2f, 1f)
         }
     }
 }

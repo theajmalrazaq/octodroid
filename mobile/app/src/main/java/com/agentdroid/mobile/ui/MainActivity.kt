@@ -338,10 +338,16 @@ fun OctodroidScreen() {
                                     icon = Icons.Rounded.AccessibilityNew,
                                     title = "Accessibility",
                                     subtitle = "View and tap screens",
-                                    primaryLabel = "Enable",
-                                    onPrimary = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                                    secondaryLabel = "App Info",
-                                    onSecondary = {
+                                    actionLabel = "Enable",
+                                    onAction = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                                )
+                                HorizontalDivider(color = DividerColor)
+                                PermissionRow(
+                                    icon = Icons.Rounded.Info,
+                                    title = "App Info",
+                                    subtitle = "Allow restricted settings",
+                                    actionLabel = "Open",
+                                    onAction = {
                                         context.startActivity(
                                             Intent(
                                                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -357,10 +363,10 @@ fun OctodroidScreen() {
                             if (!ignoringBattery) {
                                 PermissionRow(
                                     icon = Icons.Rounded.BatteryChargingFull,
-                                    title = "Background",
+                                    title = "Optimization",
                                     subtitle = "Stay active in background",
-                                    primaryLabel = "Allow",
-                                    onPrimary = {
+                                    actionLabel = "Allow",
+                                    onAction = {
                                         context.startActivity(
                                             Intent(
                                                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -706,15 +712,13 @@ private fun PermissionRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
-    primaryLabel: String,
-    onPrimary: () -> Unit,
-    secondaryLabel: String? = null,
-    onSecondary: (() -> Unit)? = null,
+    actionLabel: String,
+    onAction: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onPrimary() }
+            .clickable { onAction() }
             .padding(horizontal = 18.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -744,33 +748,13 @@ private fun PermissionRow(
                 )
             }
         }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (secondaryLabel != null && onSecondary != null) {
-                Text(
-                    secondaryLabel,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = TextMuted,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onSecondary() }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                )
-            }
-            Text(
-                primaryLabel,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = AccentBlue,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onPrimary() }
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-            )
-        }
+        Text(
+            actionLabel,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = AccentBlue,
+            modifier = Modifier.padding(start = 12.dp),
+        )
     }
 }
 
@@ -797,17 +781,15 @@ private fun HeaderOctopus(
 
     Canvas(modifier = modifier) {
         val sz = minOf(size.width, size.height)
-        val pad = sz * 0.18f
-        val cell = (sz - pad * 2f) / 12f
-        val xShift = 0.5f
-        val yShift = -0.25f
+        val pad = sz * 0.20f
+        val cell = (sz - pad * 2f) / 11f
         val overlap = 0.75f
         val color = Color(0xFF040404)
 
         fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
             drawRect(
                 color = color,
-                topLeft = Offset(pad + (gx + xShift) * cell - overlap, pad + (gy + yShift) * cell - overlap),
+                topLeft = Offset(pad + gx * cell - overlap, pad + gy * cell - overlap),
                 size = Size(gw * cell + overlap * 2f, gh * cell + overlap * 2f),
             )
         }
@@ -815,37 +797,37 @@ private fun HeaderOctopus(
         fun tentacle(gx: Float, gy: Float, gw: Float, gh: Float) {
             drawRect(
                 color = color,
-                topLeft = Offset(pad + (gx + xShift) * cell, pad + (gy + yShift) * cell - overlap),
+                topLeft = Offset(pad + gx * cell, pad + gy * cell - overlap),
                 size = Size(gw * cell, gh * cell + overlap * 2f),
             )
         }
 
-        val waveOuterL = if (animate) (sin(phase.toDouble()) * 0.45).toFloat() else 0f
-        val waveInnerL = if (animate) (sin(phase.toDouble() + 1.1) * 0.40).toFloat() else 0f
-        val waveInnerR = if (animate) (sin(phase.toDouble() + 2.2) * 0.40).toFloat() else 0f
-        val waveOuterR = if (animate) (sin(phase.toDouble() + 3.3) * 0.45).toFloat() else 0f
+        val waveOuterL = if (animate) (sin(phase.toDouble()) * 0.28).toFloat() else 0f
+        val waveInnerL = if (animate) (sin(phase.toDouble() + 0.8) * 0.25).toFloat() else 0f
+        val waveInnerR = if (animate) (sin(phase.toDouble() + 1.6) * 0.25).toFloat() else 0f
+        val waveOuterR = if (animate) (sin(phase.toDouble() + 2.4) * 0.28).toFloat() else 0f
 
-        // Head & body (seam-free)
-        px(3f, 1f, 5f, 1f)
-        px(2f, 2f, 1f, 5f)
-        px(8f, 2f, 1f, 5f)
-        px(3f, 2f, 5f, 2f)
-        px(3f, 4f, 1f, 2f)
-        px(5f, 4f, 1f, 2f)
-        px(7f, 4f, 1f, 2f)
-        px(3f, 6f, 5f, 2f)
+        // Exact 11x11 Frame 1.svg head & body (0..11, dead-center)
+        px(3f, 0f, 5f, 1f)
+        px(2f, 1f, 1f, 5f)
+        px(8f, 1f, 1f, 5f)
+        px(3f, 1f, 5f, 2f)
+        px(3f, 3f, 1f, 2f)
+        px(5f, 3f, 1f, 2f)
+        px(7f, 3f, 1f, 2f)
+        px(3f, 5f, 5f, 2f)
 
-        // Initial Frame 1.svg tentacle proportions
-        tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
-        tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
+        // Exact 11x11 tentacles with full 1-cell horizontal gap and gentle wave (no overlap)
+        tentacle(2f, 6.7f, 1f, 2.3f + waveOuterL)
+        tentacle(0f, 9.0f + waveOuterL, 2f, 1f)
 
-        tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
-        tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
+        tentacle(4f, 6.7f, 1f, 3.3f + waveInnerL)
+        tentacle(3f, 10.0f + waveInnerL, 1f, 1f)
 
-        tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
-        tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
+        tentacle(6f, 6.7f, 1f, 3.3f + waveInnerR)
+        tentacle(7f, 10.0f + waveInnerR, 1f, 1f)
 
-        tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
-        tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
+        tentacle(8f, 6.7f, 1f, 2.3f + waveOuterR)
+        tentacle(9f, 9.0f + waveOuterR, 2f, 1f)
     }
 }
