@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
-const CHEATSHEET: &str = r#"AgentDroid Rust CLI (Zero ADB, Zero MCP):
-  agentdroid pair <URL> <TOKEN>          Save phone Wi-Fi URL & token
-  agentdroid apps                        List all installed apps on phone
-  agentdroid dump                        Get compact interactive/viewport screen diff
-  agentdroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
-  agentdroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
-  agentdroid unlock                      Dismiss working overlay & unlock phone screen
-  agentdroid do <step1> [<step2> ...]    Execute batched steps in 1 HTTP round-trip:
+const CHEATSHEET: &str = r#"OctoDroid Rust CLI (Zero ADB, Zero MCP):
+  octodroid pair <URL> <TOKEN>          Save phone Wi-Fi URL & token
+  octodroid apps                        List all installed apps on phone
+  octodroid dump                        Get compact interactive/viewport screen diff
+  octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
+  octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
+  octodroid unlock                      Dismiss working overlay & unlock phone screen
+  octodroid do <step1> [<step2> ...]    Execute batched steps in 1 HTTP round-trip:
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -31,7 +31,15 @@ const CHEATSHEET: &str = r#"AgentDroid Rust CLI (Zero ADB, Zero MCP):
 
 fn pair_file_path() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".agentdroid_bridge.json")
+    let octo = PathBuf::from(&home).join(".octodroid_bridge.json");
+    if octo.is_file() {
+        return octo;
+    }
+    let legacy = PathBuf::from(&home).join(".agentdroid_bridge.json");
+    if legacy.is_file() {
+        return legacy;
+    }
+    octo
 }
 
 fn json_escape(s: &str) -> String {
@@ -101,7 +109,7 @@ fn resolve_connection() -> Result<(String, String), String> {
         }
     }
     if url.is_empty() || token.is_empty() {
-        return Err("Not paired. Run: agentdroid pair <URL> <TOKEN>".to_string());
+        return Err("Not paired. Run: octodroid pair <URL> <TOKEN>".to_string());
     }
     Ok((url, token))
 }
@@ -302,14 +310,15 @@ fn run() -> Result<(), String> {
     match args[0].as_str() {
         "pair" => {
             if args.len() < 3 {
-                return Err("Usage: agentdroid pair <URL> <TOKEN>".to_string());
+                return Err("Usage: octodroid pair <URL> <TOKEN>".to_string());
             }
             let payload = format!(
                 "{{\"url\":{},\"token\":{}}}",
                 json_escape(args[1].trim()),
                 json_escape(args[2].trim())
             );
-            fs::write(pair_file_path(), payload).map_err(|e| e.to_string())?;
+            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            fs::write(PathBuf::from(home).join(".octodroid_bridge.json"), payload).map_err(|e| e.to_string())?;
             println!("{{\"ok\":true,\"paired\":{}}}", json_escape(args[1].trim()));
         }
         "apps" => {
@@ -385,7 +394,7 @@ fn run() -> Result<(), String> {
         }
         "do" => {
             if args.len() < 2 {
-                return Err("Usage: agentdroid do <step1> [<step2> ...]".to_string());
+                return Err("Usage: octodroid do <step1> [<step2> ...]".to_string());
             }
             let (url, token) = resolve_connection()?;
             let mut action_jsons = Vec::with_capacity(args.len() - 1);
@@ -400,7 +409,7 @@ fn run() -> Result<(), String> {
             }
         }
         other => {
-            return Err(format!("Unknown subcommand '{other}'. Run `agentdroid sdk` for help."));
+            return Err(format!("Unknown subcommand '{other}'. Run `octodroid sdk` for help."));
         }
     }
     Ok(())

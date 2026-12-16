@@ -25,18 +25,18 @@ jobs:
         working-directory: mobile
         run: gradle testDebugUnitTest assembleDebug
       - name: Rename APK for release
-        run: cp mobile/app/build/outputs/apk/debug/app-debug.apk mobile/app/build/outputs/apk/debug/agentdroid-mobile.apk
+        run: cp mobile/app/build/outputs/apk/debug/app-debug.apk mobile/app/build/outputs/apk/debug/octodroid-mobile.apk
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: agentdroid-mobile-debug
-          path: mobile/app/build/outputs/apk/debug/agentdroid-mobile.apk
+          name: octodroid-mobile-debug
+          path: mobile/app/build/outputs/apk/debug/octodroid-mobile.apk
       - name: Publish GitHub Release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nightly-{0}', github.sha) }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('AgentDroid Mobile {0}', github.ref_name) || 'AgentDroid Mobile (Latest Build)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('OctoDroid Mobile {0}', github.ref_name) || 'OctoDroid Mobile (Latest Build)' }}
           generate_release_notes: true
           files: |
-            mobile/app/build/outputs/apk/debug/agentdroid-mobile.apk
+            mobile/app/build/outputs/apk/debug/octodroid-mobile.apk

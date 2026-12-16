@@ -96,7 +96,7 @@ fun AgentDroidBridgeScreen() {
         ) {
             Column {
                 Text(
-                    "AgentDroid",
+                    "OctoDroid",
                     fontSize = 24.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color(0xFF111827),
@@ -231,7 +231,7 @@ fun AgentDroidBridgeScreen() {
                     Button(
                         onClick = {
                             clipboard.setText(
-                                AnnotatedString("agentdroid pair ${bridge.url} ${bridge.token}"),
+                                AnnotatedString("octodroid pair ${bridge.url} ${bridge.token}"),
                             )
                             copiedMsg = true
                         },

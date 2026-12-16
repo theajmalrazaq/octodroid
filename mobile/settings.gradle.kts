@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AgentDroidMobile"
+rootProject.name = "OctoDroidMobile"
 include(":app")

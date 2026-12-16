@@ -1,11 +1,11 @@
 [package]
-name = "agentdroid"
+name = "octodroid"
 version = "1.0.0"
 edition = "2021"
-description = "Ultra-fast zero-ADB, zero-MCP Rust CLI for AgentDroid Mobile"
+description = "Ultra-fast zero-ADB, zero-MCP Rust CLI for OctoDroid Mobile"
 
 [[bin]]
-name = "agentdroid"
+name = "octodroid"
 path = "src/main.rs"
 
 [profile.release]

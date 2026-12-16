@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AgentDroid</string>
-    <string name="accessibility_service_label">AgentDroid Action Kernel</string>
-    <string name="accessibility_service_description">On-device UI perception and fast action dispatch for AgentDroid with zero ADB.</string>
+    <string name="app_name">OctoDroid</string>
+    <string name="accessibility_service_label">OctoDroid Action Kernel</string>
+    <string name="accessibility_service_description">On-device UI perception and fast action dispatch for OctoDroid with zero ADB.</string>
 </resources>

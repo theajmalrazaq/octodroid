@@ -45,7 +45,7 @@ class BridgeForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                val notification = buildNotification("Code Mode Wi-Fi Bridge active on :${PhoneBridgeServer.DEFAULT_PORT}")
+                val notification = buildNotification("OctoDroid Wi-Fi Bridge active on :${PhoneBridgeServer.DEFAULT_PORT}")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
@@ -86,7 +86,7 @@ class BridgeForegroundService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "AgentDroid Wi-Fi Bridge",
+                    "OctoDroid Wi-Fi Bridge",
                     NotificationManager.IMPORTANCE_LOW,
                 ),
             )
@@ -104,7 +104,7 @@ class BridgeForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("AgentDroid")
+            .setContentTitle("OctoDroid")
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(pi)

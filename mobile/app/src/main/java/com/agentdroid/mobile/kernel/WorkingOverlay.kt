@@ -25,11 +25,14 @@ import android.widget.TextView
 import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.sin
 
 /**
- * Dual-window TYPE_ACCESSIBILITY_OVERLAY:
+ * Dual-window TYPE_ACCESSIBILITY_OVERLAY for OctoDroid:
  * 1. Soft, wide feathered edge-glow around the entire physical screen (including status & nav bars).
- * 2. Fading black bottom scrim (no pill box) with "AgentDroid is working..." and a clean Skip (×) / Resume control.
+ * 2. Fading black bottom scrim with a rounded Frame 1.svg Octopus badge whose hands/tentacles
+ *    animate while working, plus "OctoDroid is working..." and a clean Skip (✕) / Resume control.
  */
 class WorkingOverlay(private val context: Context) {
 
@@ -41,7 +44,7 @@ class WorkingOverlay(private val context: Context) {
     private var bottomScrim: LinearLayout? = null
     private var statusView: TextView? = null
     private var actionBtn: TextView? = null
-    private var dotView: View? = null
+    private var octopusView: AnimatedOctopusView? = null
 
     private var onSkipCallback: (() -> Unit)? = null
     private var hitlDeferred: CompletableDeferred<Boolean>? = null
@@ -57,7 +60,7 @@ class WorkingOverlay(private val context: Context) {
     ).toInt()
 
     fun show(
-        initialText: String = "AgentDroid is working…",
+        initialText: String = "OctoDroid is working…",
         autoHideMs: Long = 12_000L,
         onSkip: (() -> Unit)? = null,
     ) {
@@ -96,7 +99,6 @@ class WorkingOverlay(private val context: Context) {
                 }
             }
 
-            // Smooth fading black bottom scrim (transparent -> deep black)
             val scrimBg = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
@@ -105,21 +107,26 @@ class WorkingOverlay(private val context: Context) {
                     Color.argb(242, 0, 0, 0),
                 ),
             )
-            val dotBg = GradientDrawable().apply {
+            val badgeBg = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.rgb(173, 208, 255), // #ADD0FF from Frame 1.svg
+                    Color.WHITE,
+                ),
+            ).apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.rgb(96, 165, 250))
             }
 
             val scrim = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
                 background = scrimBg
-                setPadding(dp(24), dp(48), dp(24), dp(28))
+                setPadding(dp(22), dp(48), dp(22), dp(26))
             }
 
-            val dot = View(context).apply {
-                background = dotBg
-                layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+            val octopus = AnimatedOctopusView(context).apply {
+                background = badgeBg
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
                     marginEnd = dp(12)
                     gravity = Gravity.CENTER_VERTICAL
                 }
@@ -127,7 +134,7 @@ class WorkingOverlay(private val context: Context) {
 
             val text = TextView(context).apply {
                 this.text = initialText
-                setTextColor(Color.argb(240, 255, 255, 255))
+                setTextColor(Color.argb(242, 255, 255, 255))
                 textSize = 14f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -138,7 +145,7 @@ class WorkingOverlay(private val context: Context) {
 
             val btn = TextView(context).apply {
                 this.text = "✕"
-                setTextColor(Color.argb(220, 255, 255, 255))
+                setTextColor(Color.argb(225, 255, 255, 255))
                 textSize = 18f
                 setPadding(dp(12), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
@@ -150,7 +157,7 @@ class WorkingOverlay(private val context: Context) {
                     if (pending != null) {
                         hitlDeferred = null
                         pending.complete(true)
-                        setWorkingVisuals("AgentDroid is working…")
+                        setWorkingVisuals("OctoDroid is working…")
                         setTouchBlockingInternal(true)
                     } else {
                         onSkipCallback?.invoke()
@@ -159,13 +166,13 @@ class WorkingOverlay(private val context: Context) {
                 }
             }
 
-            scrim.addView(dot)
+            scrim.addView(octopus)
             scrim.addView(text)
             scrim.addView(btn)
 
             val sParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
-                dp(125),
+                dp(130),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -187,8 +194,9 @@ class WorkingOverlay(private val context: Context) {
                 bottomScrim = scrim
                 statusView = text
                 actionBtn = btn
-                dotView = dot
+                octopusView = octopus
                 glow.startAnimation()
+                octopus.startAnimation()
             }
         }
     }
@@ -238,13 +246,13 @@ class WorkingOverlay(private val context: Context) {
         hitlDeferred = def
         mainHandler.post {
             if (edgeView == null) {
-                show("AgentDroid waiting for input…", autoHideMs = 0L)
+                show("OctoDroid waiting for input…", autoHideMs = 0L)
             }
             edgeView?.setHitlMode(true)
-            statusView?.text = if (prompt.isBlank()) "AgentDroid waiting for input…" else "Waiting: $prompt"
+            octopusView?.setPaused(true)
+            statusView?.text = if (prompt.isBlank()) "OctoDroid waiting for input…" else "Waiting: $prompt"
             actionBtn?.text = "Resume"
             actionBtn?.textSize = 14f
-            (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(251, 191, 36))
             setTouchBlockingInternal(false)
         }
         return def.await()
@@ -252,16 +260,17 @@ class WorkingOverlay(private val context: Context) {
 
     private fun setWorkingVisuals(text: String) {
         edgeView?.setHitlMode(false)
+        octopusView?.setPaused(false)
         statusView?.text = text
         actionBtn?.text = "✕"
         actionBtn?.textSize = 18f
-        (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(96, 165, 250))
     }
 
     fun hide() {
         mainHandler.removeCallbacks(idleHideRunnable)
         mainHandler.post {
             edgeView?.stopAnimation()
+            octopusView?.stopAnimation()
             edgeView?.let { runCatching { wm.removeViewImmediate(it) } }
             bottomScrim?.let { runCatching { wm.removeViewImmediate(it) } }
             edgeView = null
@@ -269,8 +278,97 @@ class WorkingOverlay(private val context: Context) {
             bottomScrim = null
             statusView = null
             actionBtn = null
-            dotView = null
+            octopusView = null
             onSkipCallback = null
+        }
+    }
+
+    /**
+     * Draws the 12x12 pixel-art Octopus from Frame 1.svg inside a rounded badge,
+     * animating its outer and inner tentacles waving smoothly while working.
+     */
+    private class AnimatedOctopusView(context: Context) : View(context) {
+        private var phase = 0f
+        private var paused = false
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(4, 4, 4)
+            style = Paint.Style.FILL
+        }
+
+        private val animator = ValueAnimator.ofFloat(0f, (2.0 * PI).toFloat()).apply {
+            duration = 900L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                phase = it.animatedValue as Float
+                invalidate()
+            }
+        }
+
+        fun startAnimation() {
+            if (!animator.isStarted) animator.start()
+        }
+
+        fun stopAnimation() {
+            animator.cancel()
+        }
+
+        fun setPaused(isPaused: Boolean) {
+            paused = isPaused
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val size = minOf(width, height).toFloat()
+            if (size <= 0f) return
+
+            // Map 12x12 grid into centered 68% of the circular badge
+            val pad = size * 0.18f
+            val cell = (size - pad * 2f) / 12f
+
+            fun px(gx: Float, gy: Float, gw: Float, gh: Float) {
+                canvas.drawRect(
+                    pad + gx * cell,
+                    pad + gy * cell,
+                    pad + (gx + gw) * cell,
+                    pad + (gy + gh) * cell,
+                    paint,
+                )
+            }
+
+            val waveOuterL = if (paused) 0f else (sin(phase.toDouble()) * 0.45).toFloat()
+            val waveInnerL = if (paused) 0f else (sin(phase.toDouble() + 1.1) * 0.40).toFloat()
+            val waveInnerR = if (paused) 0f else (sin(phase.toDouble() + 2.2) * 0.40).toFloat()
+            val waveOuterR = if (paused) 0f else (sin(phase.toDouble() + 3.3) * 0.45).toFloat()
+
+            // Head & body (rows 1..7)
+            px(3f, 1f, 5f, 1f)     // top crown
+            px(2f, 2f, 1f, 5f)     // left wall
+            px(8f, 2f, 1f, 5f)     // right wall
+            px(3f, 2f, 5f, 2f)     // forehead
+            px(3f, 4f, 1f, 2f)     // left cheek
+            px(5f, 4f, 1f, 2f)     // nose bridge
+            px(7f, 4f, 1f, 2f)     // right cheek
+            px(3f, 6f, 5f, 1f)     // chin
+            px(3f, 7f, 5f, 1f)     // base
+
+            // Animated tentacles / hands (4 arms waving independently)
+            // Left outer hand
+            px(2f, 8f + waveOuterL * 0.5f, 1f, 2f)
+            px(0f, 10f + waveOuterL, 2f, 1f)
+
+            // Left inner leg
+            px(4f, 8f + waveInnerL * 0.5f, 1f, 3f)
+            px(3f, 11f + waveInnerL, 1f, 1f)
+
+            // Right inner leg
+            px(6f, 8f + waveInnerR * 0.5f, 1f, 3f)
+            px(7f, 11f + waveInnerR, 1f, 1f)
+
+            // Right outer hand
+            px(8f, 8f + waveOuterR * 0.5f, 1f, 2f)
+            px(9f, 10f + waveOuterR, 2f, 1f)
         }
     }
 
@@ -280,7 +378,6 @@ class WorkingOverlay(private val context: Context) {
         private val rect = RectF()
         private val matrix = Matrix()
 
-        // Wide, soft Gemini-style ambient indigo/blue edge glow
         private val workingColors = intArrayOf(
             Color.argb(145, 79, 134, 247),
             Color.argb(135, 129, 140, 248),
