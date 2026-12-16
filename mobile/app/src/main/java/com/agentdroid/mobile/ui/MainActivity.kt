@@ -709,6 +709,14 @@ private fun HeaderOctopus(
             )
         }
 
+        fun tentacle(gx: Float, gy: Float, gw: Float, gh: Float) {
+            drawRect(
+                color = color,
+                topLeft = Offset(pad + gx * cell, pad + gy * cell - overlap),
+                size = Size(gw * cell, gh * cell + overlap * 2f),
+            )
+        }
+
         val waveOuterL = if (animate) (sin(phase.toDouble()) * 0.45).toFloat() else 0f
         val waveInnerL = if (animate) (sin(phase.toDouble() + 1.1) * 0.40).toFloat() else 0f
         val waveInnerR = if (animate) (sin(phase.toDouble() + 2.2) * 0.40).toFloat() else 0f
@@ -724,17 +732,17 @@ private fun HeaderOctopus(
         px(7f, 4f, 1f, 2f)
         px(3f, 6f, 5f, 2f)
 
-        // Animated tentacles with overlapping joints so bg never bleeds through
-        px(2f, 7.6f, 1f, 2.8f + waveOuterL)
-        px(0f, 9.6f + waveOuterL, 2.6f, 1f)
+        // Animated tentacles with clean horizontal spacing and solid vertical joints
+        tentacle(2f, 7.6f, 1f, 2.8f + waveOuterL)
+        tentacle(0f, 9.6f + waveOuterL, 2.15f, 1f)
 
-        px(4f, 7.6f, 1f, 3.8f + waveInnerL)
-        px(3f, 10.6f + waveInnerL, 1.6f, 1f)
+        tentacle(4f, 7.6f, 1f, 3.8f + waveInnerL)
+        tentacle(3f, 10.6f + waveInnerL, 1.15f, 1f)
 
-        px(6f, 7.6f, 1f, 3.8f + waveInnerR)
-        px(6.4f, 10.6f + waveInnerR, 1.6f, 1f)
+        tentacle(6f, 7.6f, 1f, 3.8f + waveInnerR)
+        tentacle(6.85f, 10.6f + waveInnerR, 1.15f, 1f)
 
-        px(8f, 7.6f, 1f, 2.8f + waveOuterR)
-        px(8.4f, 9.6f + waveOuterR, 2.6f, 1f)
+        tentacle(8f, 7.6f, 1f, 2.8f + waveOuterR)
+        tentacle(8.85f, 9.6f + waveOuterR, 2.15f, 1f)
     }
 }
