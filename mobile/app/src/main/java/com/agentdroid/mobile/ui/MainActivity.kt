@@ -311,52 +311,67 @@ fun OctodroidScreen() {
             }
         }
 
-        // Smooth Permission Alerts (borderless)
+        // Ding Dang grouped Permission Card
         item {
             AnimatedVisibility(
-                visible = !serviceConnected,
+                visible = !serviceConnected || !ignoringBattery,
                 enter = fadeIn(tween(250)) + expandVertically(),
                 exit = fadeOut(tween(200)) + shrinkVertically(),
             ) {
-                PermissionCard(
-                    icon = Icons.Rounded.AccessibilityNew,
-                    title = "Accessibility required",
-                    description = "On Android 13+, open App Info → ⋮ → Allow restricted settings first.",
-                    primaryLabel = "Enable",
-                    onPrimary = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                    secondaryLabel = "App Info",
-                    onSecondary = {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${context.packageName}"),
-                            ),
-                        )
-                    },
-                )
-            }
-        }
-
-        item {
-            AnimatedVisibility(
-                visible = !ignoringBattery,
-                enter = fadeIn(tween(250)) + expandVertically(),
-                exit = fadeOut(tween(200)) + shrinkVertically(),
-            ) {
-                PermissionCard(
-                    icon = Icons.Rounded.BatteryChargingFull,
-                    title = "Background activity",
-                    description = "Keep Octodroid ready without battery pauses.",
-                    primaryLabel = "Allow",
-                    onPrimary = {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
-                            ),
-                        )
-                    },
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Permissions",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = TextMuted,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = CardSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            if (!serviceConnected) {
+                                PermissionRow(
+                                    icon = Icons.Rounded.AccessibilityNew,
+                                    title = "Accessibility service",
+                                    subtitle = "Required to view and tap screens",
+                                    primaryLabel = "Enable",
+                                    onPrimary = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                                    secondaryLabel = "App Info",
+                                    onSecondary = {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${context.packageName}"),
+                                            ),
+                                        )
+                                    },
+                                )
+                                if (!ignoringBattery) {
+                                    HorizontalDivider(color = DividerColor)
+                                }
+                            }
+                            if (!ignoringBattery) {
+                                PermissionRow(
+                                    icon = Icons.Rounded.BatteryChargingFull,
+                                    title = "Background activity",
+                                    subtitle = "Keep Octodroid ready without pauses",
+                                    primaryLabel = "Allow",
+                                    onPrimary = {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                Uri.parse("package:${context.packageName}"),
+                                            ),
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -415,65 +430,69 @@ fun OctodroidScreen() {
             }
         }
 
-        // Activity Section
+        // Activity Section (Ding Dang grouped card)
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .padding(start = 4.dp, top = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     "Activity",
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Normal,
                     color = TextMuted,
                 )
                 if (bridge.logs.isNotEmpty()) {
                     Text(
                         "Clear",
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = AccentBlue,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { BridgeState.clearLogs() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
             }
         }
 
-        if (bridge.logs.isEmpty()) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = CardSurface,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = CardSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(),
+            ) {
+                if (bridge.logs.isEmpty()) {
                     Text(
                         "No recent actions yet.",
-                        fontSize = 13.sp,
+                        fontSize = 13.5.sp,
                         color = TextSubtle,
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 18.dp),
                     )
-                }
-            }
-        } else {
-            items(bridge.logs.reversed()) { line ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = CardSurface,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        line,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = TextPrimary,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
+                } else {
+                    val reversedLogs = bridge.logs.reversed()
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        reversedLogs.forEachIndexed { idx, line ->
+                            Text(
+                                line,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = TextPrimary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 13.dp),
+                            )
+                            if (idx < reversedLogs.lastIndex) {
+                                HorizontalDivider(color = DividerColor)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -676,79 +695,68 @@ private fun SleekToggle(
 }
 
 @Composable
-private fun PermissionCard(
+private fun PermissionRow(
     icon: ImageVector,
     title: String,
-    description: String,
+    subtitle: String,
     primaryLabel: String,
     onPrimary: () -> Unit,
     secondaryLabel: String? = null,
     onSecondary: (() -> Unit)? = null,
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = CardSurface,
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onPrimary() }
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.weight(1f),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x14FFFFFF)),
+                contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(18.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                    Text(description, fontSize = 12.sp, color = TextMuted)
-                }
-                if (secondaryLabel == null) {
-                    Button(
-                        onClick = onPrimary,
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BtnPrimaryBg,
-                            contentColor = BtnPrimaryText,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Text(primaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
+                Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(19.dp))
             }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.Normal, color = TextPrimary)
+                Text(subtitle, fontSize = 12.5.sp, color = TextMuted)
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (secondaryLabel != null && onSecondary != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onSecondary,
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = InnerCodeBg,
-                            contentColor = TextPrimary,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f).height(36.dp),
-                    ) {
-                        Text(secondaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                    Button(
-                        onClick = onPrimary,
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BtnPrimaryBg,
-                            contentColor = BtnPrimaryText,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f).height(36.dp),
-                    ) {
-                        Text(primaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
+                Text(
+                    secondaryLabel,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onSecondary() }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                )
             }
+            Text(
+                primaryLabel,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = AccentBlue,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onPrimary() }
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+            )
         }
     }
 }
