@@ -46,6 +46,10 @@ class WorkingOverlay(private val context: Context) {
     private var onSkipCallback: (() -> Unit)? = null
     private var hitlDeferred: CompletableDeferred<Boolean>? = null
     private val idleHideRunnable = Runnable { hide() }
+    private var actionPillBg: GradientDrawable? = null
+
+    @Volatile
+    var persistentSession: Boolean = false
 
     @Volatile
     var skipEdgeGlow: Boolean = false
@@ -59,12 +63,15 @@ class WorkingOverlay(private val context: Context) {
     fun show(
         initialText: String = "Octodroid is working…",
         autoHideMs: Long = 12_000L,
+        persistent: Boolean = false,
         onSkip: (() -> Unit)? = null,
     ) {
+        if (persistent) persistentSession = true
+        val effectiveAutoHide = if (persistentSession) 0L else autoHideMs
         onSkipCallback = onSkip
         mainHandler.removeCallbacks(idleHideRunnable)
-        if (autoHideMs > 0 && hitlDeferred == null) {
-            mainHandler.postDelayed(idleHideRunnable, autoHideMs)
+        if (effectiveAutoHide > 0 && hitlDeferred == null) {
+            mainHandler.postDelayed(idleHideRunnable, effectiveAutoHide)
         }
 
         mainHandler.post {
@@ -112,9 +119,10 @@ class WorkingOverlay(private val context: Context) {
                 cornerRadius = dp(18).toFloat()
             }
             val pillBg = GradientDrawable().apply {
-                setColor(Color.WHITE)
+                setColor(Color.rgb(239, 68, 68)) // Red #EF4444
                 cornerRadius = dp(999).toFloat()
             }
+            actionPillBg = pillBg
 
             val scrim = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -150,7 +158,7 @@ class WorkingOverlay(private val context: Context) {
             val btn = TextView(context).apply {
                 this.text = "Stop"
                 background = pillBg
-                setTextColor(Color.BLACK)
+                setTextColor(Color.WHITE)
                 setTypeface(typeface, Typeface.BOLD)
                 textSize = 14f
                 gravity = Gravity.CENTER
@@ -167,6 +175,7 @@ class WorkingOverlay(private val context: Context) {
                         setWorkingVisuals("Octodroid is working…")
                         setTouchBlockingInternal(true)
                     } else {
+                        persistentSession = false
                         onSkipCallback?.invoke()
                         hide()
                     }
@@ -208,13 +217,24 @@ class WorkingOverlay(private val context: Context) {
     }
 
     fun update(text: String, autoHideMs: Long = 12_000L) {
+        val effectiveAutoHide = if (persistentSession) 0L else autoHideMs
         mainHandler.removeCallbacks(idleHideRunnable)
-        if (autoHideMs > 0 && hitlDeferred == null) {
-            mainHandler.postDelayed(idleHideRunnable, autoHideMs)
+        if (effectiveAutoHide > 0 && hitlDeferred == null) {
+            mainHandler.postDelayed(idleHideRunnable, effectiveAutoHide)
         }
         mainHandler.post {
             if (hitlDeferred == null) {
                 statusView?.text = text
+            }
+        }
+    }
+
+    fun returnToIdleIfPersistent() {
+        if (!persistentSession) return
+        mainHandler.removeCallbacks(idleHideRunnable)
+        mainHandler.post {
+            if (persistentSession && hitlDeferred == null) {
+                setWorkingVisuals("Idle · Waiting for task…")
             }
         }
     }
@@ -256,6 +276,8 @@ class WorkingOverlay(private val context: Context) {
             }
             octopusView?.setPaused(true)
             statusView?.text = if (prompt.isBlank()) "Octodroid waiting for input…" else "Waiting: $prompt"
+            actionPillBg?.setColor(Color.rgb(244, 241, 236))
+            actionBtn?.setTextColor(Color.rgb(14, 16, 20))
             actionBtn?.text = "Resume"
             setTouchBlockingInternal(false)
         }
@@ -265,10 +287,13 @@ class WorkingOverlay(private val context: Context) {
     private fun setWorkingVisuals(text: String) {
         octopusView?.setPaused(false)
         statusView?.text = text
+        actionPillBg?.setColor(Color.rgb(239, 68, 68))
+        actionBtn?.setTextColor(Color.WHITE)
         actionBtn?.text = "Stop"
     }
 
     fun hide() {
+        persistentSession = false
         mainHandler.removeCallbacks(idleHideRunnable)
         mainHandler.post {
             octopusView?.stopAnimation()
@@ -279,6 +304,7 @@ class WorkingOverlay(private val context: Context) {
             bottomScrim = null
             statusView = null
             actionBtn = null
+            actionPillBg = null
             octopusView = null
             onSkipCallback = null
         }

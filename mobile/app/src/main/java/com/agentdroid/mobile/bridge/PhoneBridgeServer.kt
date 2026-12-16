@@ -297,6 +297,7 @@ class PhoneBridgeServer(
                     }
                     val allOk = outcomes.all { it.ok }
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
+                    svc.finishWorkingOverlayStep()
                     writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, outcomes, lastDiff)), keepAlive = keepAlive)
                 }
                 else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""", keepAlive = keepAlive)

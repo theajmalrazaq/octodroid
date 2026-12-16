@@ -47,6 +47,7 @@ interface ScreenController {
     suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75): Triple<ByteArray, Int, Int>? = null
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
+    fun finishWorkingOverlayStep() {}
     fun hideWorkingOverlay() {}
 }
 
@@ -92,12 +93,20 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         super.onDestroy()
     }
 
+    fun startIdleControlOverlay() {
+        overlay.show("Idle · Waiting for task…", autoHideMs = 0L, persistent = true)
+    }
+
     override fun showWorkingOverlay(status: String, onStop: () -> Unit) {
-        overlay.show(status, autoHideMs = 12_000L, onSkip = onStop)
+        overlay.show(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L, onSkip = onStop)
     }
 
     override fun updateWorkingOverlay(status: String) {
-        overlay.update(status, autoHideMs = 12_000L)
+        overlay.update(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L)
+    }
+
+    override fun finishWorkingOverlayStep() {
+        overlay.returnToIdleIfPersistent()
     }
 
     override fun hideWorkingOverlay() {
