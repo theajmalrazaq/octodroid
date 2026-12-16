@@ -444,7 +444,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     while (System.currentTimeMillis() < deadline) {
                         val curPkg = activePackageName()
                         val pkgReady = if (targetPkg != null) {
-                            curPkg.equals(targetPkg, ignoreCase = true)
+                            curPkg.equals(targetPkg, ignoreCase = true) ||
+                                curPkg.startsWith("$targetPkg.", ignoreCase = true)
                         } else {
                             curPkg.isNotBlank() && !curPkg.contains("launcher")
                         }
