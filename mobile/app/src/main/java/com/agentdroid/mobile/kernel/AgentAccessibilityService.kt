@@ -39,6 +39,7 @@ interface ScreenController {
         settleMs: Long = 1200L,
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
+    fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
     fun hideWorkingOverlay() {}
@@ -72,6 +73,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private val diffEngine = ScreenDiffEngine()
     private val overlay by lazy { WorkingOverlay(this) }
     private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
+    @Volatile
+    private var cachedApps: List<Pair<String, String>> = emptyList()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -378,25 +381,42 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         )
     }
 
+    override fun listInstalledApps(forceRefresh: Boolean): List<Pair<String, String>> {
+        if (!forceRefresh && cachedApps.isNotEmpty()) return cachedApps
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(launcherIntent, 0)
+        }
+        val list = resolved.map {
+            it.loadLabel(packageManager).toString().trim() to it.activityInfo.packageName
+        }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
+        cachedApps = list
+        return list
+    }
+
     override fun launchPackage(packageName: String): Boolean {
         val query = packageName.trim()
         if (query.isEmpty()) return false
         var intent = packageManager.getLaunchIntentForPackage(query)
         if (intent == null) {
-            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.queryIntentActivities(launcherIntent, 0)
-            }
-            val match = resolved.firstOrNull {
-                it.loadLabel(packageManager).toString().equals(query, ignoreCase = true)
-            } ?: resolved.firstOrNull {
-                it.loadLabel(packageManager).toString().contains(query, ignoreCase = true)
-            }
+            val apps = listInstalledApps()
+            val q = query.lowercase()
+            val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
+            val match = apps.firstOrNull { it.first.equals(query, ignoreCase = true) }
+                ?: apps.firstOrNull { it.first.lowercase().contains(q) }
+                ?: apps.firstOrNull { (label, pkg) ->
+                    tokens.isNotEmpty() && tokens.all { tok ->
+                        label.lowercase().contains(tok) || pkg.lowercase().contains(tok)
+                    }
+                }
+                ?: apps.firstOrNull { (label, _) ->
+                    label.length >= 3 && q.contains(label.lowercase())
+                }
             if (match != null) {
-                intent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+                intent = packageManager.getLaunchIntentForPackage(match.second)
             }
         }
         if (intent == null) return false

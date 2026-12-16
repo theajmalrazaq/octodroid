@@ -21,6 +21,20 @@ class _MockPhoneHandler(BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             return
+        if self.path.startswith("/apps"):
+            body = json.dumps({
+                "ok": True,
+                "apps": [
+                    {"name": "Maps", "packageName": "com.google.android.apps.maps"},
+                    {"name": "WhatsApp", "packageName": "com.whatsapp"},
+                ],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/dump":
             body = json.dumps({
                 "ok": True,
@@ -63,14 +77,15 @@ class TestPureCodeMode(unittest.TestCase):
             out = run_codemode(
                 phone,
                 (
+                    "apps = phone.apps()\n"
                     "phone.launch('Google Maps')\n"
-                    "ui = phone.dump()\n"
+                    "ui = phone.wait_for('3 hr 42 min', timeout=2.0)\n"
                     "eta = phone.capture(r'([0-9]+ hr [0-9]+ min)')\n"
-                    "return {'pkg': ui['packageName'], 'eta': eta}"
+                    "return {'apps_count': len(apps), 'pkg': ui['packageName'], 'eta': eta}"
                 ),
             )
             self.assertTrue(out["ok"], out)
-            self.assertEqual(out["result"], {"pkg": "com.google.android.apps.maps", "eta": "3 hr 42 min"})
+            self.assertEqual(out["result"], {"apps_count": 2, "pkg": "com.google.android.apps.maps", "eta": "3 hr 42 min"})
         finally:
             server.shutdown()
             server.server_close()

@@ -50,6 +50,18 @@ data class BridgeDumpResponse(
 )
 
 @Serializable
+data class BridgeAppEntry(
+    val name: String,
+    val packageName: String,
+)
+
+@Serializable
+data class BridgeAppsResponse(
+    val ok: Boolean,
+    val apps: List<BridgeAppEntry>,
+)
+
+@Serializable
 data class BridgeActResponse(
     val ok: Boolean,
     val outcomes: List<ActionOutcome>,
@@ -117,6 +129,8 @@ class PhoneBridgeServer(
 
         s.launch {
             runCatching {
+                // Pre-warm installed apps cache in background on startup
+                AgentAccessibilityService.instance?.listInstalledApps(forceRefresh = true)
                 var ss: ServerSocket? = null
                 var lastErr: Exception? = null
                 for (candidatePort in preferredPort..(preferredPort + 10)) {
@@ -202,6 +216,12 @@ class PhoneBridgeServer(
             when {
                 method == "GET" && path == "/health" -> {
                     writeJson(output, 200, """{"ok":true,"service":"agentdroid-mobile"}""")
+                }
+                method == "GET" && path == "/apps" -> {
+                    val refresh = reqLine[1].contains("refresh=1")
+                    val apps = svc.listInstalledApps(forceRefresh = refresh)
+                        .map { (name, pkg) -> BridgeAppEntry(name = name, packageName = pkg) }
+                    writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)))
                 }
                 method == "GET" && path == "/dump" -> {
                     val snap = svc.dumpSnapshot(interactiveOnly = true, viewportOnly = true)

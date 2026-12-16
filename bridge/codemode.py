@@ -24,6 +24,7 @@ import urllib.request
 PAIR_FILE = Path.home() / ".agentdroid_bridge.json"
 
 SDK_CHEATSHEET = """AgentDroid Code Mode (`phone` SDK — Zero MCP, Zero ADB):
+  phone.apps(refresh=False)        # List all installed apps [{name, packageName}] (cached)
   phone.launch(app_or_pkg)         # Open app by name ('Google Maps', 'WhatsApp') or package
   phone.dump()                     # Compact interactive-only, viewport-only UI diff
   phone.click(sel, expect='')      # Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -32,6 +33,7 @@ SDK_CHEATSHEET = """AgentDroid Code Mode (`phone` SDK — Zero MCP, Zero ADB):
   phone.scroll_to(sel)             # Scroll until selector is visible
   phone.capture(regex, sel='')     # Extract regex group from node or screen
   phone.exists(text)               # Case-insensitive check against latest screen diff
+  phone.wait_for(text, timeout=5)  # Wait dynamically until text appears on screen
   phone.back() / phone.home()      # System navigation
   phone.dismiss()                  # Auto-dismiss system permission/ANR dialogs
   phone.hide_keyboard()            # Hide soft keyboard
@@ -49,6 +51,7 @@ class Phone:
         self.token = token.strip()
         self.timeout = timeout
         self._last_obs = ""
+        self._apps_cache: list[dict[str, str]] | None = None
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -68,10 +71,28 @@ class Phone:
             body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"PhoneBridge HTTP {exc.code}: {body}") from exc
 
+    def apps(self, refresh: bool = False) -> list[dict[str, str]]:
+        if refresh or self._apps_cache is None:
+            path = "/apps?refresh=1" if refresh else "/apps"
+            res = self._request("GET", path)
+            self._apps_cache = list(res.get("apps") or [])
+        return self._apps_cache
+
     def dump(self) -> dict[str, Any]:
         res = self._request("GET", "/dump")
         self._last_obs = str(res.get("formatted") or "")
         return res
+
+    def wait_for(self, text: str, timeout: float = 5.0, interval: float = 0.25) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        needle = text.lower()
+        while True:
+            ui = self.dump()
+            if needle in self._last_obs.lower():
+                return ui
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for '{text}' after {timeout}s")
+            time.sleep(interval)
 
     def exists(self, text: str) -> bool:
         if not self._last_obs:
