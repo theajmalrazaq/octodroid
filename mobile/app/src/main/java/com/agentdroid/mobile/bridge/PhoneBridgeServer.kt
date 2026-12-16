@@ -34,11 +34,16 @@ data class BridgeAction(
     val expect: String = "",
     val pattern: String = "",
     val ifVisible: String = "",
+    val settleMs: Long? = null,
+    val quietWindowMs: Long? = null,
+    val fast: Boolean = false,
 )
 
 @Serializable
 data class BridgeActRequest(
     val actions: List<BridgeAction> = emptyList(),
+    val fastBatch: Boolean = false,
+    val verbose: Boolean = false,
 )
 
 @Serializable
@@ -274,9 +279,13 @@ class PhoneBridgeServer(
                     }
                     val outcomes = mutableListOf<ActionOutcome>()
                     runBlocking {
-                        for (act in req.actions) {
+                        for ((idx, act) in req.actions.withIndex()) {
                             if (userCancelled) break
-                            svc.updateWorkingOverlay(formatHumanStatus(act))
+                            val isLast = idx == req.actions.lastIndex
+                            val isFast = act.fast || (req.fastBatch && !isLast)
+                            if (!req.fastBatch || idx == 0 || isLast) {
+                                svc.updateWorkingOverlay(formatHumanStatus(act))
+                            }
                             val out = svc.execute(
                                 type = act.type,
                                 selector = act.selector,
@@ -289,6 +298,9 @@ class PhoneBridgeServer(
                                 expect = act.expect,
                                 pattern = act.pattern,
                                 ifVisible = act.ifVisible,
+                                settleMs = act.settleMs ?: if (isFast) 90L else 1200L,
+                                quietWindowMs = act.quietWindowMs ?: if (isFast) 25L else 120L,
+                                skipDiff = isFast && !req.verbose,
                             )
                             outcomes += out
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
@@ -297,8 +309,9 @@ class PhoneBridgeServer(
                     }
                     val allOk = outcomes.all { it.ok }
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
+                    val compactOutcomes = if (req.verbose) outcomes else outcomes.map { it.copy(diffText = "") }
                     svc.finishWorkingOverlayStep()
-                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, outcomes, lastDiff)), keepAlive = keepAlive)
+                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, compactOutcomes, lastDiff)), keepAlive = keepAlive)
                 }
                 else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""", keepAlive = keepAlive)
             }

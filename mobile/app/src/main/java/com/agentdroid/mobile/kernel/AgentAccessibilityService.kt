@@ -41,6 +41,8 @@ interface ScreenController {
         pattern: String = "",
         ifVisible: String = "",
         settleMs: Long = 1200L,
+        quietWindowMs: Long = 120L,
+        skipDiff: Boolean = false,
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
@@ -235,6 +237,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         pattern: String,
         ifVisible: String,
         settleMs: Long,
+        quietWindowMs: Long,
+        skipDiff: Boolean,
     ): ActionOutcome {
         val totalStart = System.currentTimeMillis()
         var resolveMs = 0L
@@ -244,7 +248,16 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         var err: String? = null
         var captured: String? = null
 
-        val snap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+        val lowerType = type.lowercase()
+        val needsPreSnapshot = ifVisible.isNotBlank() || lowerType !in setOf(
+            "launch", "open_url", "back", "home", "recents",
+            "wait", "tap", "tap_pct", "hitl", "wait_human", "hide_keyboard",
+        )
+        val snap = if (needsPreSnapshot) {
+            dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+        } else {
+            ScreenSnapshot(currentPackageName(), emptyList())
+        }
         val uiNodes = snap.nodes
 
         // Conditional guard: if_visible only runs when needle is present on screen
@@ -371,11 +384,29 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "home" -> dispatchMs = measureTimeMillis { ok = performGlobalAction(GLOBAL_ACTION_HOME) }
             "recents" -> dispatchMs = measureTimeMillis { ok = performGlobalAction(GLOBAL_ACTION_RECENTS) }
             "launch" -> {
-                dispatchMs = measureTimeMillis { ok = launchPackage(selector.ifBlank { text }) }
-                if (!ok) err = "Could not launch package '${selector.ifBlank { text }}'"
+                val query = selector.ifBlank { text }
+                val targetPkg = resolveLaunchPackage(query)
+                dispatchMs = measureTimeMillis { ok = launchPackage(query) }
+                if (!ok) {
+                    err = "Could not launch package '$query'"
+                } else {
+                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 3000L)
+                    while (System.currentTimeMillis() < deadline) {
+                        val curPkg = currentPackageName()
+                        val pkgReady = if (targetPkg != null) {
+                            curPkg.equals(targetPkg, ignoreCase = true)
+                        } else {
+                            curPkg.isNotBlank() && !curPkg.contains("launcher")
+                        }
+                        if (pkgReady && rootInActiveWindow != null) break
+                        settler.awaitSettle(quietWindowMs = 80L, maxWaitMs = 300L)
+                    }
+                    settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
+                }
             }
             "open_url" -> {
                 val url = selector.ifBlank { text }.trim()
+                val prevPkg = currentPackageName()
                 dispatchMs = measureTimeMillis {
                     ok = runCatching {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -384,7 +415,22 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         startActivity(intent)
                     }.isSuccess
                 }
-                if (!ok) err = "Could not open URL '$url'"
+                if (!ok) {
+                    err = "Could not open URL '$url'"
+                } else {
+                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 2500L)
+                    while (System.currentTimeMillis() < deadline) {
+                        val curPkg = currentPackageName()
+                        if ((curPkg.isNotBlank() && curPkg != prevPkg) ||
+                            curPkg.contains("chrome", ignoreCase = true) ||
+                            curPkg.contains("browser", ignoreCase = true)
+                        ) {
+                            break
+                        }
+                        settler.awaitSettle(quietWindowMs = 80L, maxWaitMs = 300L)
+                    }
+                    settler.awaitSettle(quietWindowMs = 120L, maxWaitMs = 500L)
+                }
             }
             "wait" -> {
                 delay(450L)
@@ -451,24 +497,30 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             else -> err = "Unknown action type: $type"
         }
 
-        val skipSettle = type.lowercase() in setOf("wait", "wait_for", "wait_text", "wait_any", "wait_gone", "hitl", "wait_human", "capture", "scroll_to")
-        var settledBy = "skipped"
-        val effectiveSettleMs = if (type.equals("launch", ignoreCase = true)) maxOf(settleMs, 2500L) else settleMs
+        val skipSettle = lowerType in setOf(
+            "wait", "wait_for", "wait_text", "wait_any", "wait_gone",
+            "hitl", "wait_human", "capture", "scroll_to", "launch", "open_url",
+        )
+        var settledBy = if (lowerType in setOf("launch", "open_url")) "window_sync" else "skipped"
         val settleElapsed = if (ok && !skipSettle) {
             measureTimeMillis {
-                settledBy = settler.awaitSettle(quietWindowMs = 150L, maxWaitMs = effectiveSettleMs)
+                settledBy = settler.awaitSettle(quietWindowMs = quietWindowMs, maxWaitMs = settleMs)
             }
         } else 0L
 
         var diffText = ""
-        val diffMs = measureTimeMillis {
-            val after = dumpSnapshot(interactiveOnly = true, viewportOnly = true)
-            diffText = diffEngine.formatObservation(after)
-            if (ok && expect.isNotBlank() && !diffText.contains(expect, ignoreCase = true)) {
-                val fullText = after.nodes.joinToString(" ") { "${it.label} ${it.desc}" }
-                if (!fullText.contains(expect, ignoreCase = true)) {
-                    ok = false
-                    err = "Expected '$expect' after $type($selector) not found"
+        val diffMs = if (skipDiff && ok && expect.isBlank()) {
+            0L
+        } else {
+            measureTimeMillis {
+                val after = dumpSnapshot(interactiveOnly = true, viewportOnly = true)
+                diffText = diffEngine.formatObservation(after)
+                if (ok && expect.isNotBlank() && !diffText.contains(expect, ignoreCase = true)) {
+                    val fullText = after.nodes.joinToString(" ") { "${it.label} ${it.desc}" }
+                    if (!fullText.contains(expect, ignoreCase = true)) {
+                        ok = false
+                        err = "Expected '$expect' after $type($selector) not found"
+                    }
                 }
             }
         }
@@ -542,29 +594,28 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return Triple(out.toByteArray(), screenW, screenH)
     }
 
-    override fun launchPackage(packageName: String): Boolean {
-        val query = packageName.trim()
-        if (query.isEmpty()) return false
-        var intent = packageManager.getLaunchIntentForPackage(query)
-        if (intent == null) {
-            val apps = listInstalledApps()
-            val q = query.lowercase()
-            val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
-            val match = apps.firstOrNull { it.first.equals(query, ignoreCase = true) }
-                ?: apps.firstOrNull { it.first.lowercase().contains(q) }
-                ?: apps.firstOrNull { (label, pkg) ->
-                    tokens.isNotEmpty() && tokens.all { tok ->
-                        label.lowercase().contains(tok) || pkg.lowercase().contains(tok)
-                    }
+    private fun resolveLaunchPackage(query: String): String? {
+        val qTrim = query.trim()
+        if (qTrim.isEmpty()) return null
+        if (packageManager.getLaunchIntentForPackage(qTrim) != null) return qTrim
+        val apps = listInstalledApps()
+        val q = qTrim.lowercase()
+        val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
+        return (apps.firstOrNull { it.first.equals(qTrim, ignoreCase = true) }
+            ?: apps.firstOrNull { it.first.lowercase().contains(q) }
+            ?: apps.firstOrNull { (label, pkg) ->
+                tokens.isNotEmpty() && tokens.all { tok ->
+                    label.lowercase().contains(tok) || pkg.lowercase().contains(tok)
                 }
-                ?: apps.firstOrNull { (label, _) ->
-                    label.length >= 3 && q.contains(label.lowercase())
-                }
-            if (match != null) {
-                intent = packageManager.getLaunchIntentForPackage(match.second)
             }
-        }
-        if (intent == null) return false
+            ?: apps.firstOrNull { (label, _) ->
+                label.length >= 3 && q.contains(label.lowercase())
+            })?.second
+    }
+
+    override fun launchPackage(packageName: String): Boolean {
+        val pkg = resolveLaunchPackage(packageName) ?: return false
+        val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
         return true

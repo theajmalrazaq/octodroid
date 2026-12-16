@@ -1,18 +1,20 @@
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
+use serde_json::{json, Value};
 
 const CHEATSHEET: &str = r#"Octodroid CLI:
-  octodroid pair <URL> <TOKEN>          Save phone Wi-Fi URL & token
+  octodroid pair <URL> <TOKEN>          Save phone URL & token
+  octodroid mcp                         Start persistent keep-alive MCP server (stdio)
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
   octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
-  octodroid do <step1> [<step2> ...]    Execute batched steps in 1 HTTP round-trip:
+  octodroid do [--fast] [--compact] <step1> [<step2> ...]
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -146,7 +148,16 @@ fn try_adb_forward_for_localhost(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn http_request_raw(
+fn build_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(10))
+        .build()
+}
+
+fn http_request_raw_with_agent(
+    agent: &ureq::Agent,
     base_url: &str,
     token: &str,
     method: &str,
@@ -155,11 +166,6 @@ fn http_request_raw(
 ) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
     let base = normalize_base_url(base_url);
     let full_url = format!("{base}{path}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(10))
-        .build();
 
     let send_once = || {
         let mut req = agent
@@ -201,6 +207,30 @@ fn http_request_raw(
     Ok((status, sw, sh, bytes))
 }
 
+fn http_request_raw(
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+    let agent = build_agent();
+    http_request_raw_with_agent(&agent, base_url, token, method, path, body)
+}
+
+fn http_request_with_agent(
+    agent: &ureq::Agent,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let (status, _sw, _sh, bytes) =
+        http_request_raw_with_agent(agent, base_url, token, method, path, body)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
 fn http_request(
     base_url: &str,
     token: &str,
@@ -208,8 +238,171 @@ fn http_request(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let (status, _sw, _sh, bytes) = http_request_raw(base_url, token, method, path, body)?;
-    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+    let agent = build_agent();
+    http_request_with_agent(&agent, base_url, token, method, path, body)
+}
+
+fn compact_act_response(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+    let diff = v.get("diffText").and_then(|s| s.as_str()).unwrap_or("");
+    let mut captured: Vec<Value> = Vec::new();
+    let mut first_err: Option<String> = None;
+    if let Some(arr) = v.get("outcomes").and_then(|o| o.as_array()) {
+        for o in arr {
+            if let Some(c) = o.get("capturedValue").filter(|c| !c.is_null()) {
+                captured.push(c.clone());
+            }
+            if first_err.is_none() && o.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                first_err = o.get("error").and_then(|e| e.as_str()).map(|s| s.to_string());
+            }
+        }
+    }
+    json!({
+        "ok": ok,
+        "captured": captured,
+        "error": first_err,
+        "diffText": diff,
+    })
+    .to_string()
+}
+
+fn execute_do_with_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    token: &str,
+    steps: &[String],
+    fast_batch: bool,
+    compact: bool,
+) -> Result<(u16, String), String> {
+    if steps.is_empty() {
+        return Err("Usage: octodroid do [--fast] [--compact] <step1> [<step2> ...]".to_string());
+    }
+    let mut action_jsons = Vec::with_capacity(steps.len());
+    for step in steps {
+        action_jsons.push(step_to_action_json(step)?);
+    }
+    let payload = format!(
+        "{{\"actions\":[{}],\"fastBatch\":{fast_batch}}}",
+        action_jsons.join(",")
+    );
+    let (status, body) = http_request_with_agent(agent, url, token, "POST", "/act", Some(&payload))?;
+    let out = if compact { compact_act_response(&body) } else { body };
+    Ok((status, out))
+}
+
+fn run_mcp_server() -> Result<(), String> {
+    let agent = build_agent();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+
+        let reply_opt: Option<Value> = match method {
+            "initialize" => Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "octodroid", "version": "1.0.0" }
+            })),
+            "notifications/initialized" => None,
+            "ping" => Some(json!({})),
+            "tools/list" => Some(json!({
+                "tools": [
+                    {
+                        "name": "phone_do",
+                        "description": "Execute batched UI steps on the paired Android phone over a persistent keep-alive connection.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "steps": { "type": "array", "items": { "type": "string" } },
+                                "fast": { "type": "boolean", "default": true },
+                                "compact": { "type": "boolean", "default": true }
+                            },
+                            "required": ["steps"]
+                        }
+                    },
+                    {
+                        "name": "phone_dump",
+                        "description": "Get compact interactive/viewport UI diff from the phone.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "phone_apps",
+                        "description": "List installed apps on the phone.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "refresh": { "type": "boolean" } }
+                        }
+                    },
+                    {
+                        "name": "phone_unlock",
+                        "description": "Dismiss the Octodroid working overlay.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }
+                ]
+            })),
+            "tools/call" => {
+                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let res: Result<String, String> = (|| {
+                    let (url, token) = resolve_connection()?;
+                    match name {
+                        "phone_do" => {
+                            let steps: Vec<String> = args
+                                .get("steps")
+                                .and_then(|s| s.as_array())
+                                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                                .unwrap_or_default();
+                            let fast = args.get("fast").and_then(|b| b.as_bool()).unwrap_or(true);
+                            let compact = args.get("compact").and_then(|b| b.as_bool()).unwrap_or(true);
+                            let (_st, out) = execute_do_with_agent(&agent, &url, &token, &steps, fast, compact)?;
+                            Ok(out)
+                        }
+                        "phone_dump" => {
+                            let (_st, out) = http_request_with_agent(&agent, &url, &token, "GET", "/dump", None)?;
+                            Ok(out)
+                        }
+                        "phone_apps" => {
+                            let refresh = args.get("refresh").and_then(|b| b.as_bool()).unwrap_or(false);
+                            let path = if refresh { "/apps?refresh=1" } else { "/apps" };
+                            let (_st, out) = http_request_with_agent(&agent, &url, &token, "GET", path, None)?;
+                            Ok(out)
+                        }
+                        "phone_unlock" => {
+                            let (_st, out) = http_request_with_agent(&agent, &url, &token, "POST", "/unlock", Some("{}"))?;
+                            Ok(out)
+                        }
+                        _ => Err(format!("Unknown tool: {name}")),
+                    }
+                })();
+                match res {
+                    Ok(txt) => Some(json!({ "content": [{ "type": "text", "text": txt }] })),
+                    Err(err) => Some(json!({ "isError": true, "content": [{ "type": "text", "text": err }] })),
+                }
+            }
+            _ => id.as_ref().map(|_| json!({ "error": format!("Unsupported method: {method}") })),
+        };
+
+        if let (Some(req_id), Some(result)) = (id, reply_opt) {
+            let resp = json!({ "jsonrpc": "2.0", "id": req_id, "result": result });
+            writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_tesseract_tsv(tsv: &str, img_w: u32, img_h: u32, screen_w: u32, screen_h: u32) -> Vec<String> {
@@ -404,17 +597,23 @@ fn run() -> Result<(), String> {
                 return Err(format!("HTTP {status}"));
             }
         }
+        "mcp" => {
+            run_mcp_server()?;
+        }
         "do" => {
-            if args.len() < 2 {
-                return Err("Usage: octodroid do <step1> [<step2> ...]".to_string());
+            let mut fast_batch = false;
+            let mut compact = false;
+            let mut steps = Vec::new();
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--fast" => fast_batch = true,
+                    "--compact" => compact = true,
+                    _ => steps.push(arg.clone()),
+                }
             }
             let (url, token) = resolve_connection()?;
-            let mut action_jsons = Vec::with_capacity(args.len() - 1);
-            for step in &args[1..] {
-                action_jsons.push(step_to_action_json(step)?);
-            }
-            let payload = format!("{{\"actions\":[{}]}}", action_jsons.join(","));
-            let (status, body) = http_request(&url, &token, "POST", "/act", Some(&payload))?;
+            let agent = build_agent();
+            let (status, body) = execute_do_with_agent(&agent, &url, &token, &steps, fast_batch, compact)?;
             println!("{body}");
             if status >= 400 || body.contains("\"ok\":false") {
                 return Err(format!("Action failed (HTTP {status})"));
