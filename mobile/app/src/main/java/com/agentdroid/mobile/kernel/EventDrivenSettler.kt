@@ -24,6 +24,8 @@ class EventDrivenSettler {
         waiter.getAndSet(null)?.complete(eventTypeName)
     }
 
+    fun lastEventAt(): Long = lastEventMs.get()
+
     suspend fun awaitSettle(
         quietWindowMs: Long = 120L,
         maxWaitMs: Long = 1200L,

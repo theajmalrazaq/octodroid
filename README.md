@@ -4,7 +4,7 @@
 
 Octodroid splits the runtime cleanly:
 - **On-Device Hands & Eyes (`mobile/`):** A lightweight Kotlin Android app running an in-process `AccessibilityService` kernel, event-driven settle & dynamic waits (`wait_for`, `wait_any`, `wait_gone`), structural UI diffs, a soft edge-glow overlay with an animated octopus badge, and a Wi-Fi server.
-- **Native Rust CLI (`cli/` → `octodroid`):** A zero-dependency native Rust binary on your laptop that any AI agent (Antigravity, Claude Code, Codex, Cursor) invokes directly—no Python, no USB cable, no ADB, no MCP tool-schema bloat.
+- **Native Rust CLI (`cli/` → `octodroid`):** A native Rust binary on your laptop (Linux/macOS) that any AI agent (Antigravity, Claude Code, Codex, Cursor) invokes directly—no Python, no USB cable, no ADB, no MCP tool-schema bloat. It transparently auto-starts a per-user keep-alive daemon (secured under `$XDG_RUNTIME_DIR/octodroid/` or `~/.cache/octodroid/`) so every call reuses one persistent HTTPS connection to the phone.
 
 ---
 
@@ -26,8 +26,11 @@ Octodroid splits the runtime cleanly:
    octodroid apps
    octodroid dump
    octodroid do "launch:com.google.android.apps.maps" "wait_for:#search_omnibox_text_box" "click:#search_omnibox_text_box" "fill:#search_omnibox_edit_text=Lahore"
+   octodroid do --fast --compact "tap_pct:50,80" "wait_for:Result"
+   octodroid daemon status        # persistent keep-alive daemon; stop with: octodroid daemon stop
    octodroid unlock
    ```
+   `--fast` skips intermediate diffs/settles (final action still gets a full diff), `--compact` returns a short `{ok, captured, error, diffText}` result, and `--verbose` keeps per-action diffs.
 
 ---
 

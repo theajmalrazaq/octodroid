@@ -235,6 +235,7 @@ dependencies = [
 name = "octodroid"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "serde_json",
  "ureq",
 ]

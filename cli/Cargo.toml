@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 ureq = "2"
 serde_json = "1"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

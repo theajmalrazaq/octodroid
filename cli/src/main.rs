@@ -1,11 +1,16 @@
+use base64::Engine as _;
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
-use std::time::Duration;
-use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid pair <URL> <TOKEN>          Save phone URL & token
@@ -15,7 +20,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
-  octodroid do [--fast] [--compact] <step1> [<step2> ...]
+  octodroid do [--fast] [--compact] [--verbose] <step1> [<step2> ...]
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -92,8 +97,14 @@ fn extract_json_field(raw: &str, key: &str) -> Option<String> {
 }
 
 fn resolve_connection() -> Result<(String, String), String> {
-    let mut url = env::var("AGENTDROID_URL").unwrap_or_default().trim().to_string();
-    let mut token = env::var("AGENTDROID_TOKEN").unwrap_or_default().trim().to_string();
+    let mut url = env::var("AGENTDROID_URL")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut token = env::var("AGENTDROID_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
 
     if url.is_empty() || token.is_empty() {
         let pf = pair_file_path();
@@ -149,10 +160,22 @@ fn try_adb_forward_for_localhost(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn http_timeout_secs() -> u64 {
+    env::var("OCTODROID_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| (1..=3600).contains(&v))
+        .unwrap_or(30)
+}
+
+fn daemon_response_timeout() -> Duration {
+    Duration::from_secs(http_timeout_secs().saturating_add(5))
+}
+
 fn build_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(http_timeout_secs()))
         .timeout_write(Duration::from_secs(10))
         .build()
 }
@@ -186,7 +209,9 @@ fn http_request_raw_with_agent(
         Ok(r) => r,
         Err(ureq::Error::Status(_code, r)) => r,
         Err(ureq::Error::Transport(e)) => {
-            if try_adb_forward_for_localhost(&base) {
+            let retry_safe =
+                method.eq_ignore_ascii_case("GET") || e.kind() == ureq::ErrorKind::ConnectionFailed;
+            if retry_safe && try_adb_forward_for_localhost(&base) {
                 match send_once() {
                     Ok(r) => r,
                     Err(ureq::Error::Status(_code, r)) => r,
@@ -199,8 +224,12 @@ fn http_request_raw_with_agent(
     };
 
     let status = resp.status();
-    let sw = resp.header("X-Screen-Width").and_then(|v| v.parse::<u32>().ok());
-    let sh = resp.header("X-Screen-Height").and_then(|v| v.parse::<u32>().ok());
+    let sw = resp
+        .header("X-Screen-Width")
+        .and_then(|v| v.parse::<u32>().ok());
+    let sh = resp
+        .header("X-Screen-Height")
+        .and_then(|v| v.parse::<u32>().ok());
     let mut bytes = Vec::new();
     resp.into_reader()
         .read_to_end(&mut bytes)
@@ -215,8 +244,12 @@ fn http_request_raw(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
-    let agent = build_agent();
-    http_request_raw_with_agent(&agent, base_url, token, method, path, body)
+    match daemon_or_direct(base_url, token, method, path, body, true)? {
+        DaemonReply::Raw(raw) => Ok((raw.status, raw.screen_width, raw.screen_height, raw.bytes)),
+        DaemonReply::Json { .. } => {
+            Err("Protocol error: daemon returned JSON body for raw request".to_string())
+        }
+    }
 }
 
 fn http_request_with_agent(
@@ -232,44 +265,353 @@ fn http_request_with_agent(
     Ok((status, String::from_utf8_lossy(&bytes).to_string()))
 }
 
-fn daemon_socket_path() -> PathBuf {
-    PathBuf::from("/tmp/octodroid_daemon.sock")
-}
-
-fn try_request_via_daemon(
+fn direct_http_raw(
     base_url: &str,
     token: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Option<Result<(u16, String), String>> {
-    let sock_path = daemon_socket_path();
-    let mut stream = UnixStream::connect(&sock_path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+    let agent = build_agent();
+    http_request_raw_with_agent(&agent, base_url, token, method, path, body)
+}
 
+fn http_request(
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    match daemon_or_direct(base_url, token, method, path, body, false)? {
+        DaemonReply::Json { status, body } => Ok((status, body)),
+        DaemonReply::Raw(_) => {
+            Err("Protocol error: daemon returned raw body for JSON request".to_string())
+        }
+    }
+}
+
+const MAX_DAEMON_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_DAEMON_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct DaemonRawResponse {
+    status: u16,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+    bytes: Vec<u8>,
+}
+
+enum DaemonReply {
+    Json { status: u16, body: String },
+    Raw(DaemonRawResponse),
+}
+
+enum DaemonAttempt {
+    NotRunning,
+    Replied(Result<DaemonReply, String>),
+    UnknownOutcome(String),
+}
+
+fn bytes_to_reply(
+    raw: bool,
+    status: u16,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+    bytes: Vec<u8>,
+) -> DaemonReply {
+    if raw {
+        DaemonReply::Raw(DaemonRawResponse {
+            status,
+            screen_width,
+            screen_height,
+            bytes,
+        })
+    } else {
+        DaemonReply::Json {
+            status,
+            body: String::from_utf8_lossy(&bytes).to_string(),
+        }
+    }
+}
+
+fn current_uid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn daemon_socket_path() -> PathBuf {
+    if let Some(custom) = env::var_os("OCTODROID_DAEMON_SOCKET") {
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    let dir = match env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(runtime) => runtime.join("octodroid"),
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".cache")
+            .join("octodroid"),
+    };
+    dir.join("daemon.sock")
+}
+
+fn daemon_lock_path(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to use non-directory daemon path: {}",
+                    dir.display()
+                ));
+            }
+            if let Some(uid) = current_uid() {
+                if meta.uid() != uid {
+                    return Err(format!(
+                        "Refusing daemon directory owned by another user: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            if meta.mode() & 0o777 != 0o700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("Failed to secure {}: {e}", dir.display()))?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(dir)
+                .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to secure {}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", dir.display())),
+    }
+    Ok(())
+}
+
+struct StartupLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.path) {
+            if content.trim() == self.token {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn acquire_start_lock(sock_path: &Path, timeout: Duration) -> Result<StartupLock, String> {
+    let lock_path = daemon_lock_path(sock_path);
+    let token = format!(
+        "{}-{}",
+        process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let deadline = Instant::now() + timeout;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{token}");
+                let _ = f.flush();
+                return Ok(StartupLock {
+                    path: lock_path,
+                    token,
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut stale = false;
+                if let Ok(content) = fs::read_to_string(&lock_path) {
+                    if let Some(pid) = content
+                        .split('-')
+                        .next()
+                        .and_then(|p| p.trim().parse::<u32>().ok())
+                    {
+                        if !Path::new("/proc").join(pid.to_string()).exists() {
+                            stale = true;
+                        }
+                    } else if let Ok(meta) = fs::metadata(&lock_path) {
+                        let old = meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| m.elapsed().ok())
+                            .map(|d| d > Duration::from_secs(2))
+                            .unwrap_or(false);
+                        stale = old;
+                    }
+                }
+                if stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for daemon startup lock".to_string());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create daemon lock {}: {e}",
+                    lock_path.display()
+                ))
+            }
+        }
+    }
+}
+
+fn cleanup_stale_socket(sock_path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(format!(
+                    "Refusing to remove non-socket path {}",
+                    sock_path.display()
+                ));
+            }
+            if let Some(uid) = current_uid() {
+                if meta.uid() != uid {
+                    return Err(format!(
+                        "Refusing to remove socket owned by another user: {}",
+                        sock_path.display()
+                    ));
+                }
+            }
+            fs::remove_file(sock_path).map_err(|e| {
+                format!(
+                    "Failed to remove stale daemon socket {}: {e}",
+                    sock_path.display()
+                )
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Failed to inspect daemon socket {}: {e}",
+            sock_path.display()
+        )),
+    }
+}
+
+fn send_request_on_stream(
+    mut stream: UnixStream,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    raw: bool,
+) -> DaemonAttempt {
+    let _ = stream.set_read_timeout(Some(daemon_response_timeout()));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = json!({
         "url": base_url,
         "token": token,
         "method": method,
         "path": path,
         "body": body,
+        "raw": raw,
     });
     if writeln!(stream, "{req}").is_err() || stream.flush().is_err() {
-        return None;
+        return DaemonAttempt::UnknownOutcome("could not send request to daemon".to_string());
     }
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
+    let mut reader = BufReader::new(stream.take(MAX_DAEMON_RESPONSE_BYTES + 1));
+    match reader.read_line(&mut line) {
+        Ok(0) => {
+            DaemonAttempt::UnknownOutcome("daemon closed connection before replying".to_string())
+        }
+        Ok(_) => {
+            if line.len() as u64 > MAX_DAEMON_RESPONSE_BYTES {
+                return DaemonAttempt::UnknownOutcome("daemon response too large".to_string());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return DaemonAttempt::UnknownOutcome("empty daemon response".to_string());
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                return DaemonAttempt::UnknownOutcome("invalid JSON from daemon".to_string());
+            };
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                return DaemonAttempt::Replied(Err(err.to_string()));
+            }
+            let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(500) as u16;
+            if raw {
+                let Some(encoded) = v.get("raw").and_then(|s| s.as_str()) else {
+                    return DaemonAttempt::UnknownOutcome(
+                        "daemon omitted raw response body".to_string(),
+                    );
+                };
+                match base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    Ok(bytes) => DaemonAttempt::Replied(Ok(DaemonReply::Raw(DaemonRawResponse {
+                        status,
+                        screen_width: v
+                            .get("screenWidth")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as u32),
+                        screen_height: v
+                            .get("screenHeight")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as u32),
+                        bytes,
+                    }))),
+                    Err(_) => DaemonAttempt::UnknownOutcome(
+                        "daemon returned invalid base64 body".to_string(),
+                    ),
+                }
+            } else {
+                match v.get("body").and_then(|b| b.as_str()) {
+                    Some(body) => DaemonAttempt::Replied(Ok(DaemonReply::Json {
+                        status,
+                        body: body.to_string(),
+                    })),
+                    None => {
+                        DaemonAttempt::UnknownOutcome("daemon omitted response body".to_string())
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            DaemonAttempt::UnknownOutcome("failed or timed out reading daemon response".to_string())
+        }
     }
-    let v: Value = serde_json::from_str(line.trim()).ok()?;
-    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        return Some(Err(err.to_string()));
+}
+
+fn try_daemon(
+    sock_path: &Path,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    raw: bool,
+) -> DaemonAttempt {
+    match UnixStream::connect(sock_path) {
+        Ok(stream) => send_request_on_stream(stream, base_url, token, method, path, body, raw),
+        Err(_) => DaemonAttempt::NotRunning,
     }
-    let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(500) as u16;
-    let resp_body = v.get("body").and_then(|b| b.as_str()).unwrap_or("").to_string();
-    Some(Ok((status, resp_body)))
 }
 
 fn spawn_daemon_background() {
@@ -286,19 +628,17 @@ fn spawn_daemon_background() {
     }
 }
 
-fn http_request(
-    base_url: &str,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    if let Some(res) = try_request_via_daemon(base_url, token, method, path, body) {
-        return res;
+fn connect_daemon_with_retry(sock_path: &Path, timeout: Duration) -> Option<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(stream) = UnixStream::connect(sock_path) {
+            return Some(stream);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
-    spawn_daemon_background();
-    let agent = build_agent();
-    http_request_with_agent(&agent, base_url, token, method, path, body)
 }
 
 fn compact_act_response(raw: &str) -> String {
@@ -315,12 +655,18 @@ fn compact_act_response(raw: &str) -> String {
                 captured.push(c.clone());
             }
             if first_err.is_none() && o.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                first_err = o.get("error").and_then(|e| e.as_str()).map(|s| s.to_string());
+                first_err = o
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .map(|s| s.to_string());
             }
         }
     }
     if first_err.is_none() {
-        first_err = v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string());
+        first_err = v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(|s| s.to_string());
     }
     json!({
         "ok": ok,
@@ -331,64 +677,369 @@ fn compact_act_response(raw: &str) -> String {
     .to_string()
 }
 
-fn run_daemon(subcmd: Option<&str>) -> Result<(), String> {
-    let sock_path = daemon_socket_path();
-    match subcmd {
-        Some("stop") => {
-            if let Ok(mut s) = UnixStream::connect(&sock_path) {
-                let _ = writeln!(s, "{{\"cmd\":\"stop\"}}");
+fn retry_or_error(
+    method: &str,
+    path: &str,
+    msg: &str,
+    base_url: &str,
+    token: &str,
+    body: Option<&str>,
+    raw: bool,
+) -> Result<DaemonReply, String> {
+    if method.eq_ignore_ascii_case("GET") {
+        let (status, sw, sh, bytes) = direct_http_raw(base_url, token, method, path, body)?;
+        Ok(bytes_to_reply(raw, status, sw, sh, bytes))
+    } else {
+        Err(format!(
+            "Daemon connection lost after sending {method} {path} ({msg}); not retrying to avoid duplicate side effects"
+        ))
+    }
+}
+
+fn daemon_or_direct_at(
+    sock_path: &Path,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    raw: bool,
+) -> Result<DaemonReply, String> {
+    match try_daemon(sock_path, base_url, token, method, path, body, raw) {
+        DaemonAttempt::Replied(res) => return res,
+        DaemonAttempt::UnknownOutcome(msg) => {
+            return retry_or_error(method, path, &msg, base_url, token, body, raw);
+        }
+        DaemonAttempt::NotRunning => {}
+    }
+    spawn_daemon_background();
+    if let Some(stream) = connect_daemon_with_retry(sock_path, Duration::from_millis(300)) {
+        match send_request_on_stream(stream, base_url, token, method, path, body, raw) {
+            DaemonAttempt::Replied(res) => return res,
+            DaemonAttempt::UnknownOutcome(msg) => {
+                return retry_or_error(method, path, &msg, base_url, token, body, raw);
             }
-            let _ = fs::remove_file(&sock_path);
-            println!("{{\"ok\":true,\"daemon\":\"stopped\"}}");
-            return Ok(());
+            DaemonAttempt::NotRunning => {}
         }
-        Some("status") => {
-            let running = UnixStream::connect(&sock_path).is_ok();
-            println!("{{\"ok\":true,\"running\":{running}}}");
-            return Ok(());
+    }
+    let (status, sw, sh, bytes) = direct_http_raw(base_url, token, method, path, body)?;
+    Ok(bytes_to_reply(raw, status, sw, sh, bytes))
+}
+
+fn daemon_or_direct(
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    raw: bool,
+) -> Result<DaemonReply, String> {
+    daemon_or_direct_at(
+        &daemon_socket_path(),
+        base_url,
+        token,
+        method,
+        path,
+        body,
+        raw,
+    )
+}
+
+fn read_daemon_line(stream: &UnixStream, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut reader = BufReader::new(stream.take((max_bytes as u64) + 1));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes || !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request line too long or incomplete",
+        ));
+    }
+    Ok(Some(line))
+}
+
+fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let handle = workers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
         }
-        _ => {}
+    }
+}
+
+fn handle_daemon_client(
+    mut stream: UnixStream,
+    line: String,
+    agent: ureq::Agent,
+    sock_path: &Path,
+    running: Arc<AtomicBool>,
+    stop_lock: Arc<Mutex<bool>>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(daemon_response_timeout()));
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        let _ = writeln!(
+            stream,
+            "{}",
+            json!({"error": "Invalid daemon request JSON"})
+        );
+        let _ = stream.flush();
+        return;
+    };
+    if let Some(cmd) = v.get("cmd").and_then(|c| c.as_str()) {
+        if cmd == "stop" {
+            let mut stopped = stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*stopped {
+                running.store(false, Ordering::SeqCst);
+                let _ = UnixStream::connect(sock_path);
+                let _ = fs::remove_file(sock_path);
+                *stopped = true;
+            }
+            let _ = writeln!(stream, "{}", json!({"ok": true, "stopped": true}));
+            let _ = stream.flush();
+        } else {
+            let _ = writeln!(
+                stream,
+                "{}",
+                json!({"error": format!("Unknown daemon command: {cmd}")})
+            );
+            let _ = stream.flush();
+        }
+        return;
     }
 
-    if UnixStream::connect(&sock_path).is_ok() {
+    let url = v.get("url").and_then(|s| s.as_str()).unwrap_or("");
+    let token = v.get("token").and_then(|s| s.as_str()).unwrap_or("");
+    let method = v
+        .get("method")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_uppercase();
+    let path = v.get("path").and_then(|s| s.as_str()).unwrap_or("");
+    let body = v.get("body").and_then(|s| s.as_str());
+    let raw = v.get("raw").and_then(|b| b.as_bool()).unwrap_or(false);
+
+    let validation = if url.is_empty() || token.is_empty() {
+        Err("Missing url or token".to_string())
+    } else if method != "GET" && method != "POST" {
+        Err(format!("Unsupported method: {method}"))
+    } else if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
+        Err("Invalid path".to_string())
+    } else if url.contains('\r')
+        || url.contains('\n')
+        || token.contains('\r')
+        || token.contains('\n')
+    {
+        Err("Invalid url or token".to_string())
+    } else {
+        Ok(())
+    };
+    if let Err(err) = validation {
+        let _ = writeln!(stream, "{}", json!({"error": err}));
+        let _ = stream.flush();
+        return;
+    }
+
+    let response = if raw {
+        match http_request_raw_with_agent(&agent, url, token, &method, path, body) {
+            Ok((status, sw, sh, bytes)) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                json!({
+                    "status": status,
+                    "raw": encoded,
+                    "screenWidth": sw,
+                    "screenHeight": sh,
+                })
+            }
+            Err(err) => json!({"error": err}),
+        }
+    } else {
+        match http_request_with_agent(&agent, url, token, &method, path, body) {
+            Ok((status, body)) => json!({"status": status, "body": body}),
+            Err(err) => json!({"error": err}),
+        }
+    };
+    let _ = writeln!(stream, "{response}");
+    let _ = stream.flush();
+}
+
+fn serve_daemon_at(sock_path: &Path) -> Result<(), String> {
+    let parent = sock_path
+        .parent()
+        .ok_or_else(|| "Daemon socket path has no parent directory".to_string())?;
+    ensure_private_dir(parent)?;
+    let startup_lock = acquire_start_lock(sock_path, Duration::from_secs(5))?;
+    if UnixStream::connect(sock_path).is_ok() {
         return Ok(());
     }
-    let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).map_err(|e| format!("Failed to bind daemon socket: {e}"))?;
-    let agent = build_agent();
+    cleanup_stale_socket(sock_path)?;
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("Failed to bind daemon socket {}: {e}", sock_path.display()))?;
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        format!(
+            "Failed to secure daemon socket {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    drop(startup_lock);
 
-    for stream_res in listener.incoming() {
-        let Ok(mut stream) = stream_res else { continue };
-        let mut line = String::new();
-        let read_ok = BufReader::new(&stream).read_line(&mut line).unwrap_or(0) > 0;
-        if !read_ok {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        if v.get("cmd").and_then(|c| c.as_str()) == Some("stop") {
-            let _ = fs::remove_file(&sock_path);
+    let agent = build_agent();
+    let running = Arc::new(AtomicBool::new(true));
+    let stop_lock = Arc::new(Mutex::new(false));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+
+    loop {
+        if !running.load(Ordering::SeqCst) {
             break;
         }
-        let url = v.get("url").and_then(|s| s.as_str()).unwrap_or("");
-        let token = v.get("token").and_then(|s| s.as_str()).unwrap_or("");
-        let method = v.get("method").and_then(|s| s.as_str()).unwrap_or("GET");
-        let path = v.get("path").and_then(|s| s.as_str()).unwrap_or("/health");
-        let body = v.get("body").and_then(|s| s.as_str());
-
-        let resp = match http_request_with_agent(&agent, url, token, method, path, body) {
-            Ok((status, resp_body)) => json!({ "status": status, "body": resp_body }),
-            Err(err) => json!({ "error": err }),
+        let (stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
-        let _ = writeln!(stream, "{resp}");
-        let _ = stream.flush();
+        if !running.load(Ordering::SeqCst) {
+            drop(stream);
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(daemon_response_timeout()));
+        let agent_clone = agent.clone();
+        let sock_owned = sock_path.to_path_buf();
+        let running_clone = Arc::clone(&running);
+        let stop_lock_clone = Arc::clone(&stop_lock);
+        let handle = thread::spawn(move || {
+            let mut stream = stream;
+            match read_daemon_line(&stream, MAX_DAEMON_REQUEST_BYTES) {
+                Ok(Some(line)) => handle_daemon_client(
+                    stream,
+                    line,
+                    agent_clone,
+                    &sock_owned,
+                    running_clone,
+                    stop_lock_clone,
+                ),
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = writeln!(
+                        stream,
+                        "{}",
+                        json!({"error": format!("Bad daemon request: {err}")})
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+        workers.push(handle);
+        reap_finished_workers(&mut workers);
     }
-    let _ = fs::remove_file(&sock_path);
+
+    let stop_initiated = *stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !stop_initiated {
+        let _ = fs::remove_file(sock_path);
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        reap_finished_workers(&mut workers);
+        if workers.is_empty() || Instant::now() >= wait_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 
-pub fn parse_tesseract_tsv(tsv: &str, img_w: u32, img_h: u32, screen_w: u32, screen_h: u32) -> Vec<String> {
-    let sx = if img_w > 0 { screen_w as f64 / img_w as f64 } else { 1.0 };
-    let sy = if img_h > 0 { screen_h as f64 / img_h as f64 } else { 1.0 };
+fn stop_daemon_at(sock_path: &Path) -> Result<bool, String> {
+    let mut stream = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(format!("Failed to connect to daemon: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    writeln!(stream, "{{\"cmd\":\"stop\"}}")
+        .map_err(|e| format!("Failed to send stop to daemon: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Failed to send stop to daemon: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut line)
+        .map_err(|e| format!("Daemon did not acknowledge stop: {e}"))?;
+    if line.trim().is_empty() {
+        return Err("Daemon closed connection without acknowledging stop".to_string());
+    }
+    let v: Value = serde_json::from_str(line.trim())
+        .map_err(|e| format!("Invalid daemon stop response: {e}"))?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+        Ok(true)
+    } else {
+        Err(format!("Daemon failed to stop: {}", line.trim()))
+    }
+}
+
+fn run_daemon(subcmd: Option<&str>) -> Result<(), String> {
+    match subcmd {
+        Some("stop") => {
+            let sock_path = daemon_socket_path();
+            let mut stopped = stop_daemon_at(&sock_path)?;
+            if !stopped {
+                if let Some(parent) = sock_path.parent() {
+                    if parent.exists() {
+                        ensure_private_dir(parent)?;
+                        let _lock = acquire_start_lock(&sock_path, Duration::from_secs(2))?;
+                        stopped = stop_daemon_at(&sock_path)?;
+                        if !stopped {
+                            cleanup_stale_socket(&sock_path)?;
+                        }
+                    }
+                }
+            }
+            let _ = stopped;
+            println!("{{\"ok\":true,\"daemon\":\"stopped\"}}");
+            Ok(())
+        }
+        Some("status") => {
+            let running = UnixStream::connect(daemon_socket_path()).is_ok();
+            println!("{{\"ok\":true,\"running\":{running}}}");
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "Unknown daemon subcommand '{other}'. Use: octodroid daemon [stop|status]"
+        )),
+        None => serve_daemon_at(&daemon_socket_path()),
+    }
+}
+
+pub fn parse_tesseract_tsv(
+    tsv: &str,
+    img_w: u32,
+    img_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+) -> Vec<String> {
+    let sx = if img_w > 0 {
+        screen_w as f64 / img_w as f64
+    } else {
+        1.0
+    };
+    let sy = if img_h > 0 {
+        screen_h as f64 / img_h as f64
+    } else {
+        1.0
+    };
     let mut out = Vec::new();
     let mut idx = 1usize;
     for line in tsv.lines().skip(1) {
@@ -407,7 +1058,10 @@ pub fn parse_tesseract_tsv(tsv: &str, img_w: u32, img_h: u32, screen_w: u32, scr
         let height: f64 = cols[9].trim().parse().unwrap_or(0.0);
         let cx = ((left + width / 2.0) * sx).round() as u32;
         let cy = ((top + height / 2.0) * sy).round() as u32;
-        out.push(format!("[OCR #{idx}] '{}' @{cx},{cy}", text.replace('\'', "")));
+        out.push(format!(
+            "[OCR #{idx}] '{}' @{cx},{cy}",
+            text.replace('\'', "")
+        ));
         idx += 1;
     }
     out
@@ -427,7 +1081,8 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
         "back" | "home" | "recents" | "dismiss" | "hide_keyboard" | "wait" => {
             format!("{{\"type\":{}}}", json_escape(&verb))
         }
-        "launch" | "open_url" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any" | "wait_gone" | "hitl" | "wait_human" => {
+        "launch" | "open_url" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any"
+        | "wait_gone" | "hitl" | "wait_human" => {
             if arg.is_empty() {
                 return Err(format!("Step '{raw}' requires an argument"));
             }
@@ -466,16 +1121,28 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
             let (x, y) = arg
                 .split_once(',')
                 .ok_or_else(|| format!("tap requires x,y, got '{raw}'"))?;
-            let xf: f64 = x.trim().parse().map_err(|_| format!("Invalid x in '{raw}'"))?;
-            let yf: f64 = y.trim().parse().map_err(|_| format!("Invalid y in '{raw}'"))?;
+            let xf: f64 = x
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid x in '{raw}'"))?;
+            let yf: f64 = y
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid y in '{raw}'"))?;
             format!("{{\"type\":\"tap\",\"x\":{xf},\"y\":{yf}}}")
         }
         "tap_pct" => {
             let (x, y) = arg
                 .split_once(',')
                 .ok_or_else(|| format!("tap_pct requires x,y, got '{raw}'"))?;
-            let xf: f64 = x.trim().parse().map_err(|_| format!("Invalid xPct in '{raw}'"))?;
-            let yf: f64 = y.trim().parse().map_err(|_| format!("Invalid yPct in '{raw}'"))?;
+            let xf: f64 = x
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid xPct in '{raw}'"))?;
+            let yf: f64 = y
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid yPct in '{raw}'"))?;
             format!("{{\"type\":\"tap_pct\",\"xPct\":{xf},\"yPct\":{yf}}}")
         }
         _ => {
@@ -504,7 +1171,8 @@ fn run() -> Result<(), String> {
                 json_escape(args[2].trim())
             );
             let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            fs::write(PathBuf::from(home).join(".octodroid_bridge.json"), payload).map_err(|e| e.to_string())?;
+            fs::write(PathBuf::from(home).join(".octodroid_bridge.json"), payload)
+                .map_err(|e| e.to_string())?;
             println!("{{\"ok\":true,\"paired\":{}}}", json_escape(args[1].trim()));
         }
         "apps" => {
@@ -527,10 +1195,17 @@ fn run() -> Result<(), String> {
         }
         "screenshot" => {
             let (url, token) = resolve_connection()?;
-            let out_path = args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/agentdroid_screen.jpg");
-            let (status, sw_opt, sh_opt, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            let out_path = args
+                .get(1)
+                .map(|s| s.as_str())
+                .unwrap_or("/tmp/agentdroid_screen.jpg");
+            let (status, sw_opt, sh_opt, bytes) =
+                http_request_raw(&url, &token, "GET", "/screenshot", None)?;
             if status >= 400 {
-                return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
+                return Err(format!(
+                    "Screenshot failed (HTTP {status}): {}",
+                    String::from_utf8_lossy(&bytes)
+                ));
             }
             fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
             let sw = sw_opt.unwrap_or(1080);
@@ -544,9 +1219,13 @@ fn run() -> Result<(), String> {
         "ocr" => {
             let (url, token) = resolve_connection()?;
             let tmp_path = "/tmp/agentdroid_screen.jpg";
-            let (status, sw_opt, sh_opt, bytes) = http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            let (status, sw_opt, sh_opt, bytes) =
+                http_request_raw(&url, &token, "GET", "/screenshot", None)?;
             if status >= 400 {
-                return Err(format!("Screenshot failed (HTTP {status}): {}", String::from_utf8_lossy(&bytes)));
+                return Err(format!(
+                    "Screenshot failed (HTTP {status}): {}",
+                    String::from_utf8_lossy(&bytes)
+                ));
             }
             fs::write(tmp_path, &bytes).map_err(|e| e.to_string())?;
             let sw = sw_opt.unwrap_or(1080);
@@ -559,7 +1238,10 @@ fn run() -> Result<(), String> {
                 .output()
                 .map_err(|e| format!("Failed to run tesseract (install tesseract-ocr): {e}"))?;
             if !output.status.success() {
-                return Err(format!("tesseract failed: {}", String::from_utf8_lossy(&output.stderr)));
+                return Err(format!(
+                    "tesseract failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
             }
             let tsv = String::from_utf8_lossy(&output.stdout);
             let lines = parse_tesseract_tsv(&tsv, img_w, img_h, sw, sh);
@@ -595,7 +1277,10 @@ fn run() -> Result<(), String> {
                 }
             }
             if steps.is_empty() {
-                return Err("Usage: octodroid do [--fast] [--compact] [--verbose] <step1> [<step2> ...]".to_string());
+                return Err(
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] <step1> [<step2> ...]"
+                        .to_string(),
+                );
             }
             let (url, token) = resolve_connection()?;
             let mut action_jsons = Vec::with_capacity(steps.len());
@@ -607,14 +1292,20 @@ fn run() -> Result<(), String> {
                 action_jsons.join(",")
             );
             let (status, raw_body) = http_request(&url, &token, "POST", "/act", Some(&payload))?;
-            let body = if compact { compact_act_response(&raw_body) } else { raw_body };
+            let body = if compact {
+                compact_act_response(&raw_body)
+            } else {
+                raw_body
+            };
             println!("{body}");
             if status >= 400 || body.contains("\"ok\":false") {
                 return Err(format!("Action failed (HTTP {status})"));
             }
         }
         other => {
-            return Err(format!("Unknown subcommand '{other}'. Run `octodroid sdk` for help."));
+            return Err(format!(
+                "Unknown subcommand '{other}'. Run `octodroid sdk` for help."
+            ));
         }
     }
     Ok(())
@@ -658,7 +1349,10 @@ mod tests {
     #[test]
     fn extracts_pair_fields() {
         let raw = r#"{"url":"http://192.168.1.7:18888","token":"abc123"}"#;
-        assert_eq!(extract_json_field(raw, "url").as_deref(), Some("http://192.168.1.7:18888"));
+        assert_eq!(
+            extract_json_field(raw, "url").as_deref(),
+            Some("http://192.168.1.7:18888")
+        );
         assert_eq!(extract_json_field(raw, "token").as_deref(), Some("abc123"));
     }
 
@@ -676,9 +1370,18 @@ mod tests {
 
     #[test]
     fn normalizes_urls() {
-        assert_eq!(normalize_base_url("https://abc.free.pinggy.net/"), "https://abc.free.pinggy.net");
-        assert_eq!(normalize_base_url("http://192.168.1.7:18999/"), "http://192.168.1.7:18999");
-        assert_eq!(normalize_base_url("127.0.0.1:18999"), "http://127.0.0.1:18999");
+        assert_eq!(
+            normalize_base_url("https://abc.free.pinggy.net/"),
+            "https://abc.free.pinggy.net"
+        );
+        assert_eq!(
+            normalize_base_url("http://192.168.1.7:18999/"),
+            "http://192.168.1.7:18999"
+        );
+        assert_eq!(
+            normalize_base_url("127.0.0.1:18999"),
+            "http://127.0.0.1:18999"
+        );
     }
 
     #[test]
@@ -686,5 +1389,353 @@ mod tests {
         let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t300\t750\t120\t100\t92\tPlay\n";
         let lines = parse_tesseract_tsv(tsv, 720, 1600, 1080, 2400);
         assert_eq!(lines, vec!["[OCR #1] 'Play' @540,1200"]);
+    }
+
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+
+    fn temp_daemon_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "octodroid-test-{}-{}-{}",
+            name,
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn read_http_request(
+        reader: &mut BufReader<TcpStream>,
+    ) -> io::Result<Option<(String, String, Vec<u8>)>> {
+        let mut first = String::new();
+        let n = reader.read_line(&mut first)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(None);
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        Ok(Some((method, path, body)))
+    }
+
+    struct MockPhone {
+        url: String,
+        requests: Arc<AtomicUsize>,
+        accepts: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockPhone {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let req_c = Arc::clone(&requests);
+            let acc_c = Arc::clone(&accepts);
+            let stop_c = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut conns: Vec<thread::JoinHandle<()>> = Vec::new();
+                while !stop_c.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            acc_c.fetch_add(1, Ordering::SeqCst);
+                            let req_c = Arc::clone(&req_c);
+                            let stop_c = Arc::clone(&stop_c);
+                            conns.push(thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                                let mut writer = match stream.try_clone() {
+                                    Ok(s) => s,
+                                    Err(_) => return,
+                                };
+                                let mut reader = BufReader::new(stream);
+                                loop {
+                                    if stop_c.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    match read_http_request(&mut reader) {
+                                        Ok(Some((_method, path, _body))) => {
+                                            req_c.fetch_add(1, Ordering::SeqCst);
+                                            let (status, extra, content_type, body) =
+                                                if path.starts_with("/screenshot") {
+                                                    (
+                                                        200u16,
+                                                        "X-Screen-Width: 1080\r\nX-Screen-Height: 2400\r\n",
+                                                        "image/jpeg",
+                                                        vec![0u8, 1, 2, 255, 10],
+                                                    )
+                                                } else {
+                                                    (
+                                                        200u16,
+                                                        "",
+                                                        "application/json",
+                                                        br#"{"ok":true}"#.to_vec(),
+                                                    )
+                                                };
+                                            let header = format!(
+                                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: keep-alive\r\n\r\n",
+                                                body.len()
+                                            );
+                                            if writer.write_all(header.as_bytes()).is_err()
+                                                || writer.write_all(&body).is_err()
+                                                || writer.flush().is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for con in conns {
+                    let _ = con.join();
+                }
+            });
+            Self {
+                url: format!("http://{addr}"),
+                requests,
+                accepts,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockPhone {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn start_test_daemon(sock_path: PathBuf) -> thread::JoinHandle<()> {
+        let sock = sock_path.clone();
+        let handle = thread::spawn(move || {
+            let _ = serve_daemon_at(&sock);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&sock_path).is_ok() {
+                return handle;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("test daemon did not start");
+    }
+
+    #[test]
+    fn daemon_forwards_json_raw_and_reuses_keepalive() {
+        let dir = temp_daemon_dir("forward");
+        let sock = dir.join("daemon.sock");
+        let phone = MockPhone::start();
+        let daemon = start_test_daemon(sock.clone());
+
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/health", None, false).unwrap()
+        {
+            DaemonReply::Json { status, body } => {
+                assert_eq!(status, 200);
+                assert!(body.contains("\"ok\":true"));
+            }
+            DaemonReply::Raw(_) => panic!("expected JSON reply"),
+        }
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/health", None, false).unwrap()
+        {
+            DaemonReply::Json { status, .. } => assert_eq!(status, 200),
+            DaemonReply::Raw(_) => panic!("expected JSON reply"),
+        }
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/screenshot", None, true)
+            .unwrap()
+        {
+            DaemonReply::Raw(raw) => {
+                assert_eq!(raw.status, 200);
+                assert_eq!(raw.screen_width, Some(1080));
+                assert_eq!(raw.screen_height, Some(2400));
+                assert_eq!(raw.bytes, vec![0u8, 1, 2, 255, 10]);
+            }
+            DaemonReply::Json { .. } => panic!("expected raw reply"),
+        }
+        assert_eq!(phone.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            phone.accepts.load(Ordering::SeqCst),
+            1,
+            "daemon should reuse one upstream keep-alive connection"
+        );
+
+        assert!(stop_daemon_at(&sock).unwrap());
+        assert!(!sock.exists());
+        daemon.join().unwrap();
+        drop(phone);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_slow_client_does_not_block_and_bad_json_is_rejected() {
+        let dir = temp_daemon_dir("slow");
+        let sock = dir.join("daemon.sock");
+        let phone = MockPhone::start();
+        let daemon = start_test_daemon(sock.clone());
+
+        let slow = UnixStream::connect(&sock).unwrap();
+        let start = Instant::now();
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/health", None, false).unwrap()
+        {
+            DaemonReply::Json { status, .. } => assert_eq!(status, 200),
+            DaemonReply::Raw(_) => panic!("expected JSON reply"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let mut bad = UnixStream::connect(&sock).unwrap();
+        writeln!(bad, "not json").unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut line = String::new();
+        BufReader::new(&bad).read_line(&mut line).unwrap();
+        assert!(line.contains("\"error\""));
+
+        drop(slow);
+        assert!(stop_daemon_at(&sock).unwrap());
+        daemon.join().unwrap();
+        drop(phone);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_startup_lock_prevents_orphan_replacement() {
+        let dir = temp_daemon_dir("lock");
+        let sock = dir.join("daemon.sock");
+        let phone = MockPhone::start();
+        let daemon = start_test_daemon(sock.clone());
+
+        assert!(serve_daemon_at(&sock).is_ok());
+        assert!(UnixStream::connect(&sock).is_ok());
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/health", None, false).unwrap()
+        {
+            DaemonReply::Json { status, .. } => assert_eq!(status, 200),
+            DaemonReply::Raw(_) => panic!("expected JSON reply"),
+        }
+
+        assert!(stop_daemon_at(&sock).unwrap());
+        daemon.join().unwrap();
+        drop(phone);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_socket_is_cleaned_but_regular_files_are_refused() {
+        let dir = temp_daemon_dir("stale");
+        let sock = dir.join("daemon.sock");
+        {
+            let listener = UnixListener::bind(&sock).unwrap();
+            drop(listener);
+        }
+        assert!(sock.exists());
+        cleanup_stale_socket(&sock).unwrap();
+        assert!(!sock.exists());
+
+        fs::write(&sock, b"hello").unwrap();
+        assert!(cleanup_stale_socket(&sock).is_err());
+        assert_eq!(fs::read(&sock).unwrap(), b"hello");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lost_daemon_response_never_replays_post_but_retries_get() {
+        let dir = temp_daemon_dir("noreplay");
+        let sock = dir.join("daemon.sock");
+        let phone = MockPhone::start();
+        let fake_sock = sock.clone();
+        let fake = thread::spawn(move || {
+            let listener = UnixListener::bind(&fake_sock).unwrap();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !sock.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sock.exists());
+
+        match daemon_or_direct_at(&sock, &phone.url, "tok", "GET", "/health", None, false).unwrap()
+        {
+            DaemonReply::Json { status, .. } => assert_eq!(status, 200),
+            DaemonReply::Raw(_) => panic!("expected JSON reply"),
+        }
+        assert_eq!(phone.requests.load(Ordering::SeqCst), 1);
+
+        let err = match daemon_or_direct_at(
+            &sock,
+            &phone.url,
+            "tok",
+            "POST",
+            "/act",
+            Some("{\"actions\":[]}"),
+            false,
+        ) {
+            Ok(_) => panic!("POST should not be replayed"),
+            Err(err) => err,
+        };
+        assert!(err.contains("not retrying"), "{err}");
+        assert_eq!(
+            phone.requests.load(Ordering::SeqCst),
+            1,
+            "ambiguous POST must not hit the phone twice"
+        );
+        fake.join().unwrap();
+        drop(phone);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_rejects_unknown_subcommand() {
+        let err = run_daemon(Some("bogus")).unwrap_err();
+        assert!(err.contains("Unknown daemon subcommand"));
     }
 }

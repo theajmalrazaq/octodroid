@@ -160,6 +160,30 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         )
     }
 
+    private fun isBrowserPackage(pkg: String): Boolean {
+        val p = pkg.lowercase()
+        return p.contains("chrome") || p.contains("browser") || p.contains("firefox") || p.contains("opera")
+    }
+
+    private fun screenSignature(): String {
+        val root = rootInActiveWindow ?: return ""
+        val sb = StringBuilder(256)
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 8 || sb.length > 4096) return
+            val text = node.text?.toString().orEmpty().trim()
+            val desc = node.contentDescription?.toString().orEmpty().trim()
+            if (text.isNotEmpty() || desc.isNotEmpty()) {
+                sb.append(text.take(80)).append('|').append(desc.take(80)).append('\n')
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+                if (sb.length > 4096) return
+            }
+        }
+        walk(root, 0)
+        return sb.toString()
+    }
+
     override fun dumpSnapshot(interactiveOnly: Boolean, viewportOnly: Boolean): ScreenSnapshot {
         val (w, h) = getDisplaySize()
         val root = rootInActiveWindow
@@ -411,7 +435,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "launch" -> {
                 val query = selector.ifBlank { text }
                 val targetPkg = resolveLaunchPackage(query)
-                dispatchMs = measureTimeMillis { ok = launchPackage(query) }
+                dispatchMs = measureTimeMillis { ok = launchResolvedPackage(targetPkg) }
                 if (!ok) {
                     err = "Could not launch package '$query'"
                 } else {
@@ -441,6 +465,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "open_url" -> {
                 val url = selector.ifBlank { text }.trim()
                 val prevPkg = activePackageName()
+                val prevInBrowser = isBrowserPackage(prevPkg)
+                val prevWindowId = rootInActiveWindow?.windowId ?: 0
+                val prevEventAt = settler.lastEventAt()
+                val prevSignature = if (prevInBrowser) screenSignature() else ""
+                val dispatchStart = System.currentTimeMillis()
                 dispatchMs = measureTimeMillis {
                     ok = runCatching {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -453,25 +482,54 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     err = "Could not open URL '$url'"
                 } else {
                     var ready = false
-                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 2500L)
+                    var lastSignalAt = 0L
+                    val deadline = dispatchStart + maxOf(settleMs, 2500L)
                     while (System.currentTimeMillis() < deadline) {
+                        val now = System.currentTimeMillis()
                         val curPkg = activePackageName()
-                        val changedApp = curPkg.isNotBlank() && curPkg != prevPkg
-                        if (changedApp && rootInActiveWindow != null) {
+                        val root = rootInActiveWindow
+                        val changedApp = curPkg.isNotBlank() && !curPkg.equals(prevPkg, ignoreCase = true)
+                        if (changedApp && root != null) {
                             ready = true
                             break
                         }
-                        val settled = settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
-                        if (prevPkg.contains("chrome", ignoreCase = true) && settled.startsWith("event:")) {
-                            ready = true
-                            break
+                        val curInBrowser = isBrowserPackage(curPkg)
+                        if ((prevInBrowser || curInBrowser) && root != null) {
+                            val windowChanged = prevWindowId != 0 && root.windowId != prevWindowId
+                            val sawEvent = settler.lastEventAt() > prevEventAt
+                            if (sawEvent) {
+                                lastSignalAt = maxOf(lastSignalAt, settler.lastEventAt())
+                            }
+                            val contentChanged = prevSignature.isNotEmpty() && screenSignature() != prevSignature
+                            if (contentChanged && lastSignalAt == 0L) {
+                                lastSignalAt = now
+                            }
+                            if (windowChanged) {
+                                ready = true
+                                break
+                            }
+                            if (lastSignalAt > 0L && now - lastSignalAt >= 100L) {
+                                ready = true
+                                break
+                            }
+                            if (lastSignalAt == 0L && now - dispatchStart >= 600L) {
+                                // Already in a browser: don't hang when a same-document navigation emits no events.
+                                ready = true
+                                break
+                            }
                         }
+                        delay(50L)
                     }
                     if (!ready) {
-                        ok = false
-                        err = "Timed out waiting for browser to open '$url'"
-                    } else {
-                        settler.awaitSettle(quietWindowMs = 120L, maxWaitMs = 500L)
+                        if (prevInBrowser && rootInActiveWindow != null) {
+                            ready = true
+                        } else {
+                            ok = false
+                            err = "Timed out waiting for browser to open '$url'"
+                        }
+                    }
+                    if (ready) {
+                        delay(80L)
                     }
                 }
             }
@@ -657,7 +715,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override fun launchPackage(packageName: String): Boolean {
-        val pkg = resolveLaunchPackage(packageName) ?: return false
+        return launchResolvedPackage(resolveLaunchPackage(packageName))
+    }
+
+    private fun launchResolvedPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
         val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
