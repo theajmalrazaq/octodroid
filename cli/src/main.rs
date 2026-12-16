@@ -12,8 +12,10 @@ const CHEATSHEET: &str = r#"AgentDroid Rust CLI (Zero ADB, Zero MCP):
   agentdroid dump                        Get compact interactive/viewport screen diff
   agentdroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
   agentdroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
+  agentdroid unlock                      Dismiss working overlay & unlock phone screen
   agentdroid do <step1> [<step2> ...]    Execute batched steps in 1 HTTP round-trip:
     launch:<app_or_pkg>                  Open app by name or package
+    open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
     fill:<selector>=<text>               Focus + set text
     wait_for:<selector>                  Event-driven on-device wait until visible
@@ -231,7 +233,7 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
         "back" | "home" | "recents" | "dismiss" | "hide_keyboard" | "wait" => {
             format!("{{\"type\":{}}}", json_escape(&verb))
         }
-        "launch" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any" | "wait_gone" | "hitl" | "wait_human" => {
+        "launch" | "open_url" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any" | "wait_gone" | "hitl" | "wait_human" => {
             if arg.is_empty() {
                 return Err(format!("Step '{raw}' requires an argument"));
             }
@@ -372,6 +374,14 @@ fn run() -> Result<(), String> {
                 lines.len(),
                 json_escape(&formatted)
             );
+        }
+        "unlock" => {
+            let (url, token) = resolve_connection()?;
+            let (status, body) = http_request(&url, &token, "POST", "/unlock", Some("{}"))?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
         }
         "do" => {
             if args.len() < 2 {

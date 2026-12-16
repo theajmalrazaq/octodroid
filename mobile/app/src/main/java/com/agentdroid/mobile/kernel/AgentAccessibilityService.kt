@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
@@ -92,15 +93,19 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override fun showWorkingOverlay(status: String, onStop: () -> Unit) {
-        overlay.show(status, onStop)
+        overlay.show(status, autoHideMs = 12_000L, onSkip = onStop)
     }
 
     override fun updateWorkingOverlay(status: String) {
-        overlay.update(status)
+        overlay.update(status, autoHideMs = 12_000L)
     }
 
     override fun hideWorkingOverlay() {
         overlay.hide()
+    }
+
+    fun setSkipEdgeGlow(skip: Boolean) {
+        overlay.skipEdgeGlow = skip
     }
 
     override fun onInterrupt() = Unit
@@ -131,12 +136,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 nodes = emptyList(),
             )
         val pkg = root.packageName?.toString().orEmpty()
-        val collected = mutableListOf<Pair<UiNode, AccessibilityNodeInfo>>()
+        val nativeNodes = mutableListOf<Pair<UiNode, AccessibilityNodeInfo>>()
+        val webViewRoots = mutableListOf<AccessibilityNodeInfo>()
         var nextId = 1
         var truncated = 0
 
-        fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null) return
+        fun collectNode(node: AccessibilityNodeInfo, target: MutableList<Pair<UiNode, AccessibilityNodeInfo>>, cap: Int): Boolean {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
@@ -149,7 +154,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             val keepByRole = !interactiveOnly || interactive || (label.isNotEmpty() && bounds.height > 0)
 
             if (keepByViewport && keepByRole && (interactive || label.isNotEmpty() || desc.isNotEmpty())) {
-                if (collected.size < 120) {
+                if (target.size < cap) {
                     val ui = UiNode(
                         id = nextId++,
                         cls = cls,
@@ -163,24 +168,47 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         checked = if (node.isCheckable) node.isChecked else null,
                         focused = node.isFocused,
                     )
-                    collected += ui to node
+                    target += ui to node
+                    return true
                 } else {
                     truncated++
                 }
             }
+            return false
+        }
+
+        fun walkNative(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val cls = node.className?.toString().orEmpty()
+            if (cls.contains("WebView", ignoreCase = true)) {
+                webViewRoots += node
+                return
+            }
+            collectNode(node, nativeNodes, 120)
             for (i in 0 until node.childCount) {
-                walk(node.getChild(i))
+                walkNative(node.getChild(i))
             }
         }
 
-        walk(root)
-        lastRawNodes = collected
+        fun walkWeb(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            collectNode(node, nativeNodes, 120)
+            for (i in 0 until node.childCount) {
+                walkWeb(node.getChild(i))
+            }
+        }
+
+        walkNative(root)
+        for (wv in webViewRoots) {
+            walkWeb(wv)
+        }
+        lastRawNodes = nativeNodes
         return ScreenSnapshot(
             packageName = pkg,
             timestampMs = System.currentTimeMillis(),
             screenWidth = w,
             screenHeight = h,
-            nodes = collected.map { it.first },
+            nodes = nativeNodes.map { it.first },
             truncatedCount = truncated,
         )
     }
@@ -336,6 +364,18 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "launch" -> {
                 dispatchMs = measureTimeMillis { ok = launchPackage(selector.ifBlank { text }) }
                 if (!ok) err = "Could not launch package '${selector.ifBlank { text }}'"
+            }
+            "open_url" -> {
+                val url = selector.ifBlank { text }.trim()
+                dispatchMs = measureTimeMillis {
+                    ok = runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    }.isSuccess
+                }
+                if (!ok) err = "Could not open URL '$url'"
             }
             "wait" -> {
                 delay(450L)

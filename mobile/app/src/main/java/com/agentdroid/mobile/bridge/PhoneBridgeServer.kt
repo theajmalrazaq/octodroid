@@ -243,6 +243,10 @@ class PhoneBridgeServer(
                         writeBytes(output, 200, "image/jpeg", bytes, mapOf("X-Screen-Width" to w.toString(), "X-Screen-Height" to h.toString()))
                     }
                 }
+                method == "POST" && path == "/unlock" -> {
+                    svc.hideWorkingOverlay()
+                    writeJson(output, 200, """{"ok":true}""")
+                }
                 method == "POST" && path == "/act" -> {
                     val req = runCatching { json.decodeFromString<BridgeActRequest>(body) }.getOrNull()
                     if (req == null || req.actions.isEmpty()) {
@@ -252,34 +256,30 @@ class PhoneBridgeServer(
                     var userCancelled = false
                     svc.showWorkingOverlay("AgentDroid is working…") {
                         userCancelled = true
-                        BridgeState.appendLog("User took control via overlay")
+                        BridgeState.appendLog("User skipped/took control via overlay")
                     }
                     val outcomes = mutableListOf<ActionOutcome>()
-                    try {
-                        runBlocking {
-                            for (act in req.actions) {
-                                if (userCancelled) break
-                                svc.updateWorkingOverlay("AgentDroid: ${act.type} ${act.selector.take(18)}")
-                                val out = svc.execute(
-                                    type = act.type,
-                                    selector = act.selector,
-                                    text = act.text,
-                                    x = act.x,
-                                    y = act.y,
-                                    xPct = act.xPct,
-                                    yPct = act.yPct,
-                                    direction = act.direction,
-                                    expect = act.expect,
-                                    pattern = act.pattern,
-                                    ifVisible = act.ifVisible,
-                                )
-                                outcomes += out
-                                BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
-                                if (!out.ok) break
-                            }
+                    runBlocking {
+                        for (act in req.actions) {
+                            if (userCancelled) break
+                            svc.updateWorkingOverlay("AgentDroid: ${act.type} ${act.selector.take(18)}")
+                            val out = svc.execute(
+                                type = act.type,
+                                selector = act.selector,
+                                text = act.text,
+                                x = act.x,
+                                y = act.y,
+                                xPct = act.xPct,
+                                yPct = act.yPct,
+                                direction = act.direction,
+                                expect = act.expect,
+                                pattern = act.pattern,
+                                ifVisible = act.ifVisible,
+                            )
+                            outcomes += out
+                            BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
+                            if (!out.ok) break
                         }
-                    } finally {
-                        svc.hideWorkingOverlay()
                     }
                     val allOk = outcomes.all { it.ok }
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()

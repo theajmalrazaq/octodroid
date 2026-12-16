@@ -26,8 +26,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -55,16 +53,17 @@ class MainActivity : ComponentActivity() {
             requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         setContent {
-            val lightScheme = lightColorScheme(
-                primary = Color(0xFF2563EB),
-                secondary = Color(0xFF10B981),
-                background = Color(0xFFF3F6FB),
-                surface = Color(0xB8FFFFFF),
-                onBackground = Color(0xFF0F172A),
-                onSurface = Color(0xFF0F172A),
+            val scheme = lightColorScheme(
+                primary = Color(0xFF1A73E8),
+                background = Color(0xFFF8F9FA),
+                surface = Color(0xFFFFFFFF),
+                onBackground = Color(0xFF111827),
+                onSurface = Color(0xFF111827),
             )
-            MaterialTheme(colorScheme = lightScheme) {
-                AgentDroidBridgeScreen()
+            MaterialTheme(colorScheme = scheme) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    AgentDroidBridgeScreen()
+                }
             }
         }
     }
@@ -79,244 +78,209 @@ fun AgentDroidBridgeScreen() {
     val serviceConnected = AgentAccessibilityService.instance != null
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var ignoringBattery by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
+    var skipGlow by remember { mutableStateOf(false) }
     var copiedMsg by remember { mutableStateOf(false) }
 
-    val backdrop = Brush.radialGradient(
-        colors = listOf(
-            Color(0xFFFCE7D6),
-            Color(0xFFE0ECFF),
-            Color(0xFFEFE6FA),
-            Color(0xFFF6F8FC),
-        ),
-        center = Offset(750f, 550f),
-        radius = 1600f,
-    )
-
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(backdrop)
-            .systemBarsPadding(),
+            .systemBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Minimalist floating top bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color(0xCCFFFFFF),
-                    border = BorderStroke(1.dp, Color(0xFFFFFFFF)),
-                    shadowElevation = 2.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(if (bridge.running) Color(0xFF10B981) else Color(0xFF94A3B8)),
-                        )
-                        Text(
-                            if (bridge.running) "Online" else "Offline",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFF0F172A),
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = CircleShape,
-                    color = Color(0xCCFFFFFF),
-                    border = BorderStroke(1.dp, Color(0xFFFFFFFF)),
-                    shadowElevation = 2.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.Bolt,
-                            contentDescription = null,
-                            tint = Color(0xFF2563EB),
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            "Zero ADB • Rust",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Color(0xFF334155),
-                        )
-                    }
-                }
-            }
-
-            // Hero greeting
-            Column(modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)) {
+            Column {
                 Text(
                     "AgentDroid",
-                    fontSize = 30.sp,
+                    fontSize = 24.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF0F172A),
+                    color = Color(0xFF111827),
                 )
                 Text(
-                    "On-device Accessibility kernel ready for your laptop brain.",
-                    fontSize = 14.sp,
-                    color = Color(0xFF475569),
-                )
-            }
-
-            if (!serviceConnected) {
-                GlassBanner(
-                    icon = Icons.Rounded.AccessibilityNew,
-                    tint = Color(0xFFDC2626),
-                    text = "Enable Accessibility Kernel to grant UI control",
-                    actionLabel = "Enable",
-                    onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                )
-            }
-
-            if (!ignoringBattery) {
-                GlassBanner(
-                    icon = Icons.Rounded.BatteryChargingFull,
-                    tint = Color(0xFF2563EB),
-                    text = "Allow unrestricted battery for background runs",
-                    actionLabel = "Allow",
-                    onClick = {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
-                            ),
-                        )
-                        ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
-                    },
-                )
-            }
-
-            // Main frosted glass bridge card
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = Color(0xCCFFFFFF),
-                border = BorderStroke(1.dp, Color(0xFFFFFFFF)),
-                shadowElevation = 4.dp,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = Color(0xFF2563EB).copy(alpha = 0.12f),
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Rounded.Wifi,
-                                        contentDescription = null,
-                                        tint = Color(0xFF2563EB),
-                                    )
-                                }
-                            }
-                            Column {
-                                Text("Wi-Fi Code Mode Bridge", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                                Text("Edge-lock overlay + HITL ready", fontSize = 12.sp, color = Color(0xFF64748B))
-                            }
-                        }
-                        Switch(
-                            checked = bridge.running,
-                            enabled = serviceConnected,
-                            onCheckedChange = { start ->
-                                val intent = Intent(context, BridgeForegroundService::class.java).apply {
-                                    action = if (start) BridgeForegroundService.ACTION_START else BridgeForegroundService.ACTION_STOP
-                                }
-                                if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
-                            },
-                        )
-                    }
-
-                    if (bridge.running && bridge.url.isNotBlank()) {
-                        HorizontalDivider(color = Color(0x1A0F172A))
-                        Text(
-                            "URL:   ${bridge.url}\nToken: ${bridge.token}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = Color(0xFF1E293B),
-                        )
-                        Button(
-                            onClick = {
-                                clipboard.setText(
-                                    AnnotatedString("agentdroid pair ${bridge.url} ${bridge.token}"),
-                                )
-                                copiedMsg = true
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(if (copiedMsg) "Copied Pair Command!" else "Copy `agentdroid pair` Command")
-                        }
-                    }
-                }
-            }
-
-            // Live Action Feed header
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "Live Action Feed (${bridge.logs.size})",
+                    "On-device Accessibility Bridge",
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = Color(0xFF475569),
+                    color = Color(0xFF6B7280),
                 )
-                if (bridge.logs.isNotEmpty()) {
-                    TextButton(onClick = { BridgeState.clearLogs() }) { Text("Clear") }
+            }
+            Surface(
+                shape = CircleShape,
+                color = Color(0xFFFFFFFF),
+                border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (bridge.running) Color(0xFF16A34A) else Color(0xFF9CA3AF)),
+                    )
+                    Text(
+                        if (bridge.running) "Online" else "Offline",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFF111827),
+                    )
                 }
             }
+        }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(bridge.logs.reversed()) { line ->
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xB8FFFFFF),
-                        border = BorderStroke(1.dp, Color(0xFFFFFFFF)),
-                        modifier = Modifier.fillMaxWidth(),
+        if (!serviceConnected) {
+            ActionBanner(
+                icon = Icons.Rounded.AccessibilityNew,
+                tint = Color(0xFFDC2626),
+                text = "Accessibility service is disabled",
+                actionLabel = "Enable",
+                onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+            )
+        }
+
+        if (!ignoringBattery) {
+            ActionBanner(
+                icon = Icons.Rounded.BatteryChargingFull,
+                tint = Color(0xFF1A73E8),
+                text = "Unrestricted battery keeps bridge active",
+                actionLabel = "Allow",
+                onClick = {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}"),
+                        ),
+                    )
+                    ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+                },
+            )
+        }
+
+        // Bridge Control Card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFFFFFFFF),
+            border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            line,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = Color(0xFF1E293B),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        Icon(
+                            Icons.Rounded.Wifi,
+                            contentDescription = null,
+                            tint = if (bridge.running) Color(0xFF1A73E8) else Color(0xFF6B7280),
                         )
+                        Column {
+                            Text("Wi-Fi Bridge", fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                            Text("Rust CLI • Zero ADB • Port 18999", fontSize = 12.sp, color = Color(0xFF6B7280))
+                        }
                     }
+                    Switch(
+                        checked = bridge.running,
+                        enabled = serviceConnected,
+                        onCheckedChange = { start ->
+                            val intent = Intent(context, BridgeForegroundService::class.java).apply {
+                                action = if (start) BridgeForegroundService.ACTION_START else BridgeForegroundService.ACTION_STOP
+                            }
+                            if (start) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
+                        },
+                    )
+                }
+
+                HorizontalDivider(color = Color(0xFFF3F4F6))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("Skip Edge Glow", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        Text("Show bottom status pill only", fontSize = 12.sp, color = Color(0xFF6B7280))
+                    }
+                    Switch(
+                        checked = skipGlow,
+                        onCheckedChange = { checked ->
+                            skipGlow = checked
+                            AgentAccessibilityService.instance?.setSkipEdgeGlow(checked)
+                        },
+                    )
+                }
+
+                if (bridge.running && bridge.url.isNotBlank()) {
+                    HorizontalDivider(color = Color(0xFFF3F4F6))
+                    Text(
+                        "${bridge.url}\n${bridge.token}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = Color(0xFF374151),
+                    )
+                    Button(
+                        onClick = {
+                            clipboard.setText(
+                                AnnotatedString("agentdroid pair ${bridge.url} ${bridge.token}"),
+                            )
+                            copiedMsg = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (copiedMsg) "Copied" else "Copy Pair Command")
+                    }
+                }
+            }
+        }
+
+        // Action Log Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Action Log (${bridge.logs.size})",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color(0xFF4B5563),
+            )
+            if (bridge.logs.isNotEmpty()) {
+                TextButton(onClick = { BridgeState.clearLogs() }) { Text("Clear") }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(bridge.logs.reversed()) { line ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFFFFFFF),
+                    border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        line,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = Color(0xFF1F2937),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                 }
             }
         }
@@ -324,7 +288,7 @@ fun AgentDroidBridgeScreen() {
 }
 
 @Composable
-private fun GlassBanner(
+private fun ActionBanner(
     icon: ImageVector,
     tint: Color,
     text: String,
@@ -332,18 +296,18 @@ private fun GlassBanner(
     onClick: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xCCFFFFFF),
-        border = BorderStroke(1.dp, Color(0xFFFFFFFF)),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFFFFFFFF),
+        border = BorderStroke(1.dp, Color(0xFFE5E7EB)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
-            Text(text, modifier = Modifier.weight(1f), fontSize = 13.sp, color = Color(0xFF1E293B))
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+            Text(text, modifier = Modifier.weight(1f), fontSize = 13.sp, color = Color(0xFF1F2937))
             TextButton(onClick = onClick) { Text(actionLabel) }
         }
     }
