@@ -33,7 +33,9 @@ SDK_CHEATSHEET = """AgentDroid Code Mode (`phone` SDK — Zero MCP, Zero ADB):
   phone.scroll_to(sel)             # Scroll until selector is visible
   phone.capture(regex, sel='')     # Extract regex group from node or screen
   phone.exists(text)               # Case-insensitive check against latest screen diff
-  phone.wait_for(text, timeout=5)  # Wait dynamically until text appears on screen
+  phone.wait_for(text, timeout=5)  # Event-driven on-device wait until text appears
+  phone.wait_any(opts, timeout=5)  # Wait until any of ['A', 'B'] or 'A|B' appears
+  phone.wait_gone(text, timeout=5) # Wait until text disappears from screen
   phone.back() / phone.home()      # System navigation
   phone.dismiss()                  # Auto-dismiss system permission/ANR dialogs
   phone.hide_keyboard()            # Hide soft keyboard
@@ -83,16 +85,19 @@ class Phone:
         self._last_obs = str(res.get("formatted") or "")
         return res
 
-    def wait_for(self, text: str, timeout: float = 5.0, interval: float = 0.25) -> dict[str, Any]:
-        deadline = time.monotonic() + max(0.1, float(timeout))
-        needle = text.lower()
-        while True:
-            ui = self.dump()
-            if needle in self._last_obs.lower():
-                return ui
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for '{text}' after {timeout}s")
-            time.sleep(interval)
+    def wait_for(self, text: str, timeout: float = 5.0) -> dict[str, Any]:
+        del timeout
+        return self._one({"type": "wait_for", "selector": text})
+
+    def wait_any(self, patterns: str | list[str], timeout: float = 5.0) -> str:
+        del timeout
+        joined = "|".join(patterns) if isinstance(patterns, list) else str(patterns)
+        out = self._one({"type": "wait_any", "selector": joined})
+        return str(out.get("capturedValue") or "")
+
+    def wait_gone(self, text: str, timeout: float = 5.0) -> dict[str, Any]:
+        del timeout
+        return self._one({"type": "wait_gone", "selector": text})
 
     def exists(self, text: str) -> bool:
         if not self._last_obs:

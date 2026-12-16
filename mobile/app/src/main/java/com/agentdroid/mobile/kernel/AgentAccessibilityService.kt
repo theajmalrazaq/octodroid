@@ -337,10 +337,63 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 delay(450L)
                 ok = true
             }
+            "wait_for", "wait_text" -> {
+                val needle = selector.ifBlank { text }.trim()
+                val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
+                var curNodes = uiNodes
+                while (true) {
+                    if (SelectorResolver.resolve(needle, curNodes) != null) {
+                        ok = true
+                        break
+                    }
+                    if (System.currentTimeMillis() >= deadline) {
+                        err = "Timed out waiting for '$needle'"
+                        break
+                    }
+                    settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
+                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                }
+            }
+            "wait_any" -> {
+                val rawPatterns = selector.ifBlank { text }.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
+                var curNodes = uiNodes
+                while (true) {
+                    val hit = rawPatterns.firstOrNull { SelectorResolver.resolve(it, curNodes) != null }
+                    if (hit != null) {
+                        ok = true
+                        captured = hit
+                        break
+                    }
+                    if (System.currentTimeMillis() >= deadline) {
+                        err = "Timed out waiting for any of ${rawPatterns.joinToString("|")}"
+                        break
+                    }
+                    settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
+                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                }
+            }
+            "wait_gone" -> {
+                val needle = selector.ifBlank { text }.trim()
+                val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
+                var curNodes = uiNodes
+                while (true) {
+                    if (SelectorResolver.resolve(needle, curNodes) == null) {
+                        ok = true
+                        break
+                    }
+                    if (System.currentTimeMillis() >= deadline) {
+                        err = "Timed out waiting for '$needle' to disappear"
+                        break
+                    }
+                    settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
+                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                }
+            }
             else -> err = "Unknown action type: $type"
         }
 
-        val skipSettle = type.lowercase() in setOf("wait", "capture", "scroll_to")
+        val skipSettle = type.lowercase() in setOf("wait", "wait_for", "wait_text", "wait_any", "wait_gone", "capture", "scroll_to")
         var settledBy = "skipped"
         val effectiveSettleMs = if (type.equals("launch", ignoreCase = true)) maxOf(settleMs, 2500L) else settleMs
         val settleElapsed = if (ok && !skipSettle) {

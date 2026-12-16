@@ -56,7 +56,11 @@ class _MockPhoneHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         req = json.loads(self.rfile.read(length).decode("utf-8"))
         outcomes = [
-            {"ok": True, "action": a["type"], "capturedValue": "3 hr 42 min" if a["type"] == "capture" else None}
+            {
+                "ok": True,
+                "action": a["type"],
+                "capturedValue": "3 hr 42 min" if a["type"] in ("capture", "wait_any") else None,
+            }
             for a in req["actions"]
         ]
         body = json.dumps({"ok": True, "outcomes": outcomes, "diffText": "pkg=com.google.android.apps.maps unchanged=1"}).encode("utf-8")
@@ -79,13 +83,15 @@ class TestPureCodeMode(unittest.TestCase):
                 (
                     "apps = phone.apps()\n"
                     "phone.launch('Google Maps')\n"
-                    "ui = phone.wait_for('3 hr 42 min', timeout=2.0)\n"
+                    "phone.wait_for('3 hr 42 min')\n"
+                    "hit = phone.wait_any(['3 hr 42 min', 'No route'])\n"
+                    "phone.wait_gone('Loading')\n"
                     "eta = phone.capture(r'([0-9]+ hr [0-9]+ min)')\n"
-                    "return {'apps_count': len(apps), 'pkg': ui['packageName'], 'eta': eta}"
+                    "return {'apps_count': len(apps), 'hit': hit, 'eta': eta}"
                 ),
             )
             self.assertTrue(out["ok"], out)
-            self.assertEqual(out["result"], {"apps_count": 2, "pkg": "com.google.android.apps.maps", "eta": "3 hr 42 min"})
+            self.assertEqual(out["result"], {"apps_count": 2, "hit": "3 hr 42 min", "eta": "3 hr 42 min"})
         finally:
             server.shutdown()
             server.server_close()
