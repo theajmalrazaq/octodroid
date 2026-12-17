@@ -72,4 +72,29 @@ class Tier2VisionEngineTest {
         assertEquals(5, boxes.first().id)
         assertEquals("VisualBox", boxes.first().cls)
     }
+
+    @Test
+    fun `decodeYoloOutput parses channels-first tensor, runs NMS, and filters overlap`() {
+        // [1, 5, 3]: 2 overlapping boxes around (320, 320) + 1 box overlapping existing OCR
+        val cx = floatArrayOf(320f, 325f, 100f)
+        val cy = floatArrayOf(320f, 322f, 100f)
+        val bw = floatArrayOf(64f, 60f, 50f)
+        val bh = floatArrayOf(64f, 60f, 50f)
+        val conf = floatArrayOf(0.85f, 0.65f, 0.90f)
+        val raw = arrayOf(arrayOf(cx, cy, bw, bh, conf))
+        val existing = listOf(NodeBounds(120, 140, 220, 240))
+        val icons = Tier2VisionEngine.decodeYoloOutput(
+            rawOut = raw,
+            inputW = 640,
+            inputH = 640,
+            screenW = 1080,
+            screenH = 2340,
+            existingBoxes = existing,
+            startId = 10,
+        )
+        assertEquals(1, icons.size)
+        assertEquals(10, icons[0].id)
+        assertEquals("Icon", icons[0].cls)
+        assertTrue(icons[0].desc.contains("85%"))
+    }
 }

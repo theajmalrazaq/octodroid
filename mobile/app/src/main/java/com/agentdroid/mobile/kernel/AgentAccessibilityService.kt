@@ -23,6 +23,9 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -793,22 +796,51 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         val bmp = captureRawBitmap(maxWidth = 540, mutable = false) ?: return snap to 1
         return try {
             val nextId = (snap.nodes.maxOfOrNull { it.id } ?: 0) + 1
-            val ocrNodes = Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+            val (ocrNodes, rawIcons) = coroutineScope {
+                val ocrDef = async {
+                    Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+                }
+                val cnnDef = async(Dispatchers.Default) {
+                    OnnxUiDetector.detectIcons(
+                        context = this@AgentAccessibilityService,
+                        bmp = bmp,
+                        screenW = snap.screenWidth,
+                        screenH = snap.screenHeight,
+                        existingBoxes = snap.nodes.map { it.bounds },
+                        startId = nextId,
+                    )
+                }
+                ocrDef.await() to cnnDef.await()
+            }
             val existing = snap.nodes.map { it.bounds } + ocrNodes.map { it.bounds }
-            val lumaW = 144
-            val lumaH = ((snap.screenHeight.toFloat() / snap.screenWidth.coerceAtLeast(1)) * lumaW).toInt().coerceIn(64, 360)
-            val luma = Tier2VisionEngine.downscaleLuma(bmp, lumaW, lumaH)
-            val visualStartId = nextId + ocrNodes.size
-            val visualNodes = Tier2VisionEngine.extractVisualBoxesFromLuma(
-                luma = luma,
-                gridW = lumaW,
-                gridH = lumaH,
-                screenW = snap.screenWidth,
-                screenH = snap.screenHeight,
-                existingBoxes = existing,
-                startId = visualStartId,
-            )
-            val merged = snap.nodes + ocrNodes + visualNodes
+            var iconNextId = nextId + ocrNodes.size
+            val iconNodes = rawIcons.filter { icon ->
+                ocrNodes.none { ocr ->
+                    val ix = kotlin.math.max(0, kotlin.math.min(ocr.bounds.right, icon.bounds.right) - kotlin.math.max(ocr.bounds.left, icon.bounds.left))
+                    val iy = kotlin.math.max(0, kotlin.math.min(ocr.bounds.bottom, icon.bounds.bottom) - kotlin.math.max(ocr.bounds.top, icon.bounds.top))
+                    val inter = (ix * iy).toFloat()
+                    val area = kotlin.math.max(1, icon.bounds.width * icon.bounds.height).toFloat()
+                    inter / area > 0.40f
+                }
+            }.map { it.copy(id = iconNextId++) }
+
+            val fallbackVisualNodes = if (iconNodes.isEmpty()) {
+                val lumaW = 144
+                val lumaH = ((snap.screenHeight.toFloat() / snap.screenWidth.coerceAtLeast(1)) * lumaW).toInt().coerceIn(64, 360)
+                val luma = Tier2VisionEngine.downscaleLuma(bmp, lumaW, lumaH)
+                Tier2VisionEngine.extractVisualBoxesFromLuma(
+                    luma = luma,
+                    gridW = lumaW,
+                    gridH = lumaH,
+                    screenW = snap.screenWidth,
+                    screenH = snap.screenHeight,
+                    existingBoxes = existing,
+                    startId = iconNextId,
+                )
+            } else {
+                emptyList()
+            }
+            val merged = snap.nodes + ocrNodes + iconNodes + fallbackVisualNodes
             snap.copy(nodes = merged) to 2
         } finally {
             bmp.recycle()

@@ -232,4 +232,120 @@ object Tier2VisionEngine {
             }
         return withTimeoutOrNull(800L) { done.await() } ?: emptyList()
     }
+
+    /**
+     * Pure JVM-testable YOLOv8 output decoder + IoU NMS for OmniParser icon_detect ONNX.
+     * Supports [1, C, N] and [1, N, C] float tensor layouts and filters out boxes already
+     * covered by A11y or OCR elements.
+     */
+    fun decodeYoloOutput(
+        rawOut: Any?,
+        inputW: Int,
+        inputH: Int,
+        screenW: Int,
+        screenH: Int,
+        existingBoxes: List<NodeBounds>,
+        startId: Int,
+        maxIcons: Int = 24,
+        confThreshold: Float = 0.28f,
+        iouThreshold: Float = 0.45f,
+    ): List<UiNode> {
+        val batch = (rawOut as? Array<*>)?.firstOrNull() as? Array<*> ?: return emptyList()
+        val rows = batch.size
+        if (rows < 5) return emptyList()
+        val firstRow = batch[0] as? FloatArray ?: return emptyList()
+        val cols = firstRow.size
+        if (cols == 0) return emptyList()
+
+        // YOLOv8 ONNX can be [C, N] (e.g. 5x8400) or [N, C] (e.g. 8400x5)
+        val channelsFirst = rows <= 64 && cols > rows
+        val numBoxes = if (channelsFirst) cols else rows
+        val numChannels = if (channelsFirst) rows else cols
+        if (numChannels < 5) return emptyList()
+
+        fun getVal(boxIdx: Int, ch: Int): Float {
+            return if (channelsFirst) {
+                (batch[ch] as FloatArray)[boxIdx]
+            } else {
+                (batch[boxIdx] as FloatArray)[ch]
+            }
+        }
+
+        val rawCandidates = mutableListOf<Pair<Float, NodeBounds>>()
+        for (i in 0 until numBoxes) {
+            var bestScore = 0f
+            for (c in 4 until numChannels) {
+                val s = getVal(i, c)
+                if (s > bestScore) bestScore = s
+            }
+            if (bestScore < confThreshold) continue
+
+            var cx = getVal(i, 0)
+            var cy = getVal(i, 1)
+            var bw = getVal(i, 2)
+            var bh = getVal(i, 3)
+            if (bw <= 0f || bh <= 0f) continue
+
+            // Normalize if model outputs 0..1 instead of 0..inputW/H
+            if (cx <= 1.5f && cy <= 1.5f && bw <= 1.5f && bh <= 1.5f) {
+                cx *= inputW
+                cy *= inputH
+                bw *= inputW
+                bh *= inputH
+            }
+
+            val sx = screenW.toFloat() / max(1, inputW).toFloat()
+            val sy = screenH.toFloat() / max(1, inputH).toFloat()
+            val left = ((cx - bw / 2f) * sx).toInt().coerceIn(0, screenW)
+            val top = ((cy - bh / 2f) * sy).toInt().coerceIn(0, screenH)
+            val right = ((cx + bw / 2f) * sx).toInt().coerceIn(left + 1, screenW)
+            val bottom = ((cy + bh / 2f) * sy).toInt().coerceIn(top + 1, screenH)
+            val bounds = NodeBounds(left, top, right, bottom)
+            if (bounds.width < 12 || bounds.height < 12) continue
+            if (bounds.width > screenW * 0.9f && bounds.height > screenH * 0.9f) continue
+            rawCandidates += bestScore to bounds
+        }
+
+        val nmsKeep = applyNms(rawCandidates, iouThreshold)
+        var nextId = startId
+        val out = mutableListOf<UiNode>()
+        for ((score, bounds) in nmsKeep) {
+            if (out.size >= maxIcons) break
+            val overlapsExisting = existingBoxes.any { ex ->
+                iou(ex, bounds) > 0.40f
+            }
+            if (overlapsExisting) continue
+            val pct = (score * 100).toInt()
+            out += UiNode(
+                id = nextId++,
+                cls = "Icon",
+                label = "",
+                desc = "UI icon ($pct%)",
+                resId = "",
+                bounds = bounds,
+                clickable = true,
+            )
+        }
+        return out
+    }
+
+    private fun applyNms(candidates: List<Pair<Float, NodeBounds>>, iouThreshold: Float): List<Pair<Float, NodeBounds>> {
+        val sorted = candidates.sortedByDescending { it.first }
+        val kept = mutableListOf<Pair<Float, NodeBounds>>()
+        for (cand in sorted) {
+            if (kept.none { iou(it.second, cand.second) > iouThreshold }) {
+                kept += cand
+            }
+        }
+        return kept
+    }
+
+    private fun iou(a: NodeBounds, b: NodeBounds): Float {
+        val ix = max(0, min(a.right, b.right) - max(a.left, b.left))
+        val iy = max(0, min(a.bottom, b.bottom) - max(a.top, b.top))
+        val inter = (ix * iy).toFloat()
+        if (inter <= 0f) return 0f
+        val union = (a.width * a.height + b.width * b.height).toFloat() - inter
+        return if (union <= 0f) 0f else inter / union
+    }
 }
