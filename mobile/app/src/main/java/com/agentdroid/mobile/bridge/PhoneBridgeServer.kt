@@ -190,7 +190,7 @@ class PhoneBridgeServer(
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.tcpNoDelay = true
-            sock.soTimeout = 60_000
+            sock.soTimeout = 300_000
             val input = BufferedInputStream(sock.getInputStream())
             val output = sock.getOutputStream()
 
@@ -394,7 +394,7 @@ class PhoneBridgeServer(
             else -> "Service Unavailable"
         }
         val extra = extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
-        val connHeader = if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100\r\n" else "Connection: close\r\n"
+        val connHeader = if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=300, max=1000\r\n" else "Connection: close\r\n"
         val header = "HTTP/1.1 $status $statusText\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${bytes.size}\r\n" +

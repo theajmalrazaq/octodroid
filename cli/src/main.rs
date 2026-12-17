@@ -177,20 +177,27 @@ fn http_timeout_secs() -> u64 {
     env::var("OCTODROID_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| (1..=3600).contains(&v))
-        .unwrap_or(30)
+        .unwrap_or(300)
 }
 
-fn daemon_response_timeout() -> Duration {
-    Duration::from_secs(http_timeout_secs().saturating_add(5))
+fn daemon_response_timeout() -> Option<Duration> {
+    let secs = http_timeout_secs();
+    if secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs.saturating_add(5)))
+    }
 }
 
 fn build_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(http_timeout_secs()))
-        .timeout_write(Duration::from_secs(10))
-        .build()
+        .timeout_write(Duration::from_secs(10));
+    let secs = http_timeout_secs();
+    if secs > 0 {
+        builder = builder.timeout_read(Duration::from_secs(secs));
+    }
+    builder.build()
 }
 
 fn http_request_raw_with_agent(
@@ -537,7 +544,7 @@ fn send_request_on_stream(
     body: Option<&str>,
     raw: bool,
 ) -> DaemonAttempt {
-    let _ = stream.set_read_timeout(Some(daemon_response_timeout()));
+    let _ = stream.set_read_timeout(daemon_response_timeout());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = json!({
         "url": base_url,
@@ -809,7 +816,7 @@ fn handle_daemon_client(
     stop_lock: Arc<Mutex<bool>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(daemon_response_timeout()));
+    let _ = stream.set_write_timeout(daemon_response_timeout());
     let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
         let _ = writeln!(
             stream,
@@ -935,7 +942,7 @@ fn serve_daemon_at(sock_path: &Path) -> Result<(), String> {
             break;
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(daemon_response_timeout()));
+        let _ = stream.set_write_timeout(daemon_response_timeout());
         let agent_clone = agent.clone();
         let sock_owned = sock_path.to_path_buf();
         let running_clone = Arc::clone(&running);
