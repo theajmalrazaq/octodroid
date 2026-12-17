@@ -38,6 +38,8 @@ data class BridgeAction(
     val settleMs: Long? = null,
     val quietWindowMs: Long? = null,
     val fast: Boolean = false,
+    val path: String = "",
+    val durationMs: Long? = null,
 )
 
 @Serializable
@@ -331,6 +333,8 @@ class PhoneBridgeServer(
                                 settleMs = act.settleMs ?: if (fastSettle) 200L else 1200L,
                                 quietWindowMs = act.quietWindowMs ?: if (fastSettle) 35L else 120L,
                                 skipDiff = skipDiff,
+                                path = act.path,
+                                durationMs = act.durationMs ?: 0L,
                             )
                             outcomes += out
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
@@ -420,6 +424,7 @@ class PhoneBridgeServer(
         "hide_keyboard" -> "Hiding keyboard…"
         "hitl" -> "Waiting for your input…"
         "tap", "tap_pct" -> "Tapping screen…"
+        "drag", "drag_pct" -> "Drawing gesture…"
         else -> "Octodroid is working…"
     }
 

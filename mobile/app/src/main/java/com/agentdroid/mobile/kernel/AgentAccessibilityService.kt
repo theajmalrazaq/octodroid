@@ -44,6 +44,8 @@ interface ScreenController {
         settleMs: Long = 1200L,
         quietWindowMs: Long = 120L,
         skipDiff: Boolean = false,
+        path: String = "",
+        durationMs: Long = 0L,
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
@@ -292,6 +294,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         settleMs: Long,
         quietWindowMs: Long,
         skipDiff: Boolean,
+        path: String,
+        durationMs: Long,
     ): ActionOutcome {
         val totalStart = System.currentTimeMillis()
         var resolveMs = 0L
@@ -304,7 +308,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         val lowerType = type.lowercase()
         val needsPreSnapshot = ifVisible.isNotBlank() || lowerType !in setOf(
             "launch", "open_url", "back", "home", "recents",
-            "wait", "tap", "tap_pct", "hitl", "wait_human", "hide_keyboard",
+            "wait", "tap", "tap_pct", "drag", "drag_pct", "hitl", "wait_human", "hide_keyboard",
         )
         val snap = if (needsPreSnapshot) {
             dumpSnapshot(interactiveOnly = false, viewportOnly = true)
@@ -366,6 +370,30 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val ty = (yPct / 100f) * snap.screenHeight
                 dispatchMs = measureTimeMillis { ok = dispatchTap(tx, ty) }
                 if (!ok) err = "Gesture tap_pct failed at ($xPct%, $yPct%)"
+            }
+            "drag", "drag_pct" -> {
+                val rawPath = path.ifBlank { text }.ifBlank { selector }
+                val isPct = lowerType == "drag_pct"
+                val points = rawPath.split(';').mapNotNull { seg ->
+                    val parts = seg.trim().split(',')
+                    if (parts.size != 2) return@mapNotNull null
+                    val px = parts[0].trim().toFloatOrNull() ?: return@mapNotNull null
+                    val py = parts[1].trim().toFloatOrNull() ?: return@mapNotNull null
+                    if (isPct) {
+                        (px / 100f) * snap.screenWidth to (py / 100f) * snap.screenHeight
+                    } else {
+                        px to py
+                    }
+                }
+                if (points.size < 2) {
+                    ok = false
+                    err = "$lowerType requires at least 2 x,y points separated by ';', got '$rawPath'"
+                } else {
+                    val dur = if (durationMs > 0L) durationMs.coerceIn(100L, 5000L)
+                    else (250L + (points.size - 1) * 120L).coerceIn(300L, 4000L)
+                    dispatchMs = measureTimeMillis { ok = dispatchDragPath(points, dur) }
+                    if (!ok) err = "Gesture $lowerType failed (${points.size} points)"
+                }
             }
             "scroll" -> {
                 dispatchMs = measureTimeMillis { ok = performScroll(snap.screenWidth, snap.screenHeight, direction) }
@@ -789,6 +817,40 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             val path = Path().apply {
                 moveTo(x1, y1)
                 lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val done = CompletableDeferred<Boolean>()
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        done.complete(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        done.complete(false)
+                    }
+                },
+                null,
+            )
+            if (!accepted) return false
+            return withTimeoutOrNull(durationMs + 1000L) { done.await() } ?: false
+        } finally {
+            overlay.setTouchBlocking(true)
+        }
+    }
+
+    private suspend fun dispatchDragPath(points: List<Pair<Float, Float>>, durationMs: Long): Boolean {
+        if (points.size < 2) return false
+        overlay.setTouchBlocking(false)
+        delay(20L)
+        try {
+            val path = Path().apply {
+                moveTo(points[0].first, points[0].second)
+                for (i in 1 until points.size) {
+                    lineTo(points[i].first, points[i].second)
+                }
             }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()

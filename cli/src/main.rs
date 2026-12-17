@@ -42,6 +42,8 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     capture:<regex>                      Extract regex group from screen
     hitl:<reason>                        Unlock screen & wait for user input (Resume)
     tap:<x>,<y> | tap_pct:<x>,<y>        Coordinate or percentage tap
+    drag:<x1>,<y1>;<x2>,<y2>[;@ms]       Multi-point pixel drag gesture
+    drag_pct:<x1>,<y1>;<x2>,<y2>[;@ms]   Multi-point percentage (0-100) drag
     back | home | dismiss | hide_keyboard
   --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
 "#;
@@ -1169,6 +1171,53 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
                 .map_err(|_| format!("Invalid yPct in '{raw}'"))?;
             format!("{{\"type\":\"tap_pct\",\"xPct\":{xf},\"yPct\":{yf}}}")
         }
+        "drag" | "drag_pct" => {
+            let (raw_path, dur_opt) = match arg.rsplit_once('@') {
+                Some((p, d)) => {
+                    let ms: u64 = d
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("Invalid durationMs in '{raw}'"))?;
+                    (p.trim(), Some(ms))
+                }
+                None => (arg.trim(), None),
+            };
+            let pts: Vec<&str> = raw_path
+                .split(';')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if pts.len() < 2 {
+                return Err(format!("{verb} requires at least 2 points (x1,y1;x2,y2), got '{raw}'"));
+            }
+            for pt in &pts {
+                let (x, y) = pt
+                    .split_once(',')
+                    .ok_or_else(|| format!("{verb} point must be x,y, got '{pt}' in '{raw}'"))?;
+                let _: f64 = x
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid x in '{pt}' of '{raw}'"))?;
+                let _: f64 = y
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid y in '{pt}' of '{raw}'"))?;
+            }
+            let normalized_path = pts.join(";");
+            if let Some(ms) = dur_opt {
+                format!(
+                    "{{\"type\":{},\"path\":{},\"durationMs\":{ms}}}",
+                    json_escape(&verb),
+                    json_escape(&normalized_path)
+                )
+            } else {
+                format!(
+                    "{{\"type\":{},\"path\":{}}}",
+                    json_escape(&verb),
+                    json_escape(&normalized_path)
+                )
+            }
+        }
         _ => {
             // Default bare string -> click:<raw>
             format!("{{\"type\":\"click\",\"selector\":{}}}", json_escape(raw))
@@ -1488,6 +1537,15 @@ mod tests {
             step_to_action_json("tap_pct:50,80").unwrap(),
             r#"{"type":"tap_pct","xPct":50,"yPct":80}"#
         );
+        assert_eq!(
+            step_to_action_json("drag_pct:20,50;80,50").unwrap(),
+            r#"{"type":"drag_pct","path":"20,50;80,50"}"#
+        );
+        assert_eq!(
+            step_to_action_json("drag:100,200;300,400;500,200@600").unwrap(),
+            r#"{"type":"drag","path":"100,200;300,400;500,200","durationMs":600}"#
+        );
+        assert!(step_to_action_json("drag_pct:20,50").is_err());
     }
 
     #[test]
