@@ -27,6 +27,18 @@ class Tier2VisionEngineTest {
         )
         assertTrue(Tier2VisionEngine.isOpaqueOrSparse(sparseWeb))
 
+        val busyWeb = ScreenSnapshot(
+            "com.android.chrome",
+            0L,
+            1080,
+            2340,
+            listOf(UiNode(1, "android.webkit.WebView", "", "", "", NodeBounds(0, 200, 1080, 2200))) +
+                (2..20).map { i ->
+                    UiNode(i, "android.widget.TextView", "Web item $i", "", "", NodeBounds(0, i * 50, 500, i * 50 + 40))
+                },
+        )
+        assertTrue(Tier2VisionEngine.isOpaqueOrSparse(busyWeb))
+
         val richNative = ScreenSnapshot(
             "com.android.settings",
             0L,

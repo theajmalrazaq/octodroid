@@ -40,7 +40,7 @@ object Tier2VisionEngine {
                 it.cls.contains("GLSurfaceView", ignoreCase = true) ||
                 it.cls.contains("FlutterView", ignoreCase = true)
         }
-        if (hasCanvasOrWebView && contentNodes <= 12) return true
+        if (hasCanvasOrWebView) return true
         return contentNodes <= 2
     }
 
