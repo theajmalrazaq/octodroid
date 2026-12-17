@@ -277,7 +277,8 @@ class PhoneBridgeServer(
                 }
                 method == "GET" && path == "/screenshot" -> {
                     val grid = rawTarget.contains("grid=1") || rawTarget.contains("grid=true")
-                    val shot = runBlocking { svc.captureLazyScreenshot(grid = grid) }
+                    val som = rawTarget.contains("som=1") || rawTarget.contains("som=true")
+                    val shot = runBlocking { svc.captureLazyScreenshot(grid = grid, som = som) }
                     if (shot == null) {
                         writeJson(output, 503, """{"ok":false,"error":"Screenshot failed or requires Android 11+"}""", keepAlive = keepAlive)
                     } else {
@@ -413,6 +414,11 @@ class PhoneBridgeServer(
             val label = cleanHumanLabel(act.selector)
             if (label.isNotEmpty()) "Tapping $label…" else "Tapping button…"
         }
+        "long_click" -> {
+            val label = cleanHumanLabel(act.selector)
+            if (label.isNotEmpty()) "Long-pressing $label…" else "Long-pressing…"
+        }
+        "press_enter" -> "Pressing Enter…"
         "fill" -> "Typing text…"
         "wait_for", "wait_any", "wait_gone" -> "Waiting for screen…"
         "scroll", "scroll_to" -> {

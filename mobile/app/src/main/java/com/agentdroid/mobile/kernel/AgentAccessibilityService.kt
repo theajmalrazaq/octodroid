@@ -19,6 +19,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
@@ -53,7 +54,7 @@ interface ScreenController {
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
-    suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false): Triple<ByteArray, Int, Int>? = null
+    suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false, som: Boolean = false): Triple<ByteArray, Int, Int>? = null
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
     fun finishWorkingOverlayStep() {}
@@ -269,6 +270,22 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }
 
         walkNative(root)
+        val extraRoots = windows
+            ?.asSequence()
+            ?.filter { wInfo ->
+                val r = wInfo.root
+                r != null &&
+                    r != root &&
+                    wInfo.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                    wInfo.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                    !(pkg != packageName && r.packageName?.toString() == packageName)
+            }
+            ?.mapNotNull { it.root }
+            ?.toList()
+            .orEmpty()
+        for (extra in extraRoots) {
+            walkNative(extra)
+        }
         for (wv in webViewRoots) {
             walkWeb(wv)
         }
@@ -344,6 +361,22 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     dispatchMs = measureTimeMillis { ok = clickNodeOrTap(rawNode, target!!) }
                     if (!ok) err = "Click dispatch failed for $selector"
                 }
+            }
+            "long_click" -> {
+                var target: UiNode? = null
+                resolveMs = measureTimeMillis { target = SelectorResolver.resolve(selector, uiNodes) }
+                if (target == null) {
+                    err = "Element not found: $selector"
+                } else {
+                    matchedId = target!!.id
+                    val rawNode = lastRawNodes.firstOrNull { it.first.id == target!!.id }?.second
+                    dispatchMs = measureTimeMillis { ok = longClickNodeOrTap(rawNode, target!!) }
+                    if (!ok) err = "Long-click dispatch failed for $selector"
+                }
+            }
+            "press_enter" -> {
+                dispatchMs = measureTimeMillis { ok = performImeEnter(uiNodes) }
+                if (!ok) err = "IME enter failed (no focused input)"
             }
             "fill" -> {
                 var target: UiNode? = null
@@ -701,9 +734,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return list
     }
 
-    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean): Triple<ByteArray, Int, Int>? {
+    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean, som: Boolean): Triple<ByteArray, Int, Int>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val (screenW, screenH) = getDisplaySize()
+        val needsMutable = grid || som
         val deferred = CompletableDeferred<Bitmap?>()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
@@ -712,7 +746,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hw = screenshot.hardwareBuffer
                     val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
-                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, grid)
+                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, needsMutable)
                     hw.close()
                     deferred.complete(copy)
                 }
@@ -729,7 +763,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         } else {
             raw
         }
-        val finalBmp = if (grid && !scaled.isMutable) {
+        val finalBmp = if (needsMutable && !scaled.isMutable) {
             scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
         } else {
             scaled
@@ -737,10 +771,52 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         if (grid) {
             drawNormalizedGrid(finalBmp)
         }
+        if (som) {
+            val nodes = if (lastRawNodes.isNotEmpty()) lastRawNodes.map { it.first } else dumpSnapshot().nodes
+            drawSetOfMarks(finalBmp, nodes, screenW, screenH)
+        }
         val out = ByteArrayOutputStream()
         finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
         finalBmp.recycle()
         return Triple(out.toByteArray(), screenW, screenH)
+    }
+
+    private fun drawSetOfMarks(bmp: Bitmap, nodes: List<UiNode>, screenW: Int, screenH: Int) {
+        if (screenW <= 0 || screenH <= 0) return
+        val canvas = Canvas(bmp)
+        val sx = bmp.width.toFloat() / screenW.toFloat()
+        val sy = bmp.height.toFloat() / screenH.toFloat()
+        val boxPaint = Paint().apply {
+            color = Color.argb(210, 255, 80, 80)
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            isAntiAlias = false
+        }
+        val badgeBg = Paint().apply {
+            color = Color.argb(220, 220, 38, 38)
+            style = Paint.Style.FILL
+        }
+        val badgeText = Paint().apply {
+            color = Color.WHITE
+            textSize = (bmp.width * 0.024f).coerceIn(13f, 20f)
+            typeface = Typeface.DEFAULT_BOLD
+            isAntiAlias = true
+        }
+        for (n in nodes) {
+            if (!n.clickable && !n.editable && !n.scrollable) continue
+            val l = (n.bounds.left * sx).coerceIn(0f, bmp.width.toFloat() - 2f)
+            val t = (n.bounds.top * sy).coerceIn(0f, bmp.height.toFloat() - 2f)
+            val r = (n.bounds.right * sx).coerceIn(l + 2f, bmp.width.toFloat())
+            val b = (n.bounds.bottom * sy).coerceIn(t + 2f, bmp.height.toFloat())
+            canvas.drawRect(l, t, r, b, boxPaint)
+            val tag = "#${n.id}"
+            val tw = badgeText.measureText(tag)
+            val th = badgeText.textSize
+            val bx = l.coerceAtMost(bmp.width - tw - 8f)
+            val by = t.coerceAtLeast(th + 4f)
+            canvas.drawRect(bx, by - th - 2f, bx + tw + 6f, by + 2f, badgeBg)
+            canvas.drawText(tag, bx + 3f, by - 2f, badgeText)
+        }
     }
 
     private fun drawNormalizedGrid(bmp: Bitmap) {
@@ -827,12 +903,44 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return dispatchTap(node.bounds.centerX.toFloat(), node.bounds.centerY.toFloat())
     }
 
-    private suspend fun dispatchTap(x: Float, y: Float): Boolean {
+    private suspend fun longClickNodeOrTap(raw: AccessibilityNodeInfo?, node: UiNode): Boolean {
+        var cur = raw
+        while (cur != null) {
+            if (cur.isLongClickable && cur.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                return true
+            }
+            cur = cur.parent
+        }
+        return dispatchTap(node.bounds.centerX.toFloat(), node.bounds.centerY.toFloat(), durationMs = 600L)
+    }
+
+    private suspend fun performImeEnter(uiNodes: List<UiNode>): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val focusedRaw = lastRawNodes.firstOrNull { it.first.focused }?.second
+                ?: lastRawNodes.firstOrNull { it.first.editable }?.second
+                ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focusedRaw != null &&
+                focusedRaw.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            ) {
+                return true
+            }
+        }
+        for (label in listOf("Search", "Go", "Send", "Done")) {
+            val btn = SelectorResolver.resolve("btn:$label", uiNodes)
+            if (btn != null) {
+                val rawNode = lastRawNodes.firstOrNull { it.first.id == btn.id }?.second
+                if (clickNodeOrTap(rawNode, btn)) return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 45L): Boolean {
         overlay.setTouchBlocking(false)
         delay(20L)
         try {
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             val done = CompletableDeferred<Boolean>()
             val accepted = dispatchGesture(

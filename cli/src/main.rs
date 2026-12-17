@@ -23,14 +23,17 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid ui [--json]                 Full accessibility tree with ids, bounds & normalized coords
   octodroid find [--role btn|edit] [--limit N] <text>
                                         Rank fuzzy element candidates (no exact selector needed)
-  octodroid screenshot [--grid] [path]  Lazy downscaled JPEG (--grid adds 0-1000 coords for canvas/games)
+  octodroid screenshot [--grid] [--som] [path]
+                                        Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
   octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
+    long_click:<selector>                Long-press element
     fill:<selector>=<text>               Focus + set text
+    press_enter                          Submit focused input (IME Enter / Search)
     smart_click:<text>                   Fuzzy-resolve intent against UI tree, auto-scroll, click
     smart_fill:<text>=<value>            Fuzzy-resolve input field (edit-first) & fill
     smart_wait:<text>                    Wait until a fuzzy-matched element appears
@@ -1112,11 +1115,11 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
     };
 
     let json = match verb.as_str() {
-        "back" | "home" | "recents" | "dismiss" | "hide_keyboard" | "wait" => {
+        "back" | "home" | "recents" | "dismiss" | "hide_keyboard" | "wait" | "press_enter" => {
             format!("{{\"type\":{}}}", json_escape(&verb))
         }
-        "launch" | "open_url" | "click" | "scroll_to" | "wait_for" | "wait_text" | "wait_any"
-        | "wait_gone" | "hitl" | "wait_human" => {
+        "launch" | "open_url" | "click" | "long_click" | "scroll_to" | "wait_for" | "wait_text"
+        | "wait_any" | "wait_gone" | "hitl" | "wait_human" => {
             if arg.is_empty() {
                 return Err(format!("Step '{raw}' requires an argument"));
             }
@@ -1277,17 +1280,31 @@ fn run() -> Result<(), String> {
         "screenshot" => {
             let (url, token) = resolve_connection()?;
             let mut grid = false;
+            let mut som = false;
             let mut out_path = "/tmp/agentdroid_screen.jpg";
             for arg in args.iter().skip(1) {
                 if arg == "--grid" {
                     grid = true;
+                } else if arg == "--som" {
+                    som = true;
                 } else if !arg.starts_with('-') {
                     out_path = arg.as_str();
                 }
             }
-            let endpoint = if grid { "/screenshot?grid=1" } else { "/screenshot" };
+            let mut qp = Vec::new();
+            if grid {
+                qp.push("grid=1");
+            }
+            if som {
+                qp.push("som=1");
+            }
+            let endpoint = if qp.is_empty() {
+                "/screenshot".to_string()
+            } else {
+                format!("/screenshot?{}", qp.join("&"))
+            };
             let (status, sw_opt, sh_opt, bytes) =
-                http_request_raw(&url, &token, "GET", endpoint, None)?;
+                http_request_raw(&url, &token, "GET", &endpoint, None)?;
             if status >= 400 {
                 return Err(format!(
                     "Screenshot failed (HTTP {status}): {}",
@@ -1560,6 +1577,14 @@ mod tests {
             r#"{"type":"drag","path":"100,200;300,400;500,200","durationMs":600}"#
         );
         assert!(step_to_action_json("drag_pct:20,50").is_err());
+        assert_eq!(
+            step_to_action_json("long_click:Save").unwrap(),
+            r#"{"type":"long_click","selector":"Save"}"#
+        );
+        assert_eq!(
+            step_to_action_json("press_enter").unwrap(),
+            r#"{"type":"press_enter"}"#
+        );
     }
 
     #[test]
