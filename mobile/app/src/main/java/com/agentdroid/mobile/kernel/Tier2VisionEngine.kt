@@ -258,7 +258,7 @@ object Tier2VisionEngine {
         if (cols == 0) return emptyList()
 
         // YOLOv8 ONNX can be [C, N] (e.g. 5x8400) or [N, C] (e.g. 8400x5)
-        val channelsFirst = rows <= 64 && cols > rows
+        val channelsFirst = (rows <= 64 && cols > rows) || (cols < 5 && rows >= 5)
         val numBoxes = if (channelsFirst) cols else rows
         val numChannels = if (channelsFirst) rows else cols
         if (numChannels < 5) return emptyList()
