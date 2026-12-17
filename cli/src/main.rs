@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid pair <URL> <TOKEN>          Save phone URL & token
+  octodroid status                      Check active phone modes (started, liveStream, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
@@ -1258,6 +1259,14 @@ fn run() -> Result<(), String> {
             fs::write(PathBuf::from(home).join(".octodroid_bridge.json"), payload)
                 .map_err(|e| e.to_string())?;
             println!("{{\"ok\":true,\"paired\":{}}}", json_escape(args[1].trim()));
+        }
+        "status" | "health" => {
+            let (url, token) = resolve_connection()?;
+            let (status, body) = http_request(&url, &token, "GET", "/health", None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
         }
         "apps" => {
             let (url, token) = resolve_connection()?;

@@ -14,6 +14,7 @@ enum class ConnectionMode(val label: String) {
 data class BridgeUiState(
     val running: Boolean = false,
     val started: Boolean = false,
+    val liveStream: Boolean = false,
     val mode: ConnectionMode = ConnectionMode.WIFI,
     val url: String = "",
     val token: String = "",
@@ -31,6 +32,10 @@ object BridgeState {
 
     fun setStarted(started: Boolean) {
         _state.update { it.copy(started = started) }
+    }
+
+    fun setLiveStream(active: Boolean) {
+        _state.update { it.copy(liveStream = active) }
     }
 
     fun setRunning(
