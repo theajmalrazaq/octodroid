@@ -5,8 +5,12 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -49,7 +53,7 @@ interface ScreenController {
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
-    suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75): Triple<ByteArray, Int, Int>? = null
+    suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false): Triple<ByteArray, Int, Int>? = null
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
     fun finishWorkingOverlayStep() {}
@@ -697,7 +701,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return list
     }
 
-    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int): Triple<ByteArray, Int, Int>? {
+    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean): Triple<ByteArray, Int, Int>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val (screenW, screenH) = getDisplaySize()
         val deferred = CompletableDeferred<Bitmap?>()
@@ -708,7 +712,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hw = screenshot.hardwareBuffer
                     val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
-                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, false)
+                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, grid)
                     hw.close()
                     deferred.complete(copy)
                 }
@@ -725,10 +729,51 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         } else {
             raw
         }
+        val finalBmp = if (grid && !scaled.isMutable) {
+            scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+        } else {
+            scaled
+        }
+        if (grid) {
+            drawNormalizedGrid(finalBmp)
+        }
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
-        scaled.recycle()
+        finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
+        finalBmp.recycle()
         return Triple(out.toByteArray(), screenW, screenH)
+    }
+
+    private fun drawNormalizedGrid(bmp: Bitmap) {
+        val canvas = Canvas(bmp)
+        val w = bmp.width.toFloat()
+        val h = bmp.height.toFloat()
+        val linePaint = Paint().apply {
+            color = Color.argb(135, 0, 220, 255)
+            strokeWidth = 1.5f
+            isAntiAlias = false
+        }
+        val bgPaint = Paint().apply {
+            color = Color.argb(170, 0, 0, 0)
+            style = Paint.Style.FILL
+        }
+        val textPaint = Paint().apply {
+            color = Color.argb(235, 0, 240, 255)
+            textSize = (w * 0.026f).coerceIn(14f, 22f)
+            typeface = Typeface.MONOSPACE
+            isAntiAlias = true
+        }
+        for (i in 1..9) {
+            val label = (i * 100).toString()
+            val x = (w * i) / 10f
+            canvas.drawLine(x, 0f, x, h, linePaint)
+            canvas.drawRect(x + 2f, 4f, x + textPaint.measureText(label) + 8f, textPaint.textSize + 8f, bgPaint)
+            canvas.drawText(label, x + 5f, textPaint.textSize + 3f, textPaint)
+
+            val y = (h * i) / 10f
+            canvas.drawLine(0f, y, w, y, linePaint)
+            canvas.drawRect(4f, y + 2f, textPaint.measureText(label) + 10f, y + textPaint.textSize + 6f, bgPaint)
+            canvas.drawText(label, 7f, y + textPaint.textSize + 1f, textPaint)
+        }
     }
 
     private fun resolveLaunchPackage(query: String): String? {

@@ -23,7 +23,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid ui [--json]                 Full accessibility tree with ids, bounds & normalized coords
   octodroid find [--role btn|edit] [--limit N] <text>
                                         Rank fuzzy element candidates (no exact selector needed)
-  octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
+  octodroid screenshot [--grid] [path]  Lazy downscaled JPEG (--grid adds 0-1000 coords for canvas/games)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
   octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
@@ -46,6 +46,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     drag_pct:<x1>,<y1>;<x2>,<y2>[;@ms]   Multi-point percentage (0-100) drag
     back | home | dismiss | hide_keyboard
   --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
+  Fast-path: batch 2-5 steps in `octodroid do --compact --recover` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
 "#;
 
 fn pair_file_path() -> PathBuf {
@@ -1268,12 +1269,18 @@ fn run() -> Result<(), String> {
         }
         "screenshot" => {
             let (url, token) = resolve_connection()?;
-            let out_path = args
-                .get(1)
-                .map(|s| s.as_str())
-                .unwrap_or("/tmp/agentdroid_screen.jpg");
+            let mut grid = false;
+            let mut out_path = "/tmp/agentdroid_screen.jpg";
+            for arg in args.iter().skip(1) {
+                if arg == "--grid" {
+                    grid = true;
+                } else if !arg.starts_with('-') {
+                    out_path = arg.as_str();
+                }
+            }
+            let endpoint = if grid { "/screenshot?grid=1" } else { "/screenshot" };
             let (status, sw_opt, sh_opt, bytes) =
-                http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+                http_request_raw(&url, &token, "GET", endpoint, None)?;
             if status >= 400 {
                 return Err(format!(
                     "Screenshot failed (HTTP {status}): {}",
