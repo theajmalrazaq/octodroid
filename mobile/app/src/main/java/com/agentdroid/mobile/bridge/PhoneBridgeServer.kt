@@ -275,8 +275,8 @@ class PhoneBridgeServer(
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }
-                method == "GET" && (path == "/screenshot" || path.startsWith("/screenshot?")) -> {
-                    val grid = path.contains("grid=1") || path.contains("grid=true")
+                method == "GET" && path == "/screenshot" -> {
+                    val grid = rawTarget.contains("grid=1") || rawTarget.contains("grid=true")
                     val shot = runBlocking { svc.captureLazyScreenshot(grid = grid) }
                     if (shot == null) {
                         writeJson(output, 503, """{"ok":false,"error":"Screenshot failed or requires Android 11+"}""", keepAlive = keepAlive)
