@@ -740,7 +740,6 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     private suspend fun captureRawBitmap(maxWidth: Int = 720, mutable: Boolean = false): Bitmap? {
-        ScreenFrameBuffer.latestBitmap(maxWidth = maxWidth, mutable = mutable)?.let { return it }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val deferred = CompletableDeferred<Bitmap?>()
         takeScreenshot(

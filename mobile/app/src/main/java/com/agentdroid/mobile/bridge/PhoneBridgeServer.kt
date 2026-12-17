@@ -242,11 +242,10 @@ class PhoneBridgeServer(
             when {
                 method == "GET" && path == "/health" -> {
                     val st = BridgeState.state.value
-                    val live = st.liveStream && com.agentdroid.mobile.kernel.ScreenFrameBuffer.isActive
                     writeJson(
                         output,
                         200,
-                        """{"ok":true,"service":"agentdroid-mobile","started":${st.started},"liveStream":$live,"mode":"${st.mode.label}"}""",
+                        """{"ok":true,"service":"agentdroid-mobile","started":${st.started},"mode":"${st.mode.label}"}""",
                         keepAlive = keepAlive,
                     )
                 }
@@ -303,26 +302,6 @@ class PhoneBridgeServer(
                             mapOf("X-Screen-Width" to w.toString(), "X-Screen-Height" to h.toString()),
                             keepAlive = keepAlive,
                         )
-                    }
-                }
-                method == "GET" && path == "/stream" -> {
-                    if (!com.agentdroid.mobile.kernel.ScreenFrameBuffer.isActive) {
-                        writeJson(output, 503, """{"ok":false,"error":"Live Stream not active"}""", keepAlive = keepAlive)
-                    } else {
-                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                        output.write(hdr.toByteArray(Charsets.US_ASCII))
-                        while (isRunning && !sock.isClosed && com.agentdroid.mobile.kernel.ScreenFrameBuffer.isActive) {
-                            val shot = com.agentdroid.mobile.kernel.ScreenFrameBuffer.latestJpeg(maxWidth = 540, quality = 65)
-                            if (shot != null) {
-                                val partHdr = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${shot.first.size}\r\n\r\n"
-                                output.write(partHdr.toByteArray(Charsets.US_ASCII))
-                                output.write(shot.first)
-                                output.write("\r\n".toByteArray(Charsets.US_ASCII))
-                                output.flush()
-                            }
-                            Thread.sleep(100L)
-                        }
-                        break
                     }
                 }
                 method == "POST" && path == "/unlock" -> {

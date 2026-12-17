@@ -1,12 +1,10 @@
 package com.agentdroid.mobile.ui
 
 import android.Manifest
-import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -71,7 +69,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.agentdroid.mobile.bridge.BridgeForegroundService
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.bridge.ConnectionMode
-import com.agentdroid.mobile.bridge.LiveStreamService
 import com.agentdroid.mobile.kernel.AgentAccessibilityService
 import kotlinx.coroutines.delay
 import kotlin.math.PI
@@ -95,33 +92,6 @@ class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
-
-    private val requestScreenCapture = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { res ->
-        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
-            val svcIntent = Intent(this, LiveStreamService::class.java).apply {
-                action = LiveStreamService.ACTION_START
-                putExtra(LiveStreamService.EXTRA_RESULT_CODE, res.resultCode)
-                putExtra(LiveStreamService.EXTRA_RESULT_DATA, res.data)
-            }
-            ContextCompat.startForegroundService(this, svcIntent)
-        } else {
-            BridgeState.setLiveStream(false)
-        }
-    }
-
-    fun launchLiveStreamPrompt() {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        requestScreenCapture.launch(mpm.createScreenCaptureIntent())
-    }
-
-    fun stopLiveStream() {
-        val svcIntent = Intent(this, LiveStreamService::class.java).apply {
-            action = LiveStreamService.ACTION_STOP
-        }
-        startService(svcIntent)
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -471,81 +441,6 @@ fun OctodroidScreen() {
                             HorizontalDivider(color = DividerColor)
                         }
                     }
-                }
-            }
-        }
-
-        // Live Stream Mode Card (Skydive-style 0ms screen buffer)
-        item {
-            Text(
-                "Screen feed",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = TextMuted,
-                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-            )
-        }
-
-        item {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (bridge.liveStream) CardActive else CardSurface,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = serviceConnected) {
-                            val act = context as? MainActivity ?: return@clickable
-                            if (bridge.liveStream) act.stopLiveStream() else act.launchLiveStreamPrompt()
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (bridge.liveStream) AccentBlue.copy(alpha = 0.16f) else Color(0x14FFFFFF)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Rounded.Videocam,
-                            contentDescription = "Live Stream",
-                            tint = if (bridge.liveStream) AccentBlue else TextPrimary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Live Stream",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary,
-                        )
-                        Text(
-                            if (bridge.liveStream) "0 ms ring buffer + /stream active" else "Zero-cooldown feed for games & Skydive",
-                            fontSize = 12.sp,
-                            color = TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = bridge.liveStream,
-                        enabled = serviceConnected,
-                        onCheckedChange = { turnOn ->
-                            val act = context as? MainActivity ?: return@Switch
-                            if (turnOn) act.launchLiveStreamPrompt() else act.stopLiveStream()
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.Black,
-                            checkedTrackColor = AccentBlue,
-                            uncheckedThumbColor = TextMuted,
-                            uncheckedTrackColor = InnerCodeBg,
-                        ),
-                    )
                 }
             }
         }
