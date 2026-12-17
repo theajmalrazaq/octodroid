@@ -66,6 +66,7 @@ data class BridgeNodesResponse(
     val nodes: List<UiNode>,
     val truncatedCount: Int,
     val tier: Int = 1,
+    val cnnStatus: String = "",
 )
 
 @Serializable
@@ -262,6 +263,7 @@ class PhoneBridgeServer(
                         nodes = snap.nodes,
                         truncatedCount = snap.truncatedCount,
                         tier = tier,
+                        cnnStatus = if (tier == 2) com.agentdroid.mobile.kernel.OnnxUiDetector.lastStatus else "",
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }

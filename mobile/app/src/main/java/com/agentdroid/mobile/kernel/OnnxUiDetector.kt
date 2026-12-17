@@ -5,24 +5,30 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import java.nio.FloatBuffer
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * On-device YOLOv8 (OmniParser icon_detect INT8, 3.23 MB) UI/icon detector via ONNX Runtime.
- * Detects unlabeled buttons, icons, and interactive regions on games, Flutter, and <canvas>.
+ * Uses 640x640 letterboxed RGB input matching standard YOLOv8 inference.
  */
 object OnnxUiDetector {
     private const val MODEL_ASSET = "icon_detect_int8.onnx"
-    private const val MAX_SIDE = 640
-    private const val STRIDE = 16
+    private const val INPUT_SIZE = 640
 
     @Volatile
     private var env: OrtEnvironment? = null
 
     @Volatile
     private var session: OrtSession? = null
+
+    @Volatile
+    var lastStatus: String = "uninitialized"
+        private set
 
     private fun getOrLoadSession(context: Context): Pair<OrtEnvironment, OrtSession>? {
         val existingEnv = env
@@ -34,18 +40,22 @@ object OnnxUiDetector {
             if (env != null && session != null) {
                 env!! to session!!
             } else {
-                runCatching {
+                try {
                     val ortEnv = OrtEnvironment.getEnvironment()
                     val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
                     val opts = OrtSession.SessionOptions().apply {
                         setIntraOpNumThreads(2)
-                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
                     }
                     val ortSession = ortEnv.createSession(modelBytes, opts)
                     env = ortEnv
                     session = ortSession
+                    lastStatus = "loaded(${modelBytes.size}B)"
                     ortEnv to ortSession
-                }.getOrNull()
+                } catch (t: Throwable) {
+                    lastStatus = "load_err:${t.javaClass.simpleName}:${t.message}"
+                    null
+                }
             }
         }
     }
@@ -60,51 +70,78 @@ object OnnxUiDetector {
         maxIcons: Int = 24,
     ): List<UiNode> {
         val (ortEnv, ortSession) = getOrLoadSession(context) ?: return emptyList()
-        val (inW, inH) = computeInputDims(bmp.width, bmp.height)
-        val resized = if (bmp.width == inW && bmp.height == inH) {
-            bmp
-        } else {
-            Bitmap.createScaledBitmap(bmp, inW, inH, true)
-        }
-        val pixels = IntArray(inW * inH)
-        resized.getPixels(pixels, 0, inW, 0, 0, inW, inH)
-        if (resized !== bmp) resized.recycle()
+        return try {
+            val safeW = max(1, bmp.width)
+            val safeH = max(1, bmp.height)
+            val scale = min(INPUT_SIZE.toFloat() / safeW.toFloat(), INPUT_SIZE.toFloat() / safeH.toFloat())
+            val newW = (safeW * scale).roundToInt().coerceIn(1, INPUT_SIZE)
+            val newH = (safeH * scale).roundToInt().coerceIn(1, INPUT_SIZE)
+            val padX = (INPUT_SIZE - newW) / 2f
+            val padY = (INPUT_SIZE - newH) / 2f
 
-        val planeSize = inW * inH
-        val buf = FloatBuffer.allocate(3 * planeSize)
-        val arr = buf.array()
-        for (i in 0 until planeSize) {
-            val c = pixels[i]
-            arr[i] = ((c shr 16) and 0xFF) / 255.0f
-            arr[planeSize + i] = ((c shr 8) and 0xFF) / 255.0f
-            arr[2 * planeSize + i] = (c and 0xFF) / 255.0f
-        }
+            val letterbox = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(letterbox)
+            canvas.drawColor(Color.rgb(114, 114, 114))
+            val scaled = Bitmap.createScaledBitmap(bmp, newW, newH, true)
+            canvas.drawBitmap(scaled, padX, padY, null)
+            scaled.recycle()
 
-        val inputName = ortSession.inputNames.firstOrNull() ?: return emptyList()
-        val shape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
-        return OnnxTensor.createTensor(ortEnv, buf, shape).use { tensor ->
-            ortSession.run(mapOf(inputName to tensor)).use { results ->
-                val rawOut = results[0].value
-                Tier2VisionEngine.decodeYoloOutput(
-                    rawOut = rawOut,
-                    inputW = inW,
-                    inputH = inH,
-                    screenW = screenW,
-                    screenH = screenH,
-                    existingBoxes = existingBoxes,
-                    startId = startId,
-                    maxIcons = maxIcons,
-                )
+            val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+            letterbox.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            letterbox.recycle()
+
+            val planeSize = INPUT_SIZE * INPUT_SIZE
+            val buf = FloatBuffer.allocate(3 * planeSize)
+            val arr = buf.array()
+            for (i in 0 until planeSize) {
+                val c = pixels[i]
+                arr[i] = ((c shr 16) and 0xFF) / 255.0f
+                arr[planeSize + i] = ((c shr 8) and 0xFF) / 255.0f
+                arr[2 * planeSize + i] = (c and 0xFF) / 255.0f
             }
-        }
-    }
 
-    private fun computeInputDims(w: Int, h: Int): Pair<Int, Int> {
-        val safeW = max(1, w)
-        val safeH = max(1, h)
-        val scale = MAX_SIDE.toFloat() / max(safeW, safeH).toFloat()
-        val rw = (((safeW * scale) / STRIDE).roundToInt().coerceAtLeast(1)) * STRIDE
-        val rh = (((safeH * scale) / STRIDE).roundToInt().coerceAtLeast(1)) * STRIDE
-        return rw to rh
+            val inputName = ortSession.inputNames.firstOrNull() ?: return emptyList()
+            val shape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+            OnnxTensor.createTensor(ortEnv, buf, shape).use { tensor ->
+                ortSession.run(mapOf(inputName to tensor)).use { results ->
+                    val outTensor = results[0]
+                    val outShape = (outTensor.info as? ai.onnxruntime.TensorInfo)?.shape?.joinToString("x") ?: "?"
+                    val rawOut = outTensor.value
+                    // Decode in letterbox 640x640 coordinates first, then unpad to screen coordinates
+                    val letterboxNodes = Tier2VisionEngine.decodeYoloOutput(
+                        rawOut = rawOut,
+                        inputW = INPUT_SIZE,
+                        inputH = INPUT_SIZE,
+                        screenW = INPUT_SIZE,
+                        screenH = INPUT_SIZE,
+                        existingBoxes = emptyList(),
+                        startId = startId,
+                        maxIcons = maxIcons * 2,
+                        confThreshold = 0.20f,
+                    )
+                    val mapped = letterboxNodes.mapNotNull { n ->
+                        val l = (((n.bounds.left - padX) / newW.toFloat()) * screenW).toInt().coerceIn(0, screenW)
+                        val t = (((n.bounds.top - padY) / newH.toFloat()) * screenH).toInt().coerceIn(0, screenH)
+                        val r = (((n.bounds.right - padX) / newW.toFloat()) * screenW).toInt().coerceIn(l + 1, screenW)
+                        val b = (((n.bounds.bottom - padY) / newH.toFloat()) * screenH).toInt().coerceIn(t + 1, screenH)
+                        val bounds = NodeBounds(l, t, r, b)
+                        if (bounds.width < 12 || bounds.height < 12) return@mapNotNull null
+                        val overlaps = existingBoxes.any { ex ->
+                            val ix = max(0, min(ex.right, bounds.right) - max(ex.left, bounds.left))
+                            val iy = max(0, min(ex.bottom, bounds.bottom) - max(ex.top, bounds.top))
+                            val inter = (ix * iy).toFloat()
+                            val union = (ex.width * ex.height + bounds.width * bounds.height).toFloat() - inter
+                            union > 0f && (inter / union) > 0.40f
+                        }
+                        if (overlaps) null else n.copy(bounds = bounds)
+                    }.take(maxIcons)
+                    lastStatus = "ok:out=$outShape,raw=${letterboxNodes.size},kept=${mapped.size}"
+                    mapped
+                }
+            }
+        } catch (t: Throwable) {
+            lastStatus = "run_err:${t.javaClass.simpleName}:${t.message}"
+            emptyList()
+        }
     }
 }

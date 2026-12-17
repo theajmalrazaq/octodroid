@@ -20,7 +20,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
-  octodroid ui [--json]                 Full accessibility tree with ids, bounds & normalized coords
+  octodroid ui [--json] [--tier2]        A11y tree (--tier2 forces on-device OCR + CNN icons)
   octodroid find [--role btn|edit] [--limit N] <text>
                                         Rank fuzzy element candidates (no exact selector needed)
   octodroid screenshot [--grid] [--som] [path]
@@ -1359,7 +1359,8 @@ fn run() -> Result<(), String> {
         "ui" => {
             let (url, token) = resolve_connection()?;
             let as_json = args.iter().skip(1).any(|a| a == "--json");
-            let state = ui::fetch_state(&url, &token)?;
+            let force_tier2 = args.iter().skip(1).any(|a| a == "--tier2");
+            let state = ui::fetch_state_opts(&url, &token, force_tier2)?;
             if as_json {
                 let mut v = serde_json::to_value(&state).map_err(|e| e.to_string())?;
                 if let Some(obj) = v.as_object_mut() {

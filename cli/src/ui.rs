@@ -307,7 +307,12 @@ pub fn parse_formatted_dump(text: &str) -> ScreenState {
 }
 
 pub fn fetch_state(base_url: &str, token: &str) -> Result<ScreenState, String> {
-    let (status, body) = crate::http_request(base_url, token, "GET", "/nodes", None)?;
+    fetch_state_opts(base_url, token, false)
+}
+
+pub fn fetch_state_opts(base_url: &str, token: &str, force_tier2: bool) -> Result<ScreenState, String> {
+    let endpoint = if force_tier2 { "/nodes?tier2=1" } else { "/nodes" };
+    let (status, body) = crate::http_request(base_url, token, "GET", endpoint, None)?;
     if status == 200 {
         if let Ok(state) = parse_nodes_response(&body) {
             return Ok(state);
