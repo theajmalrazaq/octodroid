@@ -82,7 +82,7 @@ class Tier2VisionEngineTest {
         val bh = floatArrayOf(64f, 60f, 50f)
         val conf = floatArrayOf(0.85f, 0.65f, 0.90f)
         val raw = arrayOf(arrayOf(cx, cy, bw, bh, conf))
-        val existing = listOf(NodeBounds(120, 140, 220, 240))
+        val existing = listOf(NodeBounds(120, 270, 220, 460))
         val icons = Tier2VisionEngine.decodeYoloOutput(
             rawOut = raw,
             inputW = 640,
