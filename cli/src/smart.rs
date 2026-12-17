@@ -163,7 +163,7 @@ fn diagnostics_for(
         "screenHeight": state.screen_height,
         "ambiguous": ambiguous,
         "candidates": ui::candidates_json(candidates, 5),
-        "hint": "Use `octodroid find <text>`, `octodroid ui --json`, or `octodroid ground <intent>` to disambiguate."
+        "hint": "Use `octodroid find <text>`, `octodroid ui --json`, or `octodroid ocr` to disambiguate."
     });
     if let Some(msg) = message {
         if !msg.is_empty() {

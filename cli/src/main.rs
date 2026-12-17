@@ -1,4 +1,3 @@
-mod ground;
 mod smart;
 mod ui;
 
@@ -24,8 +23,6 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid ui [--json]                 Full accessibility tree with ids, bounds & normalized coords
   octodroid find [--role btn|edit] [--limit N] <text>
                                         Rank fuzzy element candidates (no exact selector needed)
-  octodroid ground [--backend som|ui-tars|uground] [--model M] [--click] <intent>
-                                        VLM grounding via OpenAI-compatible endpoint (Ollama/vLLM/etc.)
   octodroid screenshot [path]           Lazy downscaled JPEG (only for a11y-opaque apps)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
@@ -1368,9 +1365,6 @@ fn run() -> Result<(), String> {
                     query, top_score
                 ));
             }
-        }
-        "ground" => {
-            ground::run_ground(&args[1..])?;
         }
         "unlock" => {
             let (url, token) = resolve_connection()?;
