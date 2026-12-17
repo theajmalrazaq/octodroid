@@ -25,13 +25,21 @@ object ScreenFrameBuffer {
     fun update(bmp: Bitmap, screenW: Int, screenH: Int) {
         val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
         val prev = latest.getAndSet(Frame(copy, System.currentTimeMillis(), screenW, screenH))
-        prev?.bitmap?.recycle()
+        if (prev != null) {
+            synchronized(prev) {
+                if (!prev.bitmap.isRecycled) prev.bitmap.recycle()
+            }
+        }
     }
 
     fun clear() {
         isActive = false
         val prev = latest.getAndSet(null)
-        prev?.bitmap?.recycle()
+        if (prev != null) {
+            synchronized(prev) {
+                if (!prev.bitmap.isRecycled) prev.bitmap.recycle()
+            }
+        }
     }
 
     fun latestBitmap(maxWidth: Int = 720, mutable: Boolean = false, maxAgeMs: Long = 2000L): Bitmap? {
