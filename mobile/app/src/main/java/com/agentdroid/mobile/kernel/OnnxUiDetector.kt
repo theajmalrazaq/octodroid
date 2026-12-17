@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
  * Uses 640x640 letterboxed RGB input matching standard YOLOv8 inference.
  */
 object OnnxUiDetector {
-    private const val MODEL_ASSET = "icon_detect_int8.onnx"
+    private const val MODEL_ASSET = "icon_detect.onnx"
     private const val INPUT_SIZE = 640
 
     @Volatile
