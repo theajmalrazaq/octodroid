@@ -606,7 +606,6 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     if (ready) {
                         awaitVisualSettle(maxWaitMs = 1500L)
                     }
-                    }
                 }
             }
             "wait" -> {
