@@ -21,29 +21,21 @@ Third-Party Components and Attribution
    inspection and action execution. Its integrity is verified at runtime against
    the SHA-256 digest recorded in helper_manifest.json.
 
-2. UI-TARS
-   Source:   https://github.com/bytedance/UI-TARS
-   License:  Apache License, Version 2.0
-   Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
-   `cli/src/ground.rs` adapts the GROUNDING action prompt format and the
-   coordinate parsing / smart_resize logic from `codes/ui_tars/prompt.py` and
-   `codes/ui_tars/action_parser.py` (Apache-2.0).
-
-3. UGround
-   Source:   https://github.com/OSU-NLP-Group/UGround
-   License:  MIT
-   Copyright (c) 2025 OSU Natural Language Processing.
-   `cli/src/ground.rs` adapts the grounding prompt and 0-1000 normalized
-   coordinate conversion from `grounding/uground_qwen2vl.py` (MIT).
-
-4. AppAgent
+2. AppAgent
    Source:   https://github.com/mnotgod96/AppAgent
    License:  MIT
    Copyright (c) 2023 Jiaxuan Liu.
-   `cli/src/ground.rs` adopts the numbered set-of-mark screenshot overlay
-   concept for the `som` backend (MIT).
+   `cli/src/ui.rs` adopts the ranked candidate elements with rich failure
+   diagnostics approach instead of a bare "element not found" error (MIT).
 
-5. DroidRun / MobileRun
+3. Mobile-Agent
+   Source:   https://github.com/X-PLUG/MobileAgent
+   License:  MIT
+   Copyright (c) 2022 mPLUG.
+   `cli/src/ui.rs` adopts the ranked candidate elements and rich failure
+   diagnostics approach (MIT).
+
+4. DroidRun / MobileRun
    Source:   https://github.com/droidrun/mobilerun
    License:  MIT
    Copyright (c) 2025 Niels Schmidt.

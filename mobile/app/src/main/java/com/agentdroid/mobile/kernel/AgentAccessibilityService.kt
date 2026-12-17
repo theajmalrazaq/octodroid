@@ -97,14 +97,17 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     fun startIdleControlOverlay() {
+        getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", true).apply()
         BridgeState.setStarted(true)
         overlay.show("Idle · Waiting for task…", autoHideMs = 0L, persistent = true) {
+            getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
             BridgeState.setStarted(false)
         }
     }
 
     override fun showWorkingOverlay(status: String, onStop: () -> Unit) {
         overlay.show(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L) {
+            getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
             BridgeState.setStarted(false)
             onStop()
         }
@@ -119,6 +122,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override fun hideWorkingOverlay() {
+        getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
         BridgeState.setStarted(false)
         overlay.hide()
     }
@@ -440,12 +444,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     err = "Could not launch package '$query'"
                 } else {
                     var ready = false
-                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 3000L)
+                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 15000L)
                     while (System.currentTimeMillis() < deadline) {
                         val curPkg = activePackageName()
                         val pkgReady = if (targetPkg != null) {
                             curPkg.equals(targetPkg, ignoreCase = true) ||
-                                curPkg.startsWith("$targetPkg.", ignoreCase = true)
+                                curPkg.startsWith("$targetPkg.", ignoreCase = true) ||
+                                curPkg == "com.google.android.permissioncontroller" ||
+                                curPkg == "com.android.permissioncontroller" ||
+                                curPkg == "android"
                         } else {
                             curPkg.isNotBlank() && !curPkg.contains("launcher")
                         }

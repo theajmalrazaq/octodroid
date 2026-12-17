@@ -34,7 +34,7 @@ Octodroid splits the runtime cleanly:
 
 ---
 
-## Unseen Screens: Structured UI, Fuzzy Intents & Visual Grounding
+## Unseen Screens: Structured UI, Fuzzy Intents & Bounded Recovery
 
 The fast scripted flow above is unchanged. For screens you have not scripted (new apps, WebViews, canvas UI), use these additions:
 

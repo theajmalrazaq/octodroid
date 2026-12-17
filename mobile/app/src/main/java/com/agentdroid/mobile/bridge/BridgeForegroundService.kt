@@ -46,10 +46,16 @@ class BridgeForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                val modeName = intent?.getStringExtra(EXTRA_MODE)
+                val prefs = getSharedPreferences("octodroid_bridge", Context.MODE_PRIVATE)
+                val modeName = intent?.getStringExtra(EXTRA_MODE) ?: prefs.getString("mode", null)
                 val mode = runCatching {
                     if (modeName != null) ConnectionMode.valueOf(modeName) else BridgeState.state.value.mode
                 }.getOrDefault(ConnectionMode.WIFI)
+                prefs.edit().putString("mode", mode.name).apply()
+                if (intent == null) {
+                    // Restore started state on OS START_STICKY restart after memory kill
+                    BridgeState.setStarted(prefs.getBoolean("started", false))
+                }
 
                 val notifText = when (mode) {
                     ConnectionMode.WIFI -> "Connected on Wi-Fi"
@@ -165,6 +171,7 @@ class BridgeForegroundService : Service() {
     }
 
     private fun stopAll() {
+        getSharedPreferences("octodroid_bridge", Context.MODE_PRIVATE).edit().putBoolean("started", false).apply()
         AgentAccessibilityService.instance?.hideWorkingOverlay()
         pinggyTunnel?.stop()
         pinggyTunnel = null
