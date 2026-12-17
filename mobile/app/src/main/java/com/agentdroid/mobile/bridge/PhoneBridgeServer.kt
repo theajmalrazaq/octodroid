@@ -65,6 +65,7 @@ data class BridgeNodesResponse(
     val screenHeight: Int,
     val nodes: List<UiNode>,
     val truncatedCount: Int,
+    val tier: Int = 1,
 )
 
 @Serializable
@@ -251,7 +252,8 @@ class PhoneBridgeServer(
                     writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)), keepAlive = keepAlive)
                 }
                 method == "GET" && path == "/nodes" -> {
-                    val snap = svc.dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+                    val forceTier2 = rawTarget.contains("tier2=1") || rawTarget.contains("tier2=true")
+                    val (snap, tier) = runBlocking { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
                     val resp = BridgeNodesResponse(
                         ok = true,
                         packageName = snap.packageName,
@@ -259,6 +261,7 @@ class PhoneBridgeServer(
                         screenHeight = snap.screenHeight,
                         nodes = snap.nodes,
                         truncatedCount = snap.truncatedCount,
+                        tier = tier,
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }

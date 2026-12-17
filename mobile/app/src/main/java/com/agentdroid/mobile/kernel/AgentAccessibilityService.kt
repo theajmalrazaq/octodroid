@@ -54,6 +54,8 @@ interface ScreenController {
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
+    suspend fun dumpSnapshotWithTier2(forceTier2: Boolean = false): Pair<ScreenSnapshot, Int> =
+        dumpSnapshot(interactiveOnly = false, viewportOnly = true) to 1
     suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false, som: Boolean = false): Triple<ByteArray, Int, Int>? = null
     fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
@@ -602,7 +604,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         }
                     }
                     if (ready) {
-                        delay(80L)
+                        awaitVisualSettle(maxWaitMs = 1500L)
+                    }
                     }
                 }
             }
@@ -734,10 +737,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return list
     }
 
-    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean, som: Boolean): Triple<ByteArray, Int, Int>? {
+    private suspend fun captureRawBitmap(maxWidth: Int = 720, mutable: Boolean = false): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val (screenW, screenH) = getDisplaySize()
-        val needsMutable = grid || som
         val deferred = CompletableDeferred<Bitmap?>()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
@@ -746,7 +747,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hw = screenshot.hardwareBuffer
                     val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
-                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, needsMutable)
+                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, mutable)
                     hw.close()
                     deferred.complete(copy)
                 }
@@ -757,12 +758,68 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             },
         )
         val raw = withTimeoutOrNull(1200L) { deferred.await() } ?: return null
-        val scaled = if (raw.width > maxWidth && maxWidth > 0) {
+        return if (raw.width > maxWidth && maxWidth > 0) {
             val targetH = ((raw.height.toFloat() / raw.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(raw, maxWidth, targetH, true).also { raw.recycle() }
         } else {
             raw
         }
+    }
+
+    private suspend fun awaitVisualSettle(maxWaitMs: Long = 1500L) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            delay(120L)
+            return
+        }
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        var prev = captureRawBitmap(maxWidth = 192)?.let { bmp ->
+            Tier2VisionEngine.downscaleLuma(bmp).also { bmp.recycle() }
+        } ?: return
+        while (System.currentTimeMillis() < deadline) {
+            delay(180L)
+            val next = captureRawBitmap(maxWidth = 192)?.let { bmp ->
+                Tier2VisionEngine.downscaleLuma(bmp).also { bmp.recycle() }
+            } ?: break
+            val delta = Tier2VisionEngine.computeLumaDelta(prev, next)
+            prev = next
+            if (delta < 0.012f) break
+        }
+    }
+
+    override suspend fun dumpSnapshotWithTier2(forceTier2: Boolean): Pair<ScreenSnapshot, Int> {
+        val snap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+        if (!forceTier2 && !Tier2VisionEngine.isOpaqueOrSparse(snap)) {
+            return snap to 1
+        }
+        val bmp = captureRawBitmap(maxWidth = 540, mutable = false) ?: return snap to 1
+        return try {
+            val nextId = (snap.nodes.maxOfOrNull { it.id } ?: 0) + 1
+            val ocrNodes = Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+            val existing = snap.nodes.map { it.bounds } + ocrNodes.map { it.bounds }
+            val lumaW = 144
+            val lumaH = ((snap.screenHeight.toFloat() / snap.screenWidth.coerceAtLeast(1)) * lumaW).toInt().coerceIn(64, 360)
+            val luma = Tier2VisionEngine.downscaleLuma(bmp, lumaW, lumaH)
+            val visualStartId = nextId + ocrNodes.size
+            val visualNodes = Tier2VisionEngine.extractVisualBoxesFromLuma(
+                luma = luma,
+                gridW = lumaW,
+                gridH = lumaH,
+                screenW = snap.screenWidth,
+                screenH = snap.screenHeight,
+                existingBoxes = existing,
+                startId = visualStartId,
+            )
+            val merged = snap.nodes + ocrNodes + visualNodes
+            snap.copy(nodes = merged) to 2
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean, som: Boolean): Triple<ByteArray, Int, Int>? {
+        val (screenW, screenH) = getDisplaySize()
+        val needsMutable = grid || som
+        val scaled = captureRawBitmap(maxWidth = maxWidth, mutable = needsMutable) ?: return null
         val finalBmp = if (needsMutable && !scaled.isMutable) {
             scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
         } else {
