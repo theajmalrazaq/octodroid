@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,8 +61,6 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,8 +68,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.agentdroid.mobile.agent.AgentProvider
-import com.agentdroid.mobile.agent.LiveAgentEngine
 import com.agentdroid.mobile.bridge.BridgeForegroundService
 import com.agentdroid.mobile.bridge.BridgeState
 import com.agentdroid.mobile.bridge.ConnectionMode
@@ -116,18 +111,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var onVoiceResult: ((String) -> Unit)? = null
-    private val requestVoiceInput = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { res ->
-        if (res.resultCode == Activity.RESULT_OK) {
-            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
-            if (spoken.isNotBlank()) {
-                onVoiceResult?.invoke(spoken)
-            }
-        }
-    }
-
     fun launchLiveStreamPrompt() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         requestScreenCapture.launch(mpm.createScreenCaptureIntent())
@@ -138,15 +121,6 @@ class MainActivity : ComponentActivity() {
             action = LiveStreamService.ACTION_STOP
         }
         startService(svcIntent)
-    }
-
-    fun launchVoicePrompt(onResult: (String) -> Unit) {
-        onVoiceResult = onResult
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Octodroid…")
-        }
-        runCatching { requestVoiceInput.launch(intent) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -215,12 +189,6 @@ fun OctodroidScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val bridge by BridgeState.state.collectAsState()
-    val agentState by LiveAgentEngine.state.collectAsState()
-    var selectedTab by remember { mutableStateOf(0) }
-
-    LaunchedEffect(Unit) {
-        LiveAgentEngine.loadConfig(context)
-    }
 
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var serviceConnected by remember { mutableStateOf(isAccessibilityEnabled(context)) }
@@ -372,58 +340,7 @@ fun OctodroidScreen() {
                         }
                     }
                 }
-
-                // Bridge | Agent tab pill
-                Surface(
-                    shape = CircleShape,
-                    color = CardSurface,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        listOf("Bridge", "Live Agent").forEachIndexed { idx, tabLabel ->
-                            val selected = selectedTab == idx
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) BtnPrimaryBg else Color.Transparent,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable { selectedTab = idx },
-                            ) {
-                                Text(
-                                    tabLabel,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (selected) BtnPrimaryText else TextMuted,
-                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
-                                )
-                            }
-                        }
-                    }
-                }
             }
-        }
-
-        if (selectedTab == 1) {
-            item {
-                LiveAgentTabContent(
-                    agentState = agentState,
-                    liveStreamActive = bridge.liveStream,
-                    onLaunchVoice = {
-                        (context as? MainActivity)?.launchVoicePrompt { spoken ->
-                            LiveAgentEngine.runGoal(context, spoken)
-                        }
-                    },
-                    onRunGoal = { goal -> LiveAgentEngine.runGoal(context, goal) },
-                    onStop = { LiveAgentEngine.stop() },
-                    onSaveConfig = { prov, key, model, url ->
-                        LiveAgentEngine.saveConfig(context, prov, key, model, url)
-                    },
-                    onClear = { LiveAgentEngine.clearMessages() },
-                )
-            }
-            return@LazyColumn
         }
 
         // Ding Dang grouped Permission Card
@@ -1049,343 +966,5 @@ private fun HeaderOctopus(
 
         tentacle(8f, 6.7f, 1f, 2.3f + waveOuterR)
         tentacle(9f, 9.0f + waveOuterR, 2f, 1f)
-    }
-}
-
-@Composable
-private fun LiveAgentTabContent(
-    agentState: com.agentdroid.mobile.agent.LiveAgentUiState,
-    liveStreamActive: Boolean,
-    onLaunchVoice: () -> Unit,
-    onRunGoal: (String) -> Unit,
-    onStop: () -> Unit,
-    onSaveConfig: (AgentProvider, String, String, String) -> Unit,
-    onClear: () -> Unit,
-) {
-    var goalInput by remember { mutableStateOf("") }
-    var selectedProvider by remember(agentState.provider) { mutableStateOf(agentState.provider) }
-    var apiKeyInput by remember(agentState.apiKey) { mutableStateOf(agentState.apiKey) }
-    var modelInput by remember(agentState.model) { mutableStateOf(agentState.model) }
-    var baseUrlInput by remember(agentState.baseUrl) { mutableStateOf(agentState.baseUrl) }
-    var showKey by remember { mutableStateOf(false) }
-    var configExpanded by remember(agentState.apiKey) { mutableStateOf(agentState.apiKey.isBlank()) }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // Skydive-style Talk & Run Card
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = CardSurface,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text(
-                            "Live Voice & Screen Agent",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary,
-                        )
-                        Text(
-                            if (liveStreamActive) "Live Stream + Tier 2 active" else "On-device Octodroid (Tier 1 + Tier 2)",
-                            fontSize = 12.sp,
-                            color = if (liveStreamActive) AccentBlue else TextMuted,
-                        )
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = InnerCodeBg,
-                    ) {
-                        Text(
-                            agentState.status,
-                            fontSize = 11.sp,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = goalInput,
-                    onValueChange = { goalInput = it },
-                    placeholder = { Text("Type or tap Mic to talk…", color = TextSubtle, fontSize = 13.sp) },
-                    singleLine = false,
-                    maxLines = 3,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentBlue,
-                        unfocusedBorderColor = DividerColor,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedContainerColor = InnerCodeBg,
-                        unfocusedContainerColor = InnerCodeBg,
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        onClick = onLaunchVoice,
-                        enabled = !agentState.running,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentBlue,
-                            contentColor = Color.Black,
-                        ),
-                        modifier = Modifier.height(44.dp),
-                    ) {
-                        Icon(Icons.Rounded.Mic, contentDescription = "Talk", modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Talk", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-
-                    if (agentState.running) {
-                        Button(
-                            onClick = onStop,
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFEF4444),
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                        ) {
-                            Icon(Icons.Rounded.Stop, contentDescription = "Stop", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Stop", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        }
-                    } else {
-                        Button(
-                            onClick = {
-                                if (goalInput.isNotBlank()) {
-                                    val g = goalInput
-                                    goalInput = ""
-                                    onRunGoal(g)
-                                }
-                            },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = BtnPrimaryBg,
-                                contentColor = BtnPrimaryText,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Run", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Run", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        // API Keys & Model Settings Card
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = CardSurface,
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { configExpanded = !configExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(Icons.Rounded.Key, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(18.dp))
-                        Text(
-                            "API Key & Model",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary,
-                        )
-                    }
-                    Text(
-                        if (configExpanded) "Hide" else "${selectedProvider.label} · ${modelInput.take(18)}",
-                        fontSize = 12.sp,
-                        color = AccentBlue,
-                    )
-                }
-
-                if (configExpanded) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        AgentProvider.entries.forEach { prov ->
-                            val sel = selectedProvider == prov
-                            Surface(
-                                shape = CircleShape,
-                                color = if (sel) AccentBlue else InnerCodeBg,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        selectedProvider = prov
-                                        modelInput = prov.defaultModel
-                                        baseUrlInput = prov.defaultBaseUrl
-                                    },
-                            ) {
-                                Text(
-                                    prov.label,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (sel) Color.Black else TextMuted,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = apiKeyInput,
-                        onValueChange = { apiKeyInput = it },
-                        label = { Text("API Key", fontSize = 12.sp) },
-                        singleLine = true,
-                        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showKey = !showKey }) {
-                                Icon(
-                                    if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = "Toggle key",
-                                    tint = TextMuted,
-                                )
-                            }
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentBlue,
-                            unfocusedBorderColor = DividerColor,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedContainerColor = InnerCodeBg,
-                            unfocusedContainerColor = InnerCodeBg,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    OutlinedTextField(
-                        value = modelInput,
-                        onValueChange = { modelInput = it },
-                        label = { Text("Model", fontSize = 12.sp) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentBlue,
-                            unfocusedBorderColor = DividerColor,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedContainerColor = InnerCodeBg,
-                            unfocusedContainerColor = InnerCodeBg,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (selectedProvider == AgentProvider.CUSTOM) {
-                        OutlinedTextField(
-                            value = baseUrlInput,
-                            onValueChange = { baseUrlInput = it },
-                            label = { Text("OpenAI-Compatible Base URL", fontSize = 12.sp) },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentBlue,
-                                unfocusedBorderColor = DividerColor,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary,
-                                focusedContainerColor = InnerCodeBg,
-                                unfocusedContainerColor = InnerCodeBg,
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            onSaveConfig(selectedProvider, apiKeyInput, modelInput, baseUrlInput)
-                            configExpanded = false
-                        },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BtnPrimaryBg,
-                            contentColor = BtnPrimaryText,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Save", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        // Agent Transcript
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = CardSurface,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Transcript", fontSize = 13.sp, color = TextMuted)
-                    if (agentState.messages.isNotEmpty()) {
-                        Text(
-                            "Clear",
-                            fontSize = 12.5.sp,
-                            color = AccentBlue,
-                            modifier = Modifier.clickable { onClear() },
-                        )
-                    }
-                }
-                if (agentState.messages.isEmpty()) {
-                    Text(
-                        "Tap Talk or type a task to run directly on-device.",
-                        fontSize = 13.sp,
-                        color = TextSubtle,
-                    )
-                } else {
-                    agentState.messages.reversed().forEach { msg ->
-                        val prefix = if (msg.role == "user") "You: " else "Octo: "
-                        val lat = if (msg.latencyMs > 0) " (${msg.latencyMs} ms)" else ""
-                        Text(
-                            "$prefix${msg.text}$lat",
-                            fontSize = 12.5.sp,
-                            color = if (msg.role == "user") AccentBlue else TextPrimary,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
