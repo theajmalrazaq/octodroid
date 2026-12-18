@@ -24,7 +24,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid devices [list|use <name>|remove <name>|status]
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
   octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
-  octodroid status                      Check active phone modes (started, liveStream, mode)
+  octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
@@ -78,44 +78,12 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn extract_json_field(raw: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let idx = raw.find(&needle)?;
-    let after_key = &raw[idx + needle.len()..];
-    let colon = after_key.find(':')?;
-    let val = after_key[colon + 1..].trim_start();
-    if !val.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = val[1..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => break,
-            },
-            other => out.push(other),
-        }
-    }
-    None
-}
-
 pub(crate) fn resolve_connection_for(device_override: Option<&str>) -> Result<(String, String), String> {
     let dev = devices::resolve_device(device_override)?;
     Ok((dev.url, dev.token))
 }
 
-#[allow(dead_code)]
-pub(crate) fn resolve_connection() -> Result<(String, String), String> {
-    resolve_connection_for(None)
-}
+type RawHttpResult = Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String>;
 
 fn normalize_base_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
@@ -184,7 +152,7 @@ fn http_request_raw_with_agent(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+) -> RawHttpResult {
     let base = normalize_base_url(base_url);
     let full_url = format!("{base}{path}");
 
@@ -240,7 +208,7 @@ pub(crate) fn http_request_raw(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+) -> RawHttpResult {
     match daemon_or_direct(base_url, token, method, path, body, true)? {
         DaemonReply::Raw(raw) => Ok((raw.status, raw.screen_width, raw.screen_height, raw.bytes)),
         DaemonReply::Json { .. } => {
@@ -268,7 +236,7 @@ fn direct_http_raw(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String> {
+) -> RawHttpResult {
     let agent = build_agent();
     http_request_raw_with_agent(&agent, base_url, token, method, path, body)
 }
@@ -1588,16 +1556,6 @@ mod tests {
             step_to_action_json("press_enter").unwrap(),
             r#"{"type":"press_enter"}"#
         );
-    }
-
-    #[test]
-    fn extracts_pair_fields() {
-        let raw = r#"{"url":"http://192.168.1.7:18888","token":"abc123"}"#;
-        assert_eq!(
-            extract_json_field(raw, "url").as_deref(),
-            Some("http://192.168.1.7:18888")
-        );
-        assert_eq!(extract_json_field(raw, "token").as_deref(), Some("abc123"));
     }
 
     #[test]
