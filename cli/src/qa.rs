@@ -148,38 +148,21 @@ pub fn render_html_report(report: &SuiteReport) -> String {
 }
 
 fn find_ui_match(url: &str, token: &str, selector: &str) -> Result<Option<String>, String> {
-    let (status, body) = crate::http_request(url, token, "GET", "/ui", None)?;
-    if status >= 400 {
-        return Err(format!("GET /ui failed (HTTP {status}): {body}"));
-    }
-    let val: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("Invalid /ui JSON: {e}"))?;
+    let state = crate::ui::fetch_state(url, token)?;
     let needle = selector.trim().trim_start_matches('#').to_lowercase();
-    let empty_vec = Vec::new();
-    let nodes = val
-        .get("elements")
-        .or_else(|| val.get("nodes"))
-        .and_then(|v| v.as_array())
-        .unwrap_or(&empty_vec);
+    if needle.is_empty() {
+        return Ok(None);
+    }
 
-    for node in nodes {
-        let text = node.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        let desc = node
-            .get("contentDescription")
-            .or_else(|| node.get("desc"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let res_id = node
-            .get("resourceId")
-            .or_else(|| node.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let combined = format!("{text} {desc} {res_id}").to_lowercase();
-        if !needle.is_empty() && combined.contains(&needle) {
-            let label = if !text.is_empty() {
-                text.to_string()
+    for node in &state.nodes {
+        let combined = format!("{} {} {}", node.label, node.desc, node.res_id).to_lowercase();
+        if combined.contains(&needle) {
+            let label = if !node.label.is_empty() {
+                node.label.clone()
+            } else if !node.desc.is_empty() {
+                node.desc.clone()
             } else {
-                desc.to_string()
+                node.res_id.clone()
             };
             return Ok(Some(label));
         }

@@ -1,6 +1,6 @@
 # Octodroid
 
-**Control a real Android phone from your terminal — no ADB, no MCP, no cloud device farm.**
+**Control any Android device from your terminal — no ADB required in the loop, no MCP, no cloud device farm.**
 
 Octodroid is an open-source, local-first Android automation layer built for AI agents and developers. It pairs a lightweight on-device `AccessibilityService` app with a native Rust CLI so agents can inspect the live UI tree, batch actions, wait for UI changes, and recover from failures using ordinary shell commands.
 
@@ -80,7 +80,7 @@ Game engines (Unity, Unreal, OpenGL/Skia, some Flutter/WebGL views) render to a 
 2. **Object detection + Set-of-Mark (OmniParser, Mobile-Agent):** Run a YOLO-style UI detector to box unlabeled icons/joysticks, caption each crop, and overlay numbered `#id` tags + coordinate grids for the LLM.
 3. **Hybrid fallback (Octodroid, DroidRun):** Use the fast accessibility tree for standard apps, and fall back to pixels only when needed—Octodroid provides `ui --tier2` (on-device OCR + CNN icon detection), `screenshot --grid --som`, host `ocr`, and `tap_pct`/`drag_pct` gestures.
 
-- **Remaining gaps:** Android only (no iOS, unlike DroidRun/Maestro/Appium); you supply your own phones rather than a managed cloud device matrix; real-time action games still favor dedicated continuous-vision loops over turn-based CLI steps.
+- **Remaining gaps:** Android only (no iOS, unlike DroidRun/Maestro/Appium); Octodroid doesn't sell hosted hardware itself (you run it on your own phone, local emulator, or any cloud Android server); real-time action games still favor dedicated continuous-vision loops over turn-based CLI steps.
 
 ---
 
