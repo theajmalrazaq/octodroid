@@ -69,5 +69,4 @@ mobile/     Android app: accessibility kernel, bridge server, overlay, tests
 cli/        Native Rust CLI: commands, selector resolver, smart steps, recovery
 skills/     Agent skill for using Octodroid well
 docs/       Quick start and CLI reference
-notebooks/  Optional Qwen QLoRA fine-tuning notebook for a local step planner
 ```
