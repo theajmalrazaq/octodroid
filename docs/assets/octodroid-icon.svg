@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 108 108">
+  <defs>
+    <linearGradient id="bg" x1="54" y1="0" x2="54" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ADD0FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="108" height="108" rx="24" ry="24"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="108" height="108" fill="url(#bg)"/>
+    <g transform="translate(22, 22) scale(0.125)">
+      <path fill="#040404" d="M216.091,373.727H189.818V400H216.091V373.727ZM216.091,373.727H242.364V294.909H268.636V373.727H294.909V294.909H321.182V268.636H189.818V294.909H216.091V373.727ZM111,373.727H163.545V347.455H111V373.727ZM163.545,347.455H189.818V294.909H163.545V347.455ZM294.909,400H321.182V373.727H294.909V400ZM163.545,268.636H189.818V137.273H163.545V268.636ZM321.182,347.455H347.455V294.909H321.182V347.455ZM347.455,373.727H400V347.455H347.455V373.727ZM216.091,242.364H242.364V189.818H216.091V242.364ZM268.636,242.364H294.909V189.818H268.636V242.364ZM189.818,137.273H321.182V111H189.818V137.273ZM321.182,268.636H347.455V137.273H321.182V268.636Z"/>
+    </g>
+  </g>
+</svg>

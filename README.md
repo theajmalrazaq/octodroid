@@ -1,6 +1,20 @@
-# Octodroid
+<p align="center">
+  <img src="docs/assets/octodroid-icon.svg" width="84" height="84" alt="Octodroid icon" />
+</p>
 
-**Control any Android device from your terminal — no ADB required in the loop, no MCP, no cloud device farm.**
+<h1 align="center">Octodroid</h1>
+
+<p align="center">
+  <strong>Control any Android device from your terminal — no ADB required in the loop, no MCP, no cloud device farm.</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Android-3DDC84?logo=android&logoColor=white" alt="Platform: Android" />
+  <img src="https://img.shields.io/badge/CLI-Rust-000000?logo=rust&logoColor=white" alt="CLI: Rust" />
+  <a href="https://github.com/theajmalrazaq/octodroid/releases"><img src="https://img.shields.io/github/v/release/theajmalrazaq/octodroid?include_prereleases&label=Release" alt="GitHub Release" /></a>
+  <a href="https://github.com/theajmalrazaq/octodroid/stargazers"><img src="https://img.shields.io/github/stars/theajmalrazaq/octodroid?style=flat" alt="GitHub Stars" /></a>
+</p>
 
 Octodroid is an open-source, local-first Android automation layer built for AI agents and developers. It pairs a lightweight on-device `AccessibilityService` app with a native Rust CLI so agents can inspect the live UI tree, batch actions, wait for UI changes, and recover from failures using ordinary shell commands.
 
@@ -24,23 +38,9 @@ Octodroid takes a different approach:
 
 ## How it works
 
-```text
-  AI agent / developer shell
-            │
-            │  octodroid do --compact --recover "launch:Settings" "click:Battery"
-            ▼
-  ┌─────────────────────┐
-  │  Rust CLI           │  selector resolution, fuzzy matching,
-  │  (laptop)           │  step batching, recovery, keep-alive daemon
-  └─────────┬───────────┘
-            │  persistent keep-alive HTTP(S)
-            │  Wi-Fi, public tunnel, or USB forward
-            ▼
-  ┌─────────────────────┐
-  │  Octodroid app      │  AccessibilityService kernel
-  │  (Android phone)    │  UI tree, taps, text, scroll, drag,
-  └─────────────────────┘  event-driven settle, structural diff
-```
+<p align="center">
+  <img src="docs/assets/architecture.jpg" alt="Octodroid architecture diagram" width="100%" />
+</p>
 
 1. **Observe** — The Android app reads the active window's accessibility tree. The CLI fetches either a compact viewport tree (`dump`) or the full annotated tree (`ui`).
 2. **Resolve** — Selectors match by text, resource ID, node ID, or spatial relationships (`edit:below:Email`). Fuzzy `smart_*` steps and `find` handle unfamiliar screens.
