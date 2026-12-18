@@ -1,0 +1,107 @@
+---
+name: octodroid
+description: Control a real Android phone with the Octodroid Rust CLI (octodroid): inspect UI trees, run batched action scripts, use fuzzy smart selectors and bounded recovery, capture text, and hand off to a human. Use for Android automation without ADB or MCP.
+---
+
+# Octodroid — Android automation from the shell
+
+`octodroid` is a local Rust CLI that controls the Octodroid Android app over Wi-Fi or a public HTTPS tunnel. Drive it with normal shell commands: no ADB, no MCP server, no Python bridge, and no screenshot reading for normal UI tasks.
+
+## Operating rules
+
+1. **Go straight to the CLI.** Do not read Octodroid source, ping the phone, start ADB, or probe transport first. Run `octodroid status` once if you are unsure whether pairing works. If it reports missing pairing, auth failure, or phone offline, ask the user to open the Octodroid app, press **Start**, and run the copied `octodroid pair <URL> <TOKEN>` command.
+2. **Observe with `dump` or `ui`.** `octodroid dump` prints the compact current viewport tree; `octodroid ui` prints the annotated tree with bounds and normalized 0-1000 coordinates; `octodroid ui --json` is best for programmatic inspection. Do not call `screenshot` unless the screen is visual/canvas-based or the accessibility tree is empty.
+3. **Act in batches with `do`.** Prefer `octodroid do --compact --recover "<step1>" "<step2>" ...` with 2–5 obvious steps per call. Add `--fast` for keypads, forms, and deterministic sequences (skips intermediate diffs/settles; the last step is still diffed). Read `diffText` from the response instead of making extra `dump` calls. Add `--verbose` only while debugging.
+4. **Prefer stable selectors from the tree.** Use `#<node-id>`, `id:<resource-id>`, `#<resource-id>`, `btn:<text>`, `edit:<text>`, or `exact:<text>`. For duplicate labels or unseen forms, use spatial selectors: `edit:below:Email`, `btn:right-of:Total`, `above:`, `left-of:`, `near:`. Bare text matches label/content-description.
+5. **For unseen screens use smart steps.** `smart_click:<text>`, `smart_fill:<field>=<value>`, and `smart_wait:<text>` rank candidates fuzzily and auto-scroll when needed. Optional prefixes: `btn:`, `edit:`, `exact:`; leading imperative verbs `click`, `tap`, `press`, `select` are ignored. `octodroid find --role btn|edit|any [--limit N] <query>` returns ranked candidates (`score`, `center`, `normCenter`) without acting.
+6. **Recover instead of retrying blindly.** `--recover` retries failed click/fill/wait steps once after auto-dismissing common system dialogs, re-observing, scrolling, and fuzzy-matching. If it still fails, inspect `candidates`/`diagnostics`, call `octodroid ui`, and choose a concrete selector or coordinate.
+7. **Verify navigation and input.** Use `wait_for:<selector>`, `wait_any:<a|b|c>`, `wait_gone:<selector>`, or `capture:<pattern>` / `capture:<selector>=<pattern>`. `wait_any` returns the matched alternative in `captured`. Do not assume a tap worked; check `diffText` or a follow-up wait.
+8. **Keyboard, scrolling, and system dialogs.** Use `hide_keyboard`, `dismiss` (clicks common dialogs such as Allow/OK/Not now), `press_enter`, `scroll:down|up`, `scroll_to:<selector>`, `back`, and `home`. Never start a new-app task with `back`; use `launch:<app_or_pkg>` or `open_url:<url>`.
+9. **Use coordinates last.** `tap_pct:<x>,<y>`, `tap:<x>,<y>`, `drag_pct:<x1>,<y1>;<x2>,<y2>[@<ms>]`, and `drag:...` are fallbacks for canvas/WebView/games. `ui` shows normalized 0-1000 coordinates; `screenshot --grid` overlays a 0-1000 grid and `--som` labels elements with `#id` boxes.
+10. **Human handoff.** For CAPTCHA, 2FA, login, payment, or any manual step run `hitl:<reason>`. It unlocks touch on the phone and waits until the user taps **Resume** on the overlay, then continues. `octodroid unlock` dismisses the working overlay/touch lock (control pauses until Start is pressed again). Tell the user briefly what to do on the phone.
+
+## Keep context small
+
+- Use `--compact` so `do` returns only `{ok, captured, error, diffText}` (plus diagnostics/recoveries when relevant).
+- Batch common flows; avoid one CLI call per field or tab.
+- Use `capture` or `find` instead of dumping whole trees when only one value or element is needed.
+- Parse JSON output with `jq` inside shell commands; return only the needed fields.
+- Wait with the built-in `wait_for` / `wait_any` / `wait_gone` rather than shell sleep loops.
+
+## CLI reference
+
+```bash
+octodroid status                    # health + started state + mode
+octodroid apps [--refresh]          # installed apps (JSON: name, packageName)
+octodroid dump                      # compact viewport tree
+octodroid ui [--json] [--tier2]     # full annotated tree; --tier2 forces on-device OCR+CNN
+octodroid find [--role btn|edit|any] [--limit N] <query>
+octodroid screenshot [--grid] [--som] [path]
+octodroid ocr                       # screenshot + Tesseract OCR (tesseract-ocr required)
+octodroid unlock                    # hide working overlay / release touch lock
+octodroid do [--fast] [--compact] [--verbose] [--recover] <step>...
+octodroid pair <URL> <TOKEN>
+octodroid daemon [status|stop]
+octodroid sdk                       # built-in cheatsheet
+```
+
+- `do --fast`: skip intermediate diffs/settles inside a batch; last action still diffs.
+- `do --compact`: short JSON result with captured values and final `diffText`.
+- `do --verbose`: keep per-action diffs for debugging.
+- `do --recover`: bounded recovery (dismiss, scroll, fuzzy-resolve) for recoverable failures.
+- Connection overrides: `AGENTDROID_URL` / `AGENTDROID_TOKEN` (else `~/.octodroid_bridge.json`).
+- Tuning: `OCTODROID_SMART_SCROLLS` (default 2), `OCTODROID_RECOVER_SCROLLS` (default 4), `OCTODROID_SMART_WAIT_MS` (default 5000), `OCTODROID_TIMEOUT_SECS` (default 300).
+
+## Step DSL
+
+| Step | Meaning |
+|---|---|
+| `launch:<app_or_pkg>` | Launch by app name or package |
+| `open_url:<https://...>` | Open URL in the phone browser |
+| `click:<selector>` | Tap matching node |
+| `long_click:<selector>` | Long-press matching node |
+| `fill:<selector>=<text>` | Focus node and set text |
+| `press_enter` | Submit focused input via IME Enter |
+| `wait_for:<selector>` | Wait until visible (max ~5s or settle timeout) |
+| `wait_any:<a|b|c>` | Wait for any alternative; matched value in `captured` |
+| `wait_gone:<selector>` | Wait until selector disappears |
+| `scroll:down|up` | Scroll screen |
+| `scroll_to:<selector>` | Scroll until selector appears |
+| `capture:<regex>` or `capture:<selector>=<regex>` | Extract first regex match from screen/node text |
+| `smart_click:<text>`, `smart_fill:<field>=<text>`, `smart_wait:<text>` | Fuzzy intent actions with auto-scroll |
+| `tap:<x>,<y>` / `tap_pct:<x>,<y>` | Coordinate tap (pixels or 0-100 percent) |
+| `drag:...` / `drag_pct:...` | Multi-point path `x1,y1;x2,y2[;...][@ms]` |
+| `back`, `home`, `recents`, `dismiss`, `hide_keyboard` | Key/system/overlay actions |
+| `hitl:<reason>` (alias `wait_human:`) | Wait for human input; phone shows reason + Resume |
+
+## Recipes
+
+```bash
+# Known flow — launch, wait, click by text/id, verify
+octodroid do --compact --recover \
+  "launch:Settings" \
+  "wait_for:Search settings" \
+  "click:#search_action_bar_title" \
+  "fill:#search_action_bar_title=wifi" \
+  "press_enter" \
+  "wait_for:Wi-Fi"
+
+# Unseen form — spatial + fuzzy selectors
+octodroid do --compact --recover \
+  "open_url:https://example.com/form" \
+  "fill:edit:below:Email=me@example.com" \
+  "fill:edit:below:Password=secret" \
+  "click:btn:Sign in" \
+  "wait_any:Dashboard|Welcome|Invalid"
+
+# Discover before acting
+octodroid ui
+octodroid find --role btn --limit 5 "optimize storage"
+octodroid do --compact --recover "smart_click:optimize storage" "smart_wait:Storage"
+
+# Extract a value
+octodroid do --compact "launch:Settings" "wait_for:Battery" "click:Battery" "capture:Battery=([0-9]+%)"
+
+# Human step (blocks until user taps Resume on the phone)
+octodroid do --compact "hitl:Complete the 2FA prompt on the phone"
+```
