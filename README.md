@@ -15,7 +15,8 @@ Octodroid takes a different approach:
 - **Native Rust CLI (`octodroid`)** for Linux and macOS — no Python runtime, Node server, or MCP schema bloat.
 - **On-device Android app** using `AccessibilityService` — reads the real UI hierarchy and dispatches taps, text input, scrolling, and gestures directly on the phone.
 - **Batched, agent-native step scripts** — run multi-step flows (`launch`, `click`, `fill`, `wait_for`, `capture`) in a single CLI call instead of one model round trip per tap.
-- **Local-first transport** — communicates over a persistent keep-alive HTTP(S) connection on Wi-Fi, USB forward, or an optional public tunnel.
+- **Multi-device & QA ready** — pair multiple phones (`--device <name>`), run parallel QA test suites (`octodroid test`) with assertions, JUnit XML / HTML reports, and failure screenshots.
+- **Optional ADB helpers** — `octodroid adb` handles APK install, permission grants, `pm clear`, logcat, and one-shot `setup` without putting ADB in the automation loop.
 - **Free and open source (Apache 2.0)** — no hosted service, no per-action fee, and no API key required for the automation layer itself.
 
 ---
@@ -54,22 +55,31 @@ Octodroid takes a different approach:
 
 > Pricing and performance vary by vendor plan, device, app complexity, and network. The table below compares architectural trade-offs and cost/speed models across categories.
 
-| Solution | Control mechanism | Setup & dependencies | Pricing model | Speed & latency profile | Best fit / main trade-off |
+| Solution | Control & stack | Setup & device ops | Pricing model | Speed & latency profile | How it handles games & canvas |
 |---|---|---|---|---|---|
-| **Octodroid** | On-device `AccessibilityService` + Rust CLI | Install APK, enable Accessibility, pair once (no ADB) | **Free & OSS ($0/action)**; only your own phone + LLM | **Fastest local loop:** keep-alive HTTP, batched `do` steps, event-driven settle, no VLM per step | Great for AI agents on real Android devices; relies on app accessibility quality (with OCR/coordinate fallbacks); Android only |
-| **Appium / WebDriver** | WebDriver server bridged to device | Appium server, UIAutomator2 drivers, Node/JVM, ADB/USB | Free OSS + your own device/infra costs | **Moderate:** WebDriver HTTP round trips per command + ADB overhead | Mature QA/CI ecosystem; heavy setup and not designed for LLM agent batching |
-| **Maestro** | YAML flows over ADB/IDB | CLI + JDK + ADB/USB connection | Free OSS CLI (paid cloud plans for Maestro Cloud) | **Fast for fixed flows**, but ADB-bound locally and not built for dynamic agent introspection | Great for deterministic E2E test suites; less suited for open-ended agent exploration |
-| **ADB + MCP wrappers** | `adb shell` commands wrapped as MCP tools | ADB, MCP host/client config | Free OSS | **Slower per action:** spawns ADB/shell processes + MCP tool-call overhead per step | Easy to plug into MCP clients; brittle on dynamic UI and noisy on token budgets |
-| **Screenshot + VLM agents** *(AppAgent, Mobile-Agent, computer-use APIs)* | Screenshot → vision model → coordinate tap | Device/emulator + multimodal API key | **Highest variable cost:** billed per image + vision tokens on every step | **Slowest:** full screenshot capture, upload, and VLM inference on every single action | Works on any visual UI including games/canvas; expensive, higher latency, and less deterministic |
-| **Cloud device farms** *(BrowserStack, Sauce Labs, Firebase Test Lab)* | Remote real devices over the internet | Cloud account, SDK/Appium, upload APK | **Metered:** per device-minute or monthly seat/concurrency plans | **Network + queue latency** on every command and video/screenshot stream | Essential for multi-device OS-version QA matrices; recurring cost and remote-only control |
+| **Octodroid** | On-device `AccessibilityService` + native Rust CLI | Pair once over Wi-Fi/tunnel, or one-shot `adb setup`; optional `adb` for APK install, `pm grant/clear`, logcat | **Free & OSS ($0/action)**; only your own phone(s) + LLM | **Fastest local loop:** keep-alive HTTP, batched `do` steps, event-driven settle, no VLM per step | Hybrid fallback: `screenshot --grid --som`, Tesseract `ocr`, `--tier2` on-device OCR+CNN, `tap_pct`/`drag_pct` |
+| **DroidRun / Mobilerun** | Python agent SDK + Portal APK + ADB (or Mobilerun Cloud) | `pip install mobilerun` + ADB + Portal APK (local), or cloud API key | **Open-core:** free OSS locally; Mobilerun Cloud starts ~$20/mo (~$0.03/min Android, ~$0.09/min iPhone) | **Moderate:** Python LLM agent loop + per-step reasoning | Switches from accessibility tree to vision-only screenshot + VLM coordinate mode |
+| **Open-AutoGLM / PhoneAgent** | Purpose-built mobile VLM (e.g. `AutoGLM-Phone-9B`) + Python + ADB | Python host + ADB + local GPU or model API | **Free OSS** + GPU compute / API token costs | **Moderate-slow:** VLM inference on screenshot at every step | End-to-end VLM reads raw pixels directly and outputs `(x, y)` taps/swipes |
+| **UI-TARS** *(ByteDance)* | Native end-to-end GUI grounding VLM | Model weights / inference server + device bridge (ADB/OS) | **Free OSS weights** + GPU / API inference cost | **Moderate-slow:** VLM perception + System-2 reflection per step | Native pixel-to-action grounding: predicts coordinates & drag paths directly from game frames |
+| **Mobile-Agent v3 / E** *(Alibaba)* | Modular multi-agent Python framework + MCP + ADB | Python env + ADB + VLM/LLM API keys | **Free OSS** + multimodal LLM API costs | **Slowest:** multi-agent (perception, planning, reflection) VLM calls per step | Uses VLM + OCR + OmniParser-style visual grounding on raw screenshots |
+| **Maestro / Appium** | Declarative YAML (Maestro) or WebDriver (Appium) over ADB/IDB | CLI/JDK (Maestro) or Appium server + drivers + ADB | **Free OSS** (paid Maestro Cloud / BrowserStack / Sauce Labs) | **Fast for fixed QA scripts**, ADB/WebDriver-bound; not an autonomous agent | Coordinate taps/swipes or image-matching plugins (brittle on dynamic game frames) |
 
 ### Pricing, speed, and practical differences
 
-- **Pricing:** Octodroid has **$0 automation cost**. There are no per-minute device fees, no per-step computer-use charges, and no mandatory vision tokens. Your cost scales only with your agent's text reasoning turns.
-- **Speed:** Two things dominate mobile agent latency: per-action transport/process overhead (ADB/WebDriver) and per-step vision inference (screenshots + VLM). Octodroid eliminates both in the normal loop and lets an agent execute a multi-step form in **one** batched `octodroid do` call with event-driven settling.
-- **Determinism:** Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable, unlike raw `(x, y)` coordinate guesses from a vision model.
-- **Privacy:** In Wi-Fi mode, the UI tree never leaves your local network—no screen recordings or screenshots are uploaded to third-party servers unless you explicitly invoke `screenshot` or pass them to a remote model.
-- **Limitations:** Android only (no iOS); currently pairs one phone per CLI config; canvas/game UIs require coordinate, screenshot, or `--tier2` OCR/CNN fallbacks.
+- **Pricing:** Octodroid has **$0 automation cost**. Unlike Mobilerun Cloud (~$20+/mo or ~$0.03–$0.09/min) or cloud device farms, there are no per-minute device fees—and unlike pure VLM agents (**UI-TARS**, **AutoGLM**, **Mobile-Agent**), you don't pay GPU or vision-token costs on every normal UI step.
+- **Speed & token efficiency:** Octodroid is a compiled **Rust** binary over a persistent keep-alive connection with **batched `do` steps** and event-driven settling. A 5-step form runs in one CLI call with a compact structural diff, instead of 5 separate Python/ADB/VLM round trips.
+- **QA & multi-device:** Octodroid includes named multi-device profiles (`--device`), parallel suite execution (`octodroid test --all-devices`), UI assertions (`assert_visible`, `assert_gone`, `assert_text`), JUnit XML / HTML reports, and failure screenshots—plus optional `octodroid adb` commands for APK installation, runtime permission grants, and app data resets (`pm clear`).
+- **Determinism & privacy:** Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. In Wi-Fi mode, the UI tree never leaves your local network unless you explicitly invoke `screenshot` or pass data to a remote model.
+
+### How modern agents handle games & Canvas UIs
+
+Game engines (Unity, Unreal, OpenGL/Skia, some Flutter/WebGL views) render to a single GPU surface, so Android's `AccessibilityService` only sees one empty container node. Modern frameworks handle this in three ways:
+
+1. **End-to-end vision grounding (UI-TARS, AutoGLM):** Skip the accessibility tree entirely and feed raw screenshots to a VLM fine-tuned on GUI/game trajectories, predicting direct `(x, y)` taps and drag vectors.
+2. **Object detection + Set-of-Mark (OmniParser, Mobile-Agent):** Run a YOLO-style UI detector to box unlabeled icons/joysticks, caption each crop, and overlay numbered `#id` tags + coordinate grids for the LLM.
+3. **Hybrid fallback (Octodroid, DroidRun):** Use the fast accessibility tree for standard apps, and fall back to pixels only when needed—Octodroid provides `ui --tier2` (on-device OCR + CNN icon detection), `screenshot --grid --som`, host `ocr`, and `tap_pct`/`drag_pct` gestures.
+
+- **Remaining gaps:** Android only (no iOS, unlike DroidRun/Maestro/Appium); you supply your own phones rather than a managed cloud device matrix; real-time action games still favor dedicated continuous-vision loops over turn-based CLI steps.
 
 ---
 

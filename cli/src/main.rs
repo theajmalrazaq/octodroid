@@ -1,3 +1,6 @@
+mod adb;
+mod devices;
+mod qa;
 mod smart;
 mod ui;
 
@@ -16,7 +19,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHEATSHEET: &str = r#"Octodroid CLI:
-  octodroid pair <URL> <TOKEN>          Save phone URL & token
+  octodroid [--device <name>] <command>
+  octodroid pair <URL> <TOKEN> [--name <name>] [--adb <serial>] [--default]
+  octodroid devices [list|use <name>|remove <name>|status]
+  octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
+  octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
   octodroid status                      Check active phone modes (started, liveStream, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -52,19 +59,6 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
   Fast-path: batch 2-5 steps in `octodroid do --compact --recover` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
 "#;
-
-fn pair_file_path() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let octo = PathBuf::from(&home).join(".octodroid_bridge.json");
-    if octo.is_file() {
-        return octo;
-    }
-    let legacy = PathBuf::from(&home).join(".agentdroid_bridge.json");
-    if legacy.is_file() {
-        return legacy;
-    }
-    octo
-}
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -113,35 +107,14 @@ fn extract_json_field(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn resolve_connection() -> Result<(String, String), String> {
-    let mut url = env::var("AGENTDROID_URL")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let mut token = env::var("AGENTDROID_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+pub(crate) fn resolve_connection_for(device_override: Option<&str>) -> Result<(String, String), String> {
+    let dev = devices::resolve_device(device_override)?;
+    Ok((dev.url, dev.token))
+}
 
-    if url.is_empty() || token.is_empty() {
-        let pf = pair_file_path();
-        if let Ok(content) = fs::read_to_string(&pf) {
-            if url.is_empty() {
-                if let Some(u) = extract_json_field(&content, "url") {
-                    url = u;
-                }
-            }
-            if token.is_empty() {
-                if let Some(t) = extract_json_field(&content, "token") {
-                    token = t;
-                }
-            }
-        }
-    }
-    if url.is_empty() || token.is_empty() {
-        return Err("Not paired. Run: octodroid pair <URL> <TOKEN>".to_string());
-    }
-    Ok((url, token))
+#[allow(dead_code)]
+pub(crate) fn resolve_connection() -> Result<(String, String), String> {
+    resolve_connection_for(None)
 }
 
 fn normalize_base_url(url: &str) -> String {
@@ -1239,29 +1212,49 @@ pub fn step_to_action_json(step: &str) -> Result<String, String> {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut device_override: Option<String> = None;
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut idx = 0;
+    while idx < raw_args.len() {
+        if (raw_args[idx] == "--device" || raw_args[idx] == "-d") && args.is_empty() {
+            idx += 1;
+            device_override = Some(
+                raw_args
+                    .get(idx)
+                    .ok_or_else(|| "Missing value for --device".to_string())?
+                    .clone(),
+            );
+        } else {
+            args.push(raw_args[idx].clone());
+        }
+        idx += 1;
+    }
+
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "sdk" {
         print!("{CHEATSHEET}");
         return Ok(());
     }
 
+    let dev_opt = device_override.as_deref();
     match args[0].as_str() {
         "pair" => {
-            if args.len() < 3 {
-                return Err("Usage: octodroid pair <URL> <TOKEN>".to_string());
-            }
-            let payload = format!(
-                "{{\"url\":{},\"token\":{}}}",
-                json_escape(args[1].trim()),
-                json_escape(args[2].trim())
-            );
-            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            fs::write(PathBuf::from(home).join(".octodroid_bridge.json"), payload)
-                .map_err(|e| e.to_string())?;
-            println!("{{\"ok\":true,\"paired\":{}}}", json_escape(args[1].trim()));
+            devices::cmd_pair(&args[1..])?;
+        }
+        "devices" => {
+            devices::cmd_devices(&args[1..])?;
+        }
+        "adb" => {
+            let profile_serial = devices::resolve_device(dev_opt)
+                .ok()
+                .and_then(|d| d.adb_serial);
+            adb::cmd_adb(&args[1..], profile_serial.as_deref())?;
+        }
+        "test" => {
+            qa::cmd_test(&args[1..], dev_opt)?;
         }
         "status" | "health" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let (status, body) = http_request(&url, &token, "GET", "/health", None)?;
             println!("{body}");
             if status >= 400 {
@@ -1269,7 +1262,7 @@ fn run() -> Result<(), String> {
             }
         }
         "apps" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let refresh = args.iter().any(|a| a == "--refresh");
             let path = if refresh { "/apps?refresh=1" } else { "/apps" };
             let (status, body) = http_request(&url, &token, "GET", path, None)?;
@@ -1279,7 +1272,7 @@ fn run() -> Result<(), String> {
             }
         }
         "dump" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let (status, body) = http_request(&url, &token, "GET", "/dump", None)?;
             println!("{body}");
             if status >= 400 {
@@ -1287,7 +1280,7 @@ fn run() -> Result<(), String> {
             }
         }
         "screenshot" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let mut grid = false;
             let mut som = false;
             let mut out_path = "/tmp/agentdroid_screen.jpg";
@@ -1330,7 +1323,7 @@ fn run() -> Result<(), String> {
             );
         }
         "ocr" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let tmp_path = "/tmp/agentdroid_screen.jpg";
             let (status, sw_opt, sh_opt, bytes) =
                 http_request_raw(&url, &token, "GET", "/screenshot", None)?;
@@ -1366,7 +1359,7 @@ fn run() -> Result<(), String> {
             );
         }
         "ui" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let as_json = args.iter().skip(1).any(|a| a == "--json");
             let force_tier2 = args.iter().skip(1).any(|a| a == "--tier2");
             let state = ui::fetch_state_opts(&url, &token, force_tier2)?;
@@ -1427,7 +1420,7 @@ fn run() -> Result<(), String> {
             if query.is_empty() {
                 return Err("Usage: octodroid find [--role btn|edit|any] [--limit N] <query>".to_string());
             }
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let state = ui::fetch_state(&url, &token)?;
             let cands = ui::resolve_ranked(
                 &query,
@@ -1457,7 +1450,7 @@ fn run() -> Result<(), String> {
             }
         }
         "unlock" => {
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             let (status, body) = http_request(&url, &token, "POST", "/unlock", Some("{}"))?;
             println!("{body}");
             if status >= 400 {
@@ -1494,7 +1487,7 @@ fn run() -> Result<(), String> {
                     has_smart = true;
                 }
             }
-            let (url, token) = resolve_connection()?;
+            let (url, token) = resolve_connection_for(dev_opt)?;
             if recover || has_smart {
                 let (ok, response) = smart::execute_custom_do(
                     &url,

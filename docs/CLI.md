@@ -5,7 +5,11 @@ Detailed command, selector, and step-script reference for the `octodroid` Rust C
 ## Commands
 
 ```bash
-octodroid pair <URL> <TOKEN>          # Save phone URL & token to ~/.octodroid_bridge.json
+octodroid [--device <name>] <command> # Target a specific paired device (or set OCTODROID_DEVICE)
+octodroid pair <URL> <TOKEN> [--name <name>] [--adb <serial>] [--default]
+                                      # Save phone profile to ~/.octodroid_bridge.json
+octodroid devices [list|use <name>|remove <name>|status]
+                                      # Manage and health-check multiple paired phones
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage the local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -18,6 +22,10 @@ octodroid screenshot [--grid] [--som] [path]
 octodroid ocr                         # Screenshot + Tesseract OCR
 octodroid unlock                      # Hide working overlay / release touch lock
 octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
+octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
+                                      # Optional ADB helpers (APK install, pm grant/clear, setup)
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
+                                      # Run QA suite with assertions & reports
 octodroid sdk                         # Print the built-in CLI cheatsheet
 ```
 
