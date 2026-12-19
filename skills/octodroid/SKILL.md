@@ -18,7 +18,8 @@ description: Control a real Android phone with the Octodroid Rust CLI (octodroid
 7. **Verify navigation and input.** Use `wait_for:<selector>`, `wait_any:<a|b|c>`, `wait_gone:<selector>`, or `capture:<pattern>` / `capture:<selector>=<pattern>`. `wait_any` returns the matched alternative in `captured`. Do not assume a tap worked; check `diffText` or a follow-up wait.
 8. **Keyboard, scrolling, and system dialogs.** Use `hide_keyboard`, `dismiss` (clicks common dialogs such as Allow/OK/Not now), `press_enter`, `scroll:down|up`, `scroll_to:<selector>`, `back`, and `home`. Never start a new-app task with `back`; use `launch:<app_or_pkg>` or `open_url:<url>`.
 9. **Use coordinates last.** `tap_pct:<x>,<y>`, `tap:<x>,<y>`, `drag_pct:<x1>,<y1>;<x2>,<y2>[@<ms>]`, and `drag:...` are fallbacks for canvas/WebView/games. `ui` shows normalized 0-1000 coordinates; `screenshot --grid` overlays a 0-1000 grid and `--som` labels elements with `#id` boxes.
-10. **Human handoff.** For CAPTCHA, 2FA, login, payment, or any manual step run `hitl:<reason>`. It unlocks touch on the phone and waits until the user taps **Resume** on the overlay, then continues. `octodroid unlock` dismisses the working overlay/touch lock (control pauses until Start is pressed again). Tell the user briefly what to do on the phone.
+10. **Human handoff.** For CAPTCHA, 2FA, login, or any manual step run `hitl:<reason>`. It unlocks touch on the phone and waits until the user taps **Resume** on the overlay, then continues. `octodroid unlock` dismisses the working overlay/touch lock (control pauses until Start is pressed again). Tell the user briefly what to do on the phone.
+11. **Respect safety and scope.** Payment, send/publish, and install actions (and coordinate taps in messaging apps, `.apk`/`mailto:`/`sms:` URLs, store launches) trigger an on-phone **Deny / Allow** confirmation; an action that fails with `security_blocked`, `scope_blocked`, `safety_denied`, `Primary pairing token required`, or HTTP `429` must not be worked around. Tell the user the exact error, use `octodroid scope show`/`octodroid tokens list` to inspect policy, and wait for confirmation or a policy change.
 
 ## Keep context small
 
@@ -58,6 +59,9 @@ octodroid watch --rules [--enable id | --disable id]  # toggle built-in interrup
 octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
              [--on-unexpected dismiss|stop|ask] [--until-surprise] <step>...
 octodroid pair <URL> <TOKEN>
+octodroid tokens [list | create <label> [--app <pkg>]... [--scope pkg1,pkg2] | revoke <id> | rotate]
+octodroid scope [show | set <pkg> [<pkg>...] | clear]
+octodroid audit [--since <seq>] [--limit <n>]
 octodroid daemon [status|stop]
 octodroid sdk                       # built-in cheatsheet
 ```
@@ -128,7 +132,7 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 - `octodroid do --learn ...` records before/after screen states and transitions in `~/.octodroid_state_table.json`; inspect with `octodroid learn [--limit N]` and clear with `--reset`. Name states with `learn --name-state <id> <name>` and bind actions with `learn --bind <from> "<action>" <to>`.
 - Canvas selectors: `img:<name>` (learned grayscale template, teach with `learn --app <pkg> --crop <name> --rect x,y,w,h` in 0–1000 coords), `ocr:"text"` (on-device OCR node). Conditions: `px:<x>,<y>=<#RRGGBB>` and `region:changed[:<key>]` (first call is a baseline, `changed:false`). Guarded `do` auto-enables tier-2 OCR/template perception on sparse/opaque screens and reports `canvasMode`/`canvasAuto`.
 - `learn --current [--action <action>]` returns `llmNeeded: true` only for `unknown_state`; skip LLM calls while `status` is `known_state`. Known screens with `actionFound:false` mean the action is unrecorded, not that the screen is new.
-- Limits (be honest): these heuristics suit turn-based/menu/puzzle/idle games and static opaque UIs. Fast action/twitch/3D camera-motion games are not reliable; template matching is fixed-scale grayscale, region diff is coarse, and frame-capture rate limits are unbenchmarked and require Android 11+ MediaProjection.
+- Limits (be honest): these heuristics suit turn-based/menu/puzzle/idle games and static opaque UIs. Fast action/twitch/3D camera-motion games are not reliable; template matching is fixed-scale grayscale, region diff is coarse, and frame-capture rate limits are unbenchmarked and require Android 11+ `AccessibilityService.takeScreenshot`.
 
 ## Compiled skills, replay, and goto
 
@@ -136,6 +140,14 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 - Use `replay` instead of re-reasoning the same flow: it makes no LLM calls, checks state fingerprints loosely by default (`--strict-state` for exact), auto-dismisses interruption dialogs, and rewrites selectors to the best visible locator. Its failure report is machine-readable: `status:"handoff"`, completed steps, failed step, and remaining steps.
 - Fallback is bounded and opt-in: `--fallback-cmd <cmd>` receives failure JSON on stdin and returns `{"steps":[...]}`. Limits are 1 call per failed step, 2 consecutive steps, and 5 per run; without recovery, replay stops and hands back progress. Successful recovery is saved as a new version (max 3 versions kept); skills failing >50% are flagged.
 - Use `goto "Settings > Wi-Fi"` after states/actions were recorded (`do --learn`, `learn --name-state`, `learn --bind`) to execute a cached screen-graph route; `--dry-run` previews it. `export --format maestro` converts a compiled flow to YAML (unsupported steps are comments).
+
+## Security and safety
+
+- Every bridge request needs the paired token (`Authorization: Bearer ...`). `tokens list` shows ids/labels/scopes/primary/revoked metadata (never secrets); `tokens create <label> --app <pkg>...` creates a scoped token; `tokens rotate` rotates the token in use and updates `~/.octodroid_bridge.json`; `tokens revoke <id>` revokes a non-primary token. Security admin endpoints require the primary token; a non-primary token can only rotate itself.
+- `scope show|set <pkg>...|clear` controls the device-wide app allowlist; a token's own scope narrows it (intersection). Scope is enforced against the launch target, URL browser package, or active package, and restricted tokens are blocked from reading screen trees/screenshots (`/nodes`, `/dump`, `/screenshot`, `/pixel`, `/region`) while an out-of-scope app is active; violations return `scope_blocked`.
+- The SafetyGate shows **Deny / Allow** on the phone for payment/purchase/checkout, send/post/publish/submit, install/update/uninstall, bank/payment app clicks, coordinate taps in messaging apps, `.apk`/`mailto:`/`sms:` URLs, and store launches. It times out to deny after ~120s and returns `settledBy: "security_blocked"` with status `safety_denied`. Use `hitl:` for manual handoffs rather than trying to bypass confirmation.
+- Rate limits return HTTP `429` with `Retry-After` (requests, actions per batch, failed auth). `audit [--since <seq>] [--limit <n>]` reads `{ok, entries:[{seq,ts,tokenId,tokenLabel,method,path,action,selector,status,detail}], lastSeq}`; raw tokens/secrets are never logged.
+- Core security logic (SafetyGate, token store, scope, rate limiter, audit) is unit-tested on the JVM, and the CLI is tested in Rust; the device-level Allow/Deny overlay, tunnel/local auth, rotation, and rate-limit behavior have not been verified on a real phone in this repo, so report failures accurately and ask the user to check the phone.
 
 ## Benchmarks
 

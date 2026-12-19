@@ -16,7 +16,9 @@ octodroid pair http://<PHONE_IP>:18999 <TOKEN>   # or paste the pair command sho
 octodroid status
 ```
 
-The app displays the pair command after you tap **Start**. Pairing is saved to `~/.octodroid_bridge.json`, and the CLI auto-starts a local keep-alive daemon on first use.
+The app displays the pair command after you tap **Start**. Pairing is saved to `~/.octodroid_bridge.json` (permissions `0600` on Unix), and the CLI auto-starts a local keep-alive daemon on first use.
+
+Pairing tokens are per-device and managed from the CLI: use `octodroid tokens list`, `octodroid tokens create <label> --app <pkg>`, `octodroid tokens rotate`, and `octodroid tokens revoke <id>`; use `octodroid scope set <pkg>...` to restrict which apps the bridge may act in, and `octodroid audit` to inspect the on-device audit log. Payment, send/publish, and install actions show a **Deny / Allow** prompt on the phone before running. See [Security and safety](CLI.md#security-and-safety).
 
 ## 3. Drive the phone
 

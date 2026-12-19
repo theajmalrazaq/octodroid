@@ -7,3 +7,4 @@ local.properties
 .env
 __pycache__/
 cli/target/
+mobile/app/src/main/assets/*.onnx

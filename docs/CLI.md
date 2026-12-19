@@ -10,6 +10,12 @@ octodroid pair <URL> <TOKEN> [--name <name>] [--adb <serial>] [--default]
                                       # Save phone profile to ~/.octodroid_bridge.json
 octodroid devices [list|use <name>|remove <name>|status]
                                       # Manage and health-check multiple paired phones
+octodroid tokens [list | create <label> [--app <pkg>]... [--scope pkg1,pkg2] | revoke <id> | rotate]
+                                      # Per-device pairing tokens: create scoped, revoke, rotate
+octodroid scope [show | set <pkg> [<pkg>...] | clear]
+                                      # On-device app allowlist for automation
+octodroid audit [--since <seq>] [--limit <n>]
+                                      # Read the on-device bridge audit log (JSON)
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage the local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -83,6 +89,28 @@ Example compact output:
   "diffText": "pkg=com.android.settings diff (+2 ~1 -0 =8)\n[#9] TextView 'Battery' [clickable]"
 }
 ```
+
+## Security and safety
+
+All bridge routes (including `/health`, `/act`, `/unlock`, and the security admin routes) require `Authorization: Bearer <pairing-token>`. The app migrates an existing single token into a primary pairing token, and supports additional per-device tokens with independent scopes.
+
+```bash
+octodroid tokens list                 # public metadata only; never prints secrets
+octodroid tokens create laptop --app com.android.settings --app com.android.chrome
+octodroid tokens rotate               # rotate the token in use and update ~/.octodroid_bridge.json
+octodroid tokens revoke tok-3         # revoke a non-primary token
+octodroid scope show                  # show the device-wide app allowlist
+octodroid scope set com.android.settings com.android.chrome
+octodroid scope clear                 # unrestricted
+octodroid audit --since 0 --limit 50  # recent audit entries + lastSeq
+```
+
+- **Pairing tokens:** `tokens create` prints the new secret once and stores token metadata; `tokens rotate` revokes the old token and returns a new secret, and the CLI saves it to the paired device profile (config file permissions are `0600` on Unix). If you use `OCTODROID_URL`/`OCTODROID_TOKEN`, update `OCTODROID_TOKEN` to the returned secret. Security administration (`GET/POST/DELETE /tokens`, `POST /scope`, `GET /audit`) requires the primary token; a non-primary token can only rotate itself. Tokens are compared in constant time, using SHA-256 + `MessageDigest.isEqual`.
+- **SafetyGate:** click-like actions whose selector/text indicates payment (`Pay`, `Buy`, `Checkout`, currency prices), sending/publishing (`Send`, `Post`, `Submit`), or installing (`Install`, `Uninstall`, `Update` in a store/installer); clicks inside payment/banking packages; coordinate taps or `press_enter` in messaging packages; `.apk`/`mailto:`/`sms:` URLs; and launching an installer/store package require confirmation on the phone. A **Deny / Allow** overlay appears, touch stays blocked, and the prompt times out to deny after ~120 seconds. Denied actions fail with `security_blocked`, `settledBy: "security_blocked"`, and audit status `safety_denied`; ordinary `fill` and search clicks are not blocked.
+- **App scope:** the effective allowlist is the intersection of the device-wide scope and a token's own `allowedPackages` (an empty list at either level adds no restriction). Scope is checked before each action against the resolved `launch` package, the browser package for `open_url`, or the active package otherwise, and also gates screen-reading endpoints (`/nodes`, `/dump`, `/screenshot`, `/pixel`, `/region`) when the active package is outside the allowlist (`403` + audit status `scope_blocked`). Out-of-scope actions fail with `scope_blocked` and are audited.
+- **Rate limits:** per-token request limit (600/min), action limit (120 actions/min, checked for the whole batch), and failed-auth limit (20/min). Exceeding a limit returns HTTP `429` with `Retry-After`.
+- **Audit log:** in-memory ring buffer plus optional JSONL at `filesDir/audit.jsonl`, recording `seq`, `ts`, `tokenId`, `tokenLabel`, `method`, `path`, `action`, `selector`, `status`, `detail`. Raw tokens and secrets are never logged. The CLI `audit` command reads `GET /audit?since=<seq>&limit=<n>`.
+- **Verification note:** these components have JVM unit tests (`SecurityTest.kt`) and Rust CLI tests, but live-device verification of the Allow/Deny overlay, tunnel/local auth, rotation, rate limits, and scope enforcement has not been run in this environment; treat device-level behavior as unverified until exercised on a real phone.
 
 ## Step DSL
 
@@ -189,7 +217,7 @@ Built-in interruption watchers handle common popups without an LLM turn: `permis
 - Toggle them from the CLI: `octodroid watch --rules`, `octodroid watch --disable rate_us_prompt`, `octodroid watch --enable ad_prompt` (endpoints `GET/POST /watch/rules`).
 - The phone applies enabled rules during `wait_for`, `wait_any`, `wait_gone`, and `scroll_to` loops and logs `auto-dismissed <rule>:<button>`.
 - Guarded `do` plans fetch the enabled rules and auto-dismiss a matching prompt before a statement, logging it in the `dismissed` array (preserved by `--compact`).
-- `/health` reports `paused`, `needsHuman`, and `pausedReason` while a `hitl:`/`wait_human:` step is waiting for the user, so any agent harness can detect "paused, needs human". The Resume overlay stays available for CAPTCHA, 2FA, login and payment handoffs.
+- `/health` reports `paused`, `needsHuman`, and `pausedReason` while a human handoff is waiting, so any agent harness can detect "paused, needs human". The Resume overlay stays available for CAPTCHA, 2FA, and login handoffs; payment, send/publish, and install actions are confirmed by the SafetyGate's Deny / Allow overlay instead.
 
 ## Canvas and game mode
 
@@ -223,7 +251,7 @@ octodroid do --compact "click:img:play"
 
 `--rect x,y,w,h` is normalized 0–1000 by default (`--pixels` switches to screen pixels). Templates are stored as `<package>__<name>.tpl` grayscale crops on the phone and matched at fixed scale (similarity threshold 0.82) for `img:` nodes; they are not rotation/scale invariant and a crop should be retaught if the UI scale changes. `octodroid learn --delete-template <name> [--app <pkg>]` removes one or all apps' templates.
 
-**Honest limits:** pixel/region/template/OCR probes rely on Android 11+ MediaProjection screenshots. Matching and region diffing are coarse and CPU-bound; frame-capture rate limits on real devices have not been benchmarked or researched, and _fast action games, twitch shooters, or rapid 3D camera motion_ are not supported well because capture latency, template scale changes, and motion blur break these heuristics. Turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs are the intended targets. OCR via tier-2 depends on on-device Tesseract/ML Kit availability; the optional CNN icon detector still requires opting into the AGPL-3.0 model (see NOTICE).
+**Honest limits:** pixel/region/template/OCR probes rely on Android 11+ `AccessibilityService.takeScreenshot` (MediaProjection mode was removed). Matching and region diffing are coarse and CPU-bound; frame-capture rate limits on real devices have not been benchmarked or researched, and _fast action games, twitch shooters, or rapid 3D camera motion_ are not supported well because capture latency, template scale changes, and motion blur break these heuristics. Turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs are the intended targets. OCR via tier-2 depends on on-device Tesseract/ML Kit availability; the optional CNN icon detector still requires opting into the AGPL-3.0 model (see NOTICE).
 
 ## Learned state table
 
@@ -359,7 +387,11 @@ octodroid do --compact "hitl:Complete the 2FA prompt on the phone"
 | Symptom | Fix |
 |---|---|
 | `Press Start in Octodroid to allow control` | Open the Octodroid app and tap **Start** |
-| `Unauthorized` | Re-pair with the current token: `octodroid pair <URL> <TOKEN>` |
+| `Unauthorized` | Re-pair with the current token: `octodroid pair <URL> <TOKEN>` (rotate with `octodroid tokens rotate` if lost) |
+| `Primary pairing token required` | Run security commands with the primary token shown in the app |
+| `Rate limit exceeded` (`429`) | Wait for `Retry-After` seconds; reduce batch size or request frequency |
+| `Blocked by app scope` / `scope_blocked` | Add the package with `octodroid scope set ...` or use a token with the right scope |
+| `Safety confirmation not granted` / `safety_denied` | Tap **Allow** on the phone overlay, or run `hitl:` for a manual handoff |
 | Phone unreachable | Confirm phone and laptop are on the same Wi-Fi, or use Public mode for an HTTPS tunnel |
 | `Accessibility service not enabled` | Enable Octodroid under Android Accessibility settings |
 | `find` or `ui` fails on an old APK | Rebuild/install the latest APK so the structured `/nodes` endpoint exists |

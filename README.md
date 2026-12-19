@@ -31,6 +31,7 @@ Octodroid focuses on a narrow, agent-friendly toolchain:
 - **Batched, guarded step scripts** — send multi-step flows (`launch`, `click`, `fill`, `wait_for`, `capture`, postconditions) in a single CLI call instead of one model round trip per tap.
 - **Works with physical phones, emulators, or hosted Android instances** over Wi-Fi, USB port forwarding, or an optional public HTTPS tunnel.
 - **Multi-device & QA ready** — named device profiles (`--device <name>`), a QA suite runner (`octodroid test`) with assertions, JUnit XML / HTML reports, and failure screenshots.
+- **Security controls** — per-device pairing tokens, constant-time auth on every bridge route, app allowlists (global + per-token), rate limits, an audit log, and an on-phone **Deny / Allow** safety confirmation for payment, send/publish, and install actions.
 - **Optional ADB helpers** — `octodroid adb` handles APK install, permission grants, `pm clear`, logcat, and one-shot `setup`. The normal observe/act loop does not use ADB.
 - **Free and open source (Apache 2.0)** — the automation layer has no per-action fee and no hosted service. You still pay for your own device/emulator and any LLM or model usage you add on top.
 
@@ -46,7 +47,7 @@ Octodroid focuses on a narrow, agent-friendly toolchain:
 2. **Resolve** — Selectors match by text, resource ID, node ID, or spatial relationships (`edit:below:Email`). Fuzzy `smart_*` steps and `find` handle unfamiliar screens, and failed lookups return ranked candidates.
 3. **Act** — Actions execute on-device through `AccessibilityService`. Event-driven settling waits for the UI to stop changing instead of relying only on fixed `sleep` delays.
 4. **Verify** — The app returns a structural diff of what changed (`+added ~changed -removed`). The CLI can wait on labels, extract values with regex, or retry with bounded recovery (`--recover`).
-5. **Hand off** — When a flow hits a CAPTCHA, 2FA prompt, login, or payment screen, the phone displays a **Resume** overlay and pauses for the human before the agent continues.
+5. **Hand off** — When a flow hits a CAPTCHA, 2FA prompt, or login screen, the phone displays a **Resume** overlay and pauses for the human before the agent continues. Payment, send/publish, and install actions are intercepted by the on-device SafetyGate and require an explicit **Allow** (or **Deny** / timeout) on the phone first.
 
 **Key design choice:** Octodroid reads the **accessibility tree**, not screenshots, in its normal loop. That avoids screenshot encoding, upload, and vision-model inference on ordinary UI steps. When an app has a poor accessibility tree (games, canvas, some WebViews), it can fall back to coordinates, screenshots (`--grid` / `--som`), host Tesseract OCR, or on-device OCR/CNN (`--tier2`).
 
@@ -86,6 +87,22 @@ Octodroid includes named multi-device profiles (`--device`), parallel suite exec
 
 Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. `octodroid compile` saves repeatable flows with parameters, state fingerprints, and weighted locators; `octodroid replay` runs them without an LLM, auto-dismisses dialogs, and stops with a machine-readable handoff when a step fails (optional fallback is budgeted, and recovered trajectories become skill versions). A learned per-app screen graph supports `octodroid goto "Settings > Wi-Fi"`, and compiled flows export to Maestro-style YAML. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
 
+### Security and safety
+
+Every bridge request requires a per-device pairing token (`Authorization: Bearer ...`). `octodroid tokens` manages additional scoped tokens, rotation, and revocation; `octodroid scope` sets the device-wide app allowlist (intersected with any per-token allowlist); `octodroid audit` reads the on-device audit log. Requests and action batches are rate-limited (`429` + `Retry-After` on excess), and auth failures are logged. `octodroid tokens rotate` updates the saved CLI profile and never logs raw secrets; `tokens list` returns metadata only.
+
+Risky actions are never silently executed: the on-device `SafetyGate` asks the human on the phone with a **Deny / Allow** overlay before clicking payment/purchase/checkout, send/post/publish/submit, or install/update/uninstall controls; before clicks in payment/banking apps; before coordinate taps or Enter in messaging apps; before `.apk`, `mailto:`, or `sms:` URLs; and before launching an app store/installer. Confirmation times out to deny after ~120 seconds. Ordinary navigation, search, and typing are not gated.
+
+```bash
+octodroid tokens list
+octodroid tokens create laptop --app com.android.settings --app com.android.chrome
+octodroid tokens rotate
+octodroid scope set com.android.settings com.android.chrome   # or: octodroid scope clear
+octodroid audit --since 0 --limit 50
+```
+
+Security logic is covered by JVM unit tests (`SecurityTest.kt`) and Rust CLI tests. Live-device verification of the Allow/Deny overlay, tunnel authentication, rotation, scope, and rate-limit behavior has not been published yet; verify it on your own phone before relying on it for untrusted agents. Details: [CLI Reference — Security and safety](docs/CLI.md#security-and-safety).
+
 ### Benchmarks (unverified on real devices)
 
 `octodroid bench` runs a fixed task suite (`benchmarks/settings_tasks.json`, or your own with `--tasks`) and prints per-task **LLM calls, prompt/completion tokens, steps, wall-clock, and success**. Deterministic Octodroid execution makes **0 LLM calls and 0 model tokens**; `--agent-cmd` measures an external LLM agent/planner on the same tasks, and `--compare baseline.json` prints before/after deltas.
@@ -120,7 +137,7 @@ Game engines (Unity, Unreal, OpenGL/Skia, some Flutter/WebGL views) render to a 
 
 **Optional model licence:** the CNN icon detector used by `--tier2` is Microsoft OmniParser's `icon_detect`, which is **AGPL-3.0** and is **not bundled** with Octodroid. `mobile/scripts/fetch-icon-detect.sh` downloads it only if you opt in. See [NOTICE](NOTICE). Without it, `--tier2` still runs on-device OCR and reports CNN status as `not_installed`.
 
-**Canvas selectors and honest limits:** `img:<name>` (templates taught with `octodroid learn --app <pkg> --crop <name> --rect ...`), `ocr:"text"`, `px:<x>,<y>=<#RRGGBB>`, and `region:changed` let guarded flows target sparse/opaque screens without per-step LLM calls. Templates are fixed-scale grayscale crops (no rotation/scale invariance), region diffs use a coarse 16×16 luma grid, and capture requires Android 11+ MediaProjection. Frame-capture rate limits on real devices have not been researched or benchmarked here; motion blur and rapid camera/UI changes break these heuristics, so turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs fit best. Fast action games, twitch shooters, and 3D scenes with rapid rotation still favor dedicated continuous-vision loops.
+**Canvas selectors and honest limits:** `img:<name>` (templates taught with `octodroid learn --app <pkg> --crop <name> --rect ...`), `ocr:"text"`, `px:<x>,<y>=<#RRGGBB>`, and `region:changed` let guarded flows target sparse/opaque screens without per-step LLM calls. Templates are fixed-scale grayscale crops (no rotation/scale invariance), region diffs use a coarse 16×16 luma grid, and screenshot capture uses the Android 11+ `AccessibilityService.takeScreenshot` API (MediaProjection mode was removed). Frame-capture rate limits on real devices have not been researched or benchmarked here; motion blur and rapid camera/UI changes break these heuristics, so turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs fit best. Fast action games, twitch shooters, and 3D scenes with rapid rotation still favor dedicated continuous-vision loops.
 
 **Known gaps:** Android only (no iOS). Octodroid does not sell hosted hardware.
 
