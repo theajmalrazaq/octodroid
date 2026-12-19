@@ -55,6 +55,10 @@ octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|se
                                       # Optional ADB helpers (APK install, pm grant/clear, setup)
 octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
                                       # Run QA suite with assertions & reports
+octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
+                [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>]
+                [--fast] [--recover] [--until-surprise] [--on-unexpected stop|dismiss|ask] [--list]
+                                      # Fixed-task benchmarks: LLM calls, tokens, steps, wall-clock, success + before/after diff
 octodroid sdk                         # Print the built-in CLI cheatsheet
 ```
 
@@ -268,6 +272,25 @@ octodroid graph --app com.android.settings
 - **Maestro export:** maps click/long-click/fill/wait/scroll/system steps and locators to Maestro-style YAML; canvas/HITL/extract or unknown steps are emitted as comments rather than silently dropped. Maestro does not run Octodroid canvas selectors directly, so review exported canvas flows.
 
 **Honest limits:** compile does not yet support control flow (`if`/`repeat`/`extract` expressions beyond linear extract), and skill quality depends on recorded state-table transitions or `--observe`; live-device replay success/benchmarks have not been verified in this environment. The screen graph only contains states/edges learned from `do --learn` or `--bind`; unobserved apps/screens are not guessed.
+
+## Benchmarks
+
+`octodroid bench` runs a fixed, non-destructive task suite and reports per-task `llmCalls`, `promptTokens`, `completionTokens`, `tokens`, `steps`, `wallMs`, and `success` plus totals. The built-in suite lives in [`benchmarks/settings_tasks.json`](../benchmarks/settings_tasks.json) and targets AOSP-like Settings labels; copy it and use `--tasks custom.json` for OEM/Android versions or your own app flow. `--list` validates and prints the suite without touching a device.
+
+```bash
+octodroid bench --list
+octodroid bench --format table --label after --save after.json
+octodroid bench --format markdown --compare before.json --label after
+# Measure an external LLM agent/planner on the same fixed tasks
+octodroid bench --agent-cmd './my-agent --task-stdin' --format table
+```
+
+- Default mode executes each task's guarded steps through the deterministic CLI stack (`plan::execute_live`), so it reports **0 LLM calls / 0 model tokens** and counts executed step checkpoints. Optional post-step checks use the `expect` condition (`visible:`, `text:`, `pkg:`, `px:`, `region:changed`).
+- `--agent-cmd <cmd>` sends each task as JSON on stdin and expects one JSON object on stdout: `{"success":true,"llmCalls":1,"promptTokens":100,"completionTokens":40,"steps":3,"error":null}` (snake_case metric keys are also accepted). Wall-clock is measured by the bench runner around the command.
+- `--save report.json` writes a baseline report; `--compare baseline.json` adds `comparison.summary` and `comparison.tasks` deltas (`current - baseline`) for success, LLM calls, prompt/completion/total tokens, steps, and wall-clock, with task status `same|improved|regressed|new|removed`.
+- Formats: `json` (default, compact), `table` (tab-separated), or `markdown`/`md` (README-ready tables). Failing tasks are still reported and saved, then the command exits non-zero.
+
+**Honest status:** built-in benchmark tasks have not been run on a real Android device in this environment (CI has no device/emulator). Competitor or agent numbers are only meaningful when produced by you on a physical device/emulator with the same fixed tasks and model settings; do not publish invented numbers.
 
 ## Smart steps and recovery
 

@@ -1,5 +1,6 @@
 // Command dispatch.
 use crate::adb;
+use crate::bench;
 use crate::canvas;
 use crate::compile;
 use crate::daemon::*;
@@ -25,6 +26,9 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid devices [list|use <name>|remove <name>|status]
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
   octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
+  octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
+                  [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
+                                        Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
   octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -145,6 +149,9 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "test" => {
             qa::cmd_test(&args[1..], dev_opt)?;
+        }
+        "bench" => {
+            bench::cmd_bench(&args[1..], dev_opt)?;
         }
         "status" | "health" => {
             let (url, token) = resolve_connection_for(dev_opt)?;

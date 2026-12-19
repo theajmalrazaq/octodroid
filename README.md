@@ -86,6 +86,30 @@ Octodroid includes named multi-device profiles (`--device`), parallel suite exec
 
 Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. `octodroid compile` saves repeatable flows with parameters, state fingerprints, and weighted locators; `octodroid replay` runs them without an LLM, auto-dismisses dialogs, and stops with a machine-readable handoff when a step fails (optional fallback is budgeted, and recovered trajectories become skill versions). A learned per-app screen graph supports `octodroid goto "Settings > Wi-Fi"`, and compiled flows export to Maestro-style YAML. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
 
+### Benchmarks (unverified on real devices)
+
+`octodroid bench` runs a fixed task suite (`benchmarks/settings_tasks.json`, or your own with `--tasks`) and prints per-task **LLM calls, prompt/completion tokens, steps, wall-clock, and success**. Deterministic Octodroid execution makes **0 LLM calls and 0 model tokens**; `--agent-cmd` measures an external LLM agent/planner on the same tasks, and `--compare baseline.json` prints before/after deltas.
+
+**No real-device or competitor benchmark has been published yet.** CI has no Android device/emulator, and competitor runs (DroidRun/Mobilerun, UI-TARS, Mobile-Agent, Maestro/Appium) require a physical device/emulator plus their own model/cloud setup. The built-in tasks target AOSP-like Settings labels and may need adaptation for OEM builds. Treat the table below as a template to fill with your own measured runs, not as results:
+
+```bash
+octodroid bench --list
+octodroid bench --format markdown --label before --save before.json
+octodroid bench --format markdown --compare before.json --label after
+```
+
+| Task (Settings fixed suite) | LLM calls | Tokens | Steps | Wall-clock (ms) | Success |
+|---|---:|---:|---:|---:|---:|
+| `settings_launch` | unverified | unverified | unverified | unverified | unverified |
+| `settings_wifi` | unverified | unverified | unverified | unverified | unverified |
+| `settings_search_about` | unverified | unverified | unverified | unverified | unverified |
+
+| Comparison (when you run it) | LLM calls | Tokens | Steps | Wall-clock | Success |
+|---|---:|---:|---:|---:|---:|
+| DroidRun / Mobilerun | not run on device | not run | not run | not run | not run |
+| UI-TARS / Mobile-Agent | not run on device | not run | not run | not run | not run |
+| Maestro / Appium | not run on device | not run | not run | not run | not run |
+
 ### Games and canvas UIs
 
 Game engines (Unity, Unreal, OpenGL/Skia, some Flutter/WebGL views) render to a single GPU surface, so Android's `AccessibilityService` may see only an empty container node. Approaches in this space:

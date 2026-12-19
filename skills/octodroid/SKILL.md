@@ -50,6 +50,8 @@ octodroid skills [list | show | delete] [--app <pkg>]  # versions, stats, >50% f
 octodroid export <skill|path> [--format maestro] [--out file]  # Maestro-style YAML
 octodroid goto "<A > B>" [--app <pkg>] [--dry-run]  # breadcrumb path-find through screen graph
 octodroid graph [--app <pkg>]       # inspect cached screen graph
+octodroid bench [--tasks file.json] [--format json|table|markdown] [--compare baseline.json] [--save report.json] [--agent-cmd <cmd>] [--list]
+                                    # fixed-task benchmark: LLM calls, tokens, steps, wallMs, success
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
 octodroid watch --list | --cancel [id]
 octodroid watch --rules [--enable id | --disable id]  # toggle built-in interruption dismissal
@@ -134,6 +136,11 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 - Use `replay` instead of re-reasoning the same flow: it makes no LLM calls, checks state fingerprints loosely by default (`--strict-state` for exact), auto-dismisses interruption dialogs, and rewrites selectors to the best visible locator. Its failure report is machine-readable: `status:"handoff"`, completed steps, failed step, and remaining steps.
 - Fallback is bounded and opt-in: `--fallback-cmd <cmd>` receives failure JSON on stdin and returns `{"steps":[...]}`. Limits are 1 call per failed step, 2 consecutive steps, and 5 per run; without recovery, replay stops and hands back progress. Successful recovery is saved as a new version (max 3 versions kept); skills failing >50% are flagged.
 - Use `goto "Settings > Wi-Fi"` after states/actions were recorded (`do --learn`, `learn --name-state`, `learn --bind`) to execute a cached screen-graph route; `--dry-run` previews it. `export --format maestro` converts a compiled flow to YAML (unsupported steps are comments).
+
+## Benchmarks
+
+- Use `octodroid bench --list` to inspect the fixed task suite, `--tasks custom.json` to supply your own tasks, and `--format table|markdown` for readable reports. Default deterministic execution reports 0 LLM calls/tokens and counts executed steps; `--agent-cmd <cmd>` measures an external LLM agent/planner receiving task JSON on stdin and returning `{success, llmCalls, promptTokens, completionTokens, steps}`.
+- Save a baseline with `--save before.json`, then run `--compare before.json --label after` to print before/after deltas per task and total. Do not claim device or competitor improvements without real measurements on the same fixed tasks.
 
 ## Recipes
 

@@ -1,4 +1,5 @@
 mod adb;
+mod bench;
 mod canvas;
 mod cli;
 mod compile;
