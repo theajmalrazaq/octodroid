@@ -649,6 +649,49 @@ fn format_num(n: f64) -> String {
     }
 }
 
+fn action_str<'a>(action: &'a Json, key: &str) -> &'a str {
+    action.get(key).and_then(Json::as_str).unwrap_or("")
+}
+
+fn action_num(action: &Json, key: &str) -> String {
+    action
+        .get(key)
+        .and_then(Json::as_f64)
+        .map(format_num)
+        .unwrap_or_else(|| "0".to_string())
+}
+
+/// Convert a bridge action JSON into the Octodroid step DSL for skill compilation.
+fn step_from_action(action: &Json) -> String {
+    let kind = action_str(action, "type");
+    match kind {
+        "click" | "long_click" | "wait_for" | "wait_gone" | "scroll_to" | "launch"
+        | "open_url" | "hitl" => format!("{kind}:{}", action_str(action, "selector")),
+        "fill" => format!(
+            "fill:{}={}",
+            action_str(action, "selector"),
+            action_str(action, "text")
+        ),
+        "scroll" => format!("scroll:{}", action_str(action, "direction")),
+        "tap" => format!("tap:{},{}", action_num(action, "x"), action_num(action, "y")),
+        "tap_pct" => format!(
+            "tap_pct:{},{}",
+            action_num(action, "xPct"),
+            action_num(action, "yPct")
+        ),
+        "drag" | "drag_pct" => {
+            let path = action_str(action, "path");
+            let ms = action
+                .get("durationMs")
+                .and_then(Json::as_u64)
+                .unwrap_or(300);
+            format!("{kind}:{path}@{ms}")
+        }
+        "back" | "home" | "recents" | "press_enter" | "hide_keyboard" | "dismiss" => kind.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn values_equal(a: &SVal, b: &SVal) -> bool {
     match (a, b) {
         (SVal::Null, SVal::Null) => true,
@@ -678,6 +721,11 @@ pub struct ActionRecord {
     pub tool: String,
     pub action: Json,
     pub result: Json,
+    /// Semantic Octodroid step DSL recorded from the observed node when the
+    /// action was indexed, used to compile a replayable skill after a task.
+    pub step: String,
+    /// Snapshot of the target node at action time (for building locators).
+    pub target: Option<Json>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -814,6 +862,17 @@ impl<'a> Runtime<'a> {
     }
 
     fn action(&mut self, tool: &str, action: Json) -> Result<bool, String> {
+        let step = step_from_action(&action);
+        self.action_with_step(tool, action, step, None)
+    }
+
+    fn action_with_step(
+        &mut self,
+        tool: &str,
+        action: Json,
+        step: String,
+        target: Option<Json>,
+    ) -> Result<bool, String> {
         if self.actions.len() >= self.max_actions {
             return Err(format!(
                 "Action limit reached ({}) for this code block",
@@ -844,6 +903,8 @@ impl<'a> Runtime<'a> {
             tool: tool.to_string(),
             action,
             result,
+            step,
+            target,
         });
         self.dirty = true;
         Ok(ok)
@@ -861,12 +922,45 @@ impl<'a> Runtime<'a> {
         }
         self.ensure_state()?;
         let info = self.state.as_ref().and_then(|st| {
-            st.nodes
-                .iter()
-                .find(|n| u64::from(n.id) == idx)
-                .map(|n| (n.id, n.cls.clone(), n.bounds.center_x(), n.bounds.center_y()))
+            let n = st.nodes.iter().find(|n| u64::from(n.id) == idx)?;
+            let res_count = if n.res_id.trim().is_empty() {
+                0
+            } else {
+                st.nodes
+                    .iter()
+                    .filter(|other| other.res_id == n.res_id)
+                    .count()
+            };
+            Some((
+                n.id,
+                n.cls.clone(),
+                n.res_id.clone(),
+                n.label.clone(),
+                n.desc.clone(),
+                n.clickable,
+                n.editable,
+                n.bounds.center_x(),
+                n.bounds.center_y(),
+                res_count,
+                st.screen_width,
+                st.screen_height,
+            ))
         });
-        let Some((id, cls, cx, cy)) = info else {
+        let Some((
+            id,
+            cls,
+            res_id,
+            label_raw,
+            desc_raw,
+            clickable,
+            editable,
+            cx,
+            cy,
+            res_count,
+            sw,
+            sh,
+        )) = info
+        else {
             self.logs.push(json!({
                 "action": tool,
                 "ok": false,
@@ -874,22 +968,75 @@ impl<'a> Runtime<'a> {
             }));
             return Ok(false);
         };
-        let action = if tool == "click" && matches!(cls.as_str(), "OCR" | "VisualBox" | "Template")
-        {
-            json!({ "type": "tap", "x": cx, "y": cy })
+        let canvas_node = matches!(cls.as_str(), "OCR" | "VisualBox" | "Template");
+        let label = {
+            let l = label_raw.trim();
+            if l.is_empty() {
+                desc_raw.trim().to_string()
+            } else {
+                l.to_string()
+            }
+        };
+        let safe_label = !label.is_empty()
+            && !label.contains(['|', '=', '\n', '\r'])
+            && label.chars().count() <= 80;
+        let safe_res = !res_id.trim().is_empty()
+            && !res_id.contains(['|', '=', '\n', '\r']);
+        let role = if editable {
+            "edit"
+        } else if clickable {
+            "btn"
+        } else {
+            "exact"
+        };
+        let selector = if safe_res && res_count == 1 {
+            format!("id:{}", res_id.trim())
+        } else if safe_label {
+            format!("{role}:{label}")
+        } else if safe_res {
+            format!("id:{}", res_id.trim())
+        } else {
+            format!("#{id}")
+        };
+        let (action, step) = if canvas_node && tool != "fill" {
+            (
+                json!({ "type": "tap", "x": cx, "y": cy }),
+                format!("tap:{cx},{cy}"),
+            )
         } else {
             match tool {
-                "click" => json!({ "type": "click", "selector": format!("#{id}") }),
-                "long_click" => json!({ "type": "long_click", "selector": format!("#{id}") }),
-                "fill" => json!({
-                    "type": "fill",
-                    "selector": format!("#{id}"),
-                    "text": text.unwrap_or("")
-                }),
+                "click" => (
+                    json!({ "type": "click", "selector": selector }),
+                    format!("click:{selector}"),
+                ),
+                "long_click" => (
+                    json!({ "type": "long_click", "selector": selector }),
+                    format!("long_click:{selector}"),
+                ),
+                "fill" => {
+                    let value = text.unwrap_or("");
+                    (
+                        json!({ "type": "fill", "selector": selector, "text": value }),
+                        format!("fill:{selector}={value}"),
+                    )
+                }
                 _ => return Err(format!("Unknown indexed action '{tool}'")),
             }
         };
-        self.action(tool, action)
+        let target = json!({
+            "index": id,
+            "resId": res_id,
+            "label": label_raw,
+            "desc": desc_raw,
+            "class": cls,
+            "clickable": clickable,
+            "editable": editable,
+            "x": cx,
+            "y": cy,
+            "screenWidth": sw,
+            "screenHeight": sh,
+        });
+        self.action_with_step(tool, action, step, Some(target))
     }
 
     fn call_builtin(&mut self, name: &str, args: Vec<SVal>) -> Result<SVal, String> {
@@ -1671,7 +1818,8 @@ mod tests {
         assert!(out.ok, "{:?}", out.error);
         assert_eq!(out.actions.len(), 1);
         assert_eq!(out.actions[0].action["type"], "click");
-        assert_eq!(out.actions[0].action["selector"], "#1");
+        assert_eq!(out.actions[0].action["selector"], "btn:Settings");
+        assert_eq!(out.actions[0].step, "click:btn:Settings");
         assert_eq!(out.completed, Some((true, "looped 1".into())));
         assert!(out.observations >= 1);
         assert!(out.logs.iter().any(|l| l.as_str().unwrap_or("") == "after=2 count=1"));
@@ -1772,7 +1920,7 @@ mod tests {
         assert_eq!(out.logs[0], json!("count=3 idx0=1 idx2=3"));
         // find prefers the non-editable result (index 2), not the editable box (index 1).
         assert_eq!(out.logs[1], json!("hit=2"));
-        assert_eq!(out.actions[0].action["selector"], "#2");
+        assert_eq!(out.actions[0].action["selector"], "btn:About emulated device");
     }
 
     #[test]
@@ -1791,7 +1939,7 @@ mod tests {
         let out = execute_code(&mut backend, &first, code, 10);
         assert!(out.ok, "{:?}", out.error);
         assert!(out.actions.len() == 1);
-        assert_eq!(out.actions[0].action["selector"], "#2");
+        assert_eq!(out.actions[0].action["selector"], "btn:Continue");
         assert_eq!(out.completed, Some((true, "done".into())));
         assert!(out.logs.iter().any(|l| l.as_str() == Some("bad rejected")));
     }

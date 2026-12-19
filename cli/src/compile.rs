@@ -36,6 +36,29 @@ fn default_source() -> String {
     "compile".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_failed_step_calls() -> u32 {
+    MAX_FALLBACK_CALLS_PER_FAILED_STEP as u32
+}
+
+fn default_max_consecutive_heals() -> u32 {
+    MAX_CONSECUTIVE_FALLBACKS as u32
+}
+
+fn default_max_run_heals() -> u32 {
+    MAX_FALLBACK_CALLS_PER_RUN as u32
+}
+
+fn default_assertion_timeout_ms() -> u64 {
+    5000
+}
+
+#[allow(dead_code)]
+pub const MAX_HEAL_HISTORY: usize = 50;
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,9 +97,150 @@ pub struct Locator {
     pub weight: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEnvironment {
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub locale: String,
+    #[serde(default)]
+    pub screen_class: String,
+    #[serde(default)]
+    pub orientation: String,
+    #[serde(default)]
+    pub density_bucket: String,
+    #[serde(default)]
+    pub android_major: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillOrigin {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_failed_step_calls")]
+    pub max_calls_per_failed_step: u32,
+    #[serde(default = "default_max_consecutive_heals")]
+    pub max_consecutive_steps: u32,
+    #[serde(default = "default_max_run_heals")]
+    pub max_calls_per_run: u32,
+    #[serde(default = "default_true")]
+    pub require_verified_pass_to_commit: bool,
+}
+
+impl Default for HealPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_calls_per_failed_step: default_max_failed_step_calls(),
+            max_consecutive_steps: default_max_consecutive_heals(),
+            max_calls_per_run: default_max_run_heals(),
+            require_verified_pass_to_commit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HealEvent {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default)]
+    pub from_version: Option<u32>,
+    #[serde(default)]
+    pub to_version: u32,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub failed_step_id: String,
+    #[serde(default)]
+    pub failed_attempt: Value,
+    #[serde(default)]
+    pub before: Value,
+    #[serde(default)]
+    pub after: Value,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub llm_calls: u32,
+    #[serde(default)]
+    pub tokens: u64,
+}
+
+#[allow(dead_code)]
+pub type FailedAttempt = HealEvent;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillAssertion {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target: Value,
+    #[serde(default)]
+    pub expected: Value,
+    #[serde(default = "default_true")]
+    pub critical: bool,
+    #[serde(default = "default_assertion_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for SkillAssertion {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            description: String::new(),
+            kind: String::new(),
+            target: Value::Null,
+            expected: Value::Null,
+            critical: true,
+            timeout_ms: default_assertion_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StepStat {
+    #[serde(default)]
+    pub runs: u64,
+    #[serde(default)]
+    pub passes: u64,
+    #[serde(default)]
+    pub heals: u64,
+    #[serde(default)]
+    pub flaky: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledStep {
+    #[serde(default)]
+    pub id: String,
     pub action: String,
     #[serde(default)]
     pub expect: Option<String>,
@@ -84,6 +248,12 @@ pub struct CompiledStep {
     pub fingerprint: Option<StateFingerprint>,
     #[serde(default)]
     pub locators: Vec<Locator>,
+    #[serde(default)]
+    pub target: Option<Value>,
+    #[serde(default)]
+    pub assertions: Vec<SkillAssertion>,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +264,8 @@ pub struct SkillVersion {
     #[serde(default = "default_source")]
     pub source: String,
     pub steps: Vec<CompiledStep>,
+    #[serde(default)]
+    pub assertions: Vec<SkillAssertion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -125,6 +297,20 @@ pub struct SkillFile {
     pub flagged: bool,
     #[serde(default)]
     pub flag_reason: String,
+    #[serde(default)]
+    pub environment: SkillEnvironment,
+    #[serde(default)]
+    pub task_text: String,
+    #[serde(default)]
+    pub origin: SkillOrigin,
+    #[serde(default)]
+    pub assertions: Vec<SkillAssertion>,
+    #[serde(default)]
+    pub heal_policy: HealPolicy,
+    #[serde(default)]
+    pub heal_history: Vec<HealEvent>,
+    #[serde(default)]
+    pub step_stats: BTreeMap<String, StepStat>,
 }
 
 impl SkillFile {
@@ -142,18 +328,73 @@ impl SkillFile {
     }
 
     pub fn add_version(&mut self, steps: Vec<CompiledStep>, source: &str, created_ms: u64) -> u32 {
+        self.add_version_with_assertions(steps, Vec::new(), source, created_ms)
+    }
+
+    pub fn add_version_with_assertions(
+        &mut self,
+        steps: Vec<CompiledStep>,
+        assertions: Vec<SkillAssertion>,
+        source: &str,
+        created_ms: u64,
+    ) -> u32 {
         let next = self.versions.iter().map(|v| v.version).max().unwrap_or(0) + 1;
         self.versions.push(SkillVersion {
             version: next,
             created_ms,
             source: source.to_string(),
             steps,
+            assertions,
         });
         if self.versions.len() > MAX_SKILL_VERSIONS {
             let drop_count = self.versions.len() - MAX_SKILL_VERSIONS;
             self.versions.drain(0..drop_count);
         }
         next
+    }
+
+    #[allow(dead_code)]
+    pub fn environment_key(&self) -> String {
+        let env = &self.environment;
+        let normalized_task = self
+            .task_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            env.package.trim(),
+            env.app_version.trim(),
+            env.locale.trim(),
+            env.screen_class.trim(),
+            env.orientation.trim(),
+            env.density_bucket.trim(),
+            env.android_major,
+            normalized_task
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn record_step_outcome(&mut self, step_id: &str, passed: bool, healed: bool) {
+        let stat = self.step_stats.entry(step_id.to_string()).or_default();
+        stat.runs = stat.runs.saturating_add(1);
+        if passed {
+            stat.passes = stat.passes.saturating_add(1);
+        }
+        if healed {
+            stat.heals = stat.heals.saturating_add(1);
+        }
+        stat.flaky = stat.passes > 0 && (stat.heals > 0 || stat.runs > stat.passes);
+    }
+
+    #[allow(dead_code)]
+    pub fn add_heal_event(&mut self, event: HealEvent) {
+        self.heal_history.push(event);
+        if self.heal_history.len() > MAX_HEAL_HISTORY {
+            let drop_count = self.heal_history.len() - MAX_HEAL_HISTORY;
+            self.heal_history.drain(0..drop_count);
+        }
     }
 
     pub fn record_outcome(&mut self, success: bool) {
@@ -183,15 +424,24 @@ impl SkillFile {
         json!({
             "name": self.name,
             "app": self.app,
+            "formatVersion": self.format_version,
+            "taskText": self.task_text,
+            "environment": self.environment,
+            "origin": self.origin,
             "activeVersion": active.map(|v| v.version),
             "activeSource": active.map(|v| v.source.clone()),
             "versions": self.versions.iter().map(|v| json!({
                 "version": v.version,
                 "source": v.source,
                 "stepCount": v.steps.len(),
+                "assertionCount": v.assertions.len(),
                 "createdMs": v.created_ms,
             })).collect::<Vec<_>>(),
             "paramCount": self.params.len(),
+            "assertionCount": self.assertions.len(),
+            "healPolicy": self.heal_policy,
+            "healHistoryCount": self.heal_history.len(),
+            "stepStats": self.step_stats,
             "stats": self.stats,
             "flagged": self.flagged,
             "flagReason": self.flag_reason,
@@ -672,10 +922,12 @@ pub fn compile_skill(
         let fingerprint = learned.map(fingerprint_from_learned);
         let locators = locators_for_action(&action, learned);
         steps.push(CompiledStep {
+            id: format!("step-{}", idx + 1),
             action,
             expect,
             fingerprint,
             locators,
+            ..Default::default()
         });
     }
     let mut params: Vec<ParamSlot> = Vec::new();
@@ -704,12 +956,23 @@ pub fn compile_skill(
     let mut skill = SkillFile {
         name: name.to_string(),
         app: app.trim().to_string(),
-        format_version: 1,
+        format_version: 2,
         params,
         versions: Vec::new(),
         stats: SkillStats::default(),
         flagged: false,
         flag_reason: String::new(),
+        environment: SkillEnvironment::default(),
+        task_text: String::new(),
+        origin: SkillOrigin {
+            kind: "compile".to_string(),
+            created_ms,
+            ..Default::default()
+        },
+        assertions: Vec::new(),
+        heal_policy: HealPolicy::default(),
+        heal_history: Vec::new(),
+        step_stats: BTreeMap::new(),
     };
     skill.add_version(steps, "compile", created_ms);
     Ok(skill)
@@ -882,14 +1145,17 @@ fn rewrite_action_with_locator(
 fn compile_recovery_steps(recovery: &[String]) -> Vec<CompiledStep> {
     recovery
         .iter()
-        .map(|raw| {
+        .enumerate()
+        .map(|(idx, raw)| {
             let trimmed = raw.trim().to_string();
             let locators = locators_for_action(&trimmed, None);
             CompiledStep {
+                id: format!("recovery-{}", idx + 1),
                 action: trimmed,
                 expect: None,
                 fingerprint: None,
                 locators,
+                ..Default::default()
             }
         })
         .collect()
@@ -2094,6 +2360,146 @@ pub fn cmd_export(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn skill_from_maestro_yaml(
+    yaml: &str,
+    name_override: Option<&str>,
+    app_override: Option<&str>,
+    source_file: &str,
+) -> Result<(SkillFile, Vec<String>), String> {
+    let flow = crate::maestro::import_maestro(yaml, name_override)?;
+    if flow.steps.is_empty() {
+        return Err("Maestro flow contains no supported steps".to_string());
+    }
+    let statements: Vec<String> = flow
+        .steps
+        .iter()
+        .map(|step| match &step.expect {
+            Some(expect) if !expect.trim().is_empty() => {
+                format!("{} expect {}", step.action, expect.trim())
+            }
+            _ => step.action.clone(),
+        })
+        .collect();
+    let param_defaults: Vec<(String, String)> = flow
+        .params
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let app = app_override
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(&flow.app)
+        .to_string();
+    let mut skill = compile_skill(
+        &flow.name,
+        &app,
+        &statements,
+        &param_defaults,
+        None,
+        None,
+        now_ms(),
+    )?;
+    skill.environment.package = app;
+    skill.origin = SkillOrigin {
+        kind: "maestro_import".to_string(),
+        task_id: String::new(),
+        source_file: source_file.to_string(),
+        created_ms: now_ms(),
+    };
+    Ok((skill, flow.warnings))
+}
+
+pub fn cmd_import(args: &[String]) -> Result<(), String> {
+    let mut format = "maestro".to_string();
+    let mut name_override: Option<String> = None;
+    let mut app: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut input: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                format = args
+                    .get(i)
+                    .ok_or_else(|| "--format requires maestro".to_string())?
+                    .to_lowercase();
+            }
+            "--name" => {
+                i += 1;
+                name_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--name requires a value".to_string())?
+                        .clone(),
+                );
+            }
+            "--app" => {
+                i += 1;
+                app = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--app requires a package".to_string())?
+                        .clone(),
+                );
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--out requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            "-h" | "--help" => {
+                println!("Usage: octodroid import <maestro.yaml> [--format maestro] [--name <skill>] [--app <pkg>] [--out <path>]");
+                return Ok(());
+            }
+            other if other.starts_with("--format=") => format = other[9..].to_lowercase(),
+            other if other.starts_with("--name=") => name_override = Some(other[7..].to_string()),
+            other if other.starts_with("--app=") => app = Some(other[6..].to_string()),
+            other if other.starts_with("--out=") => out_path = Some(other[6..].to_string()),
+            other if input.is_none() && !other.starts_with('-') => input = Some(other.to_string()),
+            other => return Err(format!("Unknown import argument: {other}")),
+        }
+        i += 1;
+    }
+    if format != "maestro" {
+        return Err(format!(
+            "Unsupported import format '{format}' (supported: maestro)"
+        ));
+    }
+    let input = input.ok_or_else(|| {
+        "Usage: octodroid import <maestro.yaml> [--format maestro] [--name <skill>] [--app <pkg>] [--out <path>]"
+            .to_string()
+    })?;
+    let yaml = fs::read_to_string(&input)
+        .map_err(|e| format!("Could not read '{input}': {e}"))?;
+    let (skill, warnings) =
+        skill_from_maestro_yaml(&yaml, name_override.as_deref(), app.as_deref(), &input)?;
+    let path = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| skill_path_for(&skill.name, Some(&skill.app)));
+    save_skill(&path, &skill)?;
+    let mut summary = skill.summary();
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("ok".to_string(), json!(true));
+        obj.insert("path".to_string(), json!(path.display().to_string()));
+        obj.insert("source".to_string(), json!(input));
+        obj.insert("warnings".to_string(), json!(warnings));
+        obj.insert(
+            "steps".to_string(),
+            serde_json::to_value(
+                skill
+                    .active_version(None)
+                    .map(|v| v.steps.clone())
+                    .unwrap_or_default(),
+            )
+            .unwrap_or(Value::Null),
+        );
+    }
+    println!("{summary}");
+    Ok(())
+}
+
 pub fn cmd_goto(args: &[String], device: Option<&str>) -> Result<(), String> {
     let mut query = String::new();
     let mut app = String::new();
@@ -2892,5 +3298,185 @@ mod tests {
         assert_eq!(summary["activeVersion"], 2);
         let _ = fs::remove_dir_all(&dir);
         let _ = env::remove_var("OCTODROID_SKILLS_DIR");
+    }
+
+    #[test]
+    fn loads_v1_skill_json_with_v2_defaults() {
+        let dir = env::temp_dir().join(format!(
+            "octodroid-skill-v1-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.json");
+        let legacy = json!({
+            "name": "legacy",
+            "app": "com.app",
+            "formatVersion": 1,
+            "params": [{"name": "email", "required": true}],
+            "versions": [{
+                "version": 1,
+                "createdMs": 100,
+                "source": "compile",
+                "steps": [{"action": "click:btn:Login"}]
+            }],
+            "stats": {"attempts": 1, "successes": 1, "failures": 0},
+            "flagged": false
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let skill = load_skill(&path).unwrap();
+        assert_eq!(skill.format_version, 1);
+        assert_eq!(skill.environment, SkillEnvironment::default());
+        assert_eq!(skill.task_text, "");
+        assert_eq!(skill.origin, SkillOrigin::default());
+        assert!(skill.assertions.is_empty());
+        assert_eq!(skill.heal_policy, HealPolicy::default());
+        assert!(skill.heal_policy.enabled);
+        assert_eq!(skill.heal_policy.max_calls_per_failed_step, 1);
+        assert_eq!(skill.heal_policy.max_consecutive_steps, 2);
+        assert_eq!(skill.heal_policy.max_calls_per_run, 5);
+        assert!(skill.heal_policy.require_verified_pass_to_commit);
+        assert!(skill.heal_history.is_empty());
+        assert!(skill.step_stats.is_empty());
+        let version = skill.active_version(None).unwrap();
+        assert!(version.assertions.is_empty());
+        let step = &version.steps[0];
+        assert_eq!(step.action, "click:btn:Login");
+        assert_eq!(step.id, "");
+        assert!(step.target.is_none());
+        assert!(step.assertions.is_empty());
+        assert!(!step.optional);
+        let summary = skill.summary();
+        assert_eq!(summary["formatVersion"], 1);
+        assert_eq!(summary["healHistoryCount"], 0);
+        assert_eq!(summary["assertionCount"], 0);
+        assert!(summary["healPolicy"].is_object());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_skill_emits_v2_metadata() {
+        let skill = compile_skill(
+            "login",
+            "com.app",
+            &["click:btn:Login".to_string()],
+            &[],
+            None,
+            None,
+            42,
+        )
+        .unwrap();
+        assert_eq!(skill.format_version, 2);
+        assert_eq!(skill.origin.kind, "compile");
+        assert_eq!(skill.origin.created_ms, 42);
+        assert_eq!(skill.environment, SkillEnvironment::default());
+        assert_eq!(skill.heal_policy, HealPolicy::default());
+        let step = &skill.active_version(None).unwrap().steps[0];
+        assert_eq!(step.id, "step-1");
+        let value = serde_json::to_value(&skill).unwrap();
+        assert_eq!(value["formatVersion"], 2);
+        assert!(value["healPolicy"]["enabled"].as_bool().unwrap());
+        assert!(value["healHistory"].is_array());
+        assert!(value["stepStats"].is_object());
+        assert_eq!(value["origin"]["kind"], "compile");
+    }
+
+    #[test]
+    fn heal_history_is_capped_and_step_stats_track_flaky() {
+        let mut skill =
+            compile_skill("heal", "com.app", &["back".to_string()], &[], None, None, 1).unwrap();
+        skill.record_step_outcome("step-1", true, false);
+        let stat = skill.step_stats.get("step-1").unwrap().clone();
+        assert_eq!((stat.runs, stat.passes, stat.heals), (1, 1, 0));
+        assert!(!stat.flaky);
+        skill.record_step_outcome("step-1", true, true);
+        let stat = skill.step_stats.get("step-1").unwrap().clone();
+        assert_eq!((stat.runs, stat.passes, stat.heals), (2, 2, 1));
+        assert!(stat.flaky, "healed step with passes is flaky");
+        skill.record_step_outcome("step-2", true, false);
+        assert!(!skill.step_stats.get("step-2").unwrap().flaky);
+        skill.record_step_outcome("step-2", false, false);
+        let stat2 = skill.step_stats.get("step-2").unwrap().clone();
+        assert_eq!((stat2.runs, stat2.passes), (2, 1));
+        assert!(stat2.flaky, "a failed run with a pass is flaky");
+
+        for i in 0..60u32 {
+            skill.add_heal_event(HealEvent {
+                id: format!("h{i}"),
+                at_ms: i as u64,
+                from_version: Some(1),
+                to_version: 2,
+                trigger: "step_failed".to_string(),
+                failed_step_id: "step-1".to_string(),
+                verified: true,
+                ..Default::default()
+            });
+        }
+        assert_eq!(skill.heal_history.len(), MAX_HEAL_HISTORY);
+        assert_eq!(skill.heal_history.first().unwrap().id, "h10");
+        assert_eq!(skill.heal_history.last().unwrap().id, "h59");
+        let summary = skill.summary();
+        assert_eq!(summary["healHistoryCount"], MAX_HEAL_HISTORY);
+        assert!(summary["stepStats"]["step-1"]["flaky"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn environment_key_is_stable_across_whitespace_and_case() {
+        let mut skill = compile_skill(
+            "env",
+            "com.app",
+            &["back".to_string()],
+            &[],
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        skill.environment = SkillEnvironment {
+            package: "com.app".to_string(),
+            app_version: "1.2.3".to_string(),
+            locale: "en-US".to_string(),
+            screen_class: "phone".to_string(),
+            orientation: "portrait".to_string(),
+            density_bucket: "xxhdpi".to_string(),
+            android_major: 14,
+        };
+        skill.task_text = "  Open   Settings\nWi-Fi ".to_string();
+        let key1 = skill.environment_key();
+        assert_eq!(
+            key1,
+            "com.app|1.2.3|en-US|phone|portrait|xxhdpi|14|open settings wi-fi"
+        );
+        skill.task_text = "open settings wi-fi".to_string();
+        assert_eq!(skill.environment_key(), key1);
+        skill.environment.orientation = "landscape".to_string();
+        assert_ne!(skill.environment_key(), key1);
+    }
+
+    #[test]
+    fn imports_maestro_yaml_into_v2_skill() {
+        let yaml = r#"
+appId: com.example.shop
+name: checkout flow
+---
+- launchApp
+- tapOn:
+    id: "com.example.shop:id/email"
+- inputText: "me@example.com"
+- assertVisible: "Checkout"
+- back
+"#;
+        let (skill, warnings) =
+            skill_from_maestro_yaml(yaml, None, None, "checkout.yaml").unwrap();
+        assert!(warnings.is_empty() || warnings.iter().all(|w| !w.is_empty()));
+        assert_eq!(skill.format_version, 2);
+        assert_eq!(skill.app, "com.example.shop");
+        assert_eq!(skill.origin.kind, "maestro_import");
+        assert_eq!(skill.origin.source_file, "checkout.yaml");
+        let steps = &skill.active_version(None).unwrap().steps;
+        assert_eq!(steps[0].action, "launch:com.example.shop");
+        assert_eq!(steps[1].action, "fill:id:com.example.shop:id/email=me@example.com");
+        assert!(steps[2].action.starts_with("wait_for:"));
+        assert_eq!(steps[3].action, "back");
     }
 }

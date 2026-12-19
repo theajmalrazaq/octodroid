@@ -10,7 +10,7 @@ description: Control a real Android phone with the Octodroid Rust CLI (octodroid
 ## Operating rules
 
 1. **Go straight to the CLI.** Do not read Octodroid source, ping the phone, start ADB, or probe transport first. Run `octodroid status` once if you are unsure whether pairing works. If it reports missing pairing, auth failure, or phone offline, ask the user to open the Octodroid app, press **Start**, and run the copied `octodroid pair <URL> <TOKEN>` command.
-2. **Choose the driver.** For open-ended tasks or unfamiliar/OEM UIs use the LLM Code Mode loop: `octodroid task "<goal>"` (each model turn runs an OctoScript program with `ui()`, `find()`, `click(index)`, `fill(index,text)`, loops, conditionals and `complete()`; tasks/trajectories in `octodroid tasks`). For known/repeatable flows use guarded scripts `octodroid do ...`. Agent hosts should call this CLI directly.
+2. **Choose the driver.** For open-ended tasks or unfamiliar/OEM UIs use the LLM Code Mode loop: `octodroid task "<goal>"` (each model turn runs an OctoScript program with `ui()`, `find()`, `click(index)`, `fill(index,text)`, loops, conditionals and `complete()`; successful runs are compiled to replay skills and later identical tasks run replay-first with 0 LLM calls; tasks/trajectories in `octodroid tasks`). For known/repeatable flows use guarded scripts `octodroid do ...`. Agent hosts should call this CLI directly.
 3. **Observe with `dump` or `ui`.** `octodroid dump` prints the compact current viewport tree; `octodroid ui` prints the annotated tree with center and normalized 0-1000 coordinates; `octodroid ui --json` adds exact bounds and is best for programmatic inspection. Do not call `screenshot` unless the screen is visual/canvas-based or the accessibility tree is empty.
 4. **Act in batches with `do` for scripted flows.** Prefer `octodroid do --compact "<step1>" "<step2>" ...` with 2–5 obvious steps per call. Add `--fast` for keypads, forms, and deterministic sequences (skips intermediate diffs/settles; the last step is still diffed). Read `diffText` from the response instead of making extra `dump` calls. Add `--verbose` only while debugging.
 5. **Use exact selectors from the tree.** Use `#<node-id>` from the latest `ui`/`dump`, `id:<resource-id>` / `#<resource-id>`, `btn:<text>`, `edit:<text>`, or `exact:<text>`. If a label is ambiguous or the screen is unfamiliar, use `octodroid task` to let the model pick the index instead of guessing a selector.
@@ -47,6 +47,8 @@ octodroid compile <name> [--app <pkg>] [--observe] [--param k=v]... -- <step>...
 octodroid replay <skill|path> [--app <pkg>] [--param k=v]... [--fallback-cmd <cmd>]  # no-LLM replay
 octodroid skills [list | show | delete] [--app <pkg>]  # versions, stats, >50% failure flag
 octodroid export <skill|path> [--format maestro] [--out file]  # Maestro-style YAML
+octodroid import <flow.yaml> [--name <skill>] [--app <pkg>] [--out file]  # Maestro YAML -> skill
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--no-heal] [--fallback-cmd <cmd>]  # skill replay QA + assertions
 octodroid goto "<A > B>" [--app <pkg>] [--dry-run]  # breadcrumb path-find through screen graph
 octodroid graph [--app <pkg>]       # inspect cached screen graph
 octodroid bench [--tasks file.json] [--format json|table|markdown] [--compare baseline.json] [--save report.json] [--agent-cmd <cmd>] [--list]

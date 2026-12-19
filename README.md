@@ -29,7 +29,7 @@ Octodroid focuses on a narrow, agent-friendly toolchain:
 - **Native Rust CLI (`octodroid`)** for Linux and macOS — no Python runtime, Node server, or MCP schema bloat.
 - **On-device Android app** using `AccessibilityService` — reads the accessibility hierarchy and dispatches taps, text input, scrolling, and gestures directly on the phone.
 - **Batched, guarded step scripts** — send multi-step flows (`launch`, `click`, `fill`, `wait_for`, `capture`, postconditions) in a single CLI call instead of one model round trip per tap.
-- **LLM-driven Code Mode agent loop (`octodroid task`)** — each model turn emits a small OctoScript program (loops, conditionals, observations and device calls such as `ui()`, `find()`, `click(index)`, `fill(index,text)`, `wait_for_text()`, `complete()`) so many steps execute per LLM call with no fuzzy selector guessing. Tasks and trajectories persist under `~/.octodroid_tasks` and are managed with `octodroid tasks`; agents call the CLI directly.
+- **LLM-driven Code Mode agent loop (`octodroid task`)** — each model turn emits a small OctoScript program (loops, conditionals, observations and device calls such as `ui()`, `find()`, `click(index)`, `fill(index,text)`, `wait_for_text()`, `complete()`) so many steps execute per LLM call with no fuzzy selector guessing. Successful runs are compiled into versioned replay skills; the next matching task replays with **0 LLM calls** and falls back to the agent only if replay fails. Tasks and trajectories persist under `~/.octodroid_tasks` and are managed with `octodroid tasks`; agents call the CLI directly.
 - **Works with physical phones, emulators, or hosted Android instances** over Wi-Fi, USB port forwarding, or an optional public HTTPS tunnel.
 - **Multi-device & QA ready** — named device profiles (`--device <name>`), a QA suite runner (`octodroid test`) with assertions, JUnit XML / HTML reports, and failure screenshots.
 - **Security controls** — per-device pairing tokens, constant-time auth on every bridge route, app allowlists (global + per-token), rate limits, an audit log, and an on-phone **Deny / Allow** safety confirmation for payment, send/publish, and install actions.
@@ -82,7 +82,7 @@ Octodroid's automation layer has **no per-action or per-minute fee**. Your real 
 
 ### QA and multi-device
 
-Octodroid includes named multi-device profiles (`--device`), parallel suite execution (`octodroid test --all-devices`), UI assertions (`assert_visible`, `assert_gone`, `assert_text`), JUnit XML / HTML reports, and failure screenshots, plus optional `octodroid adb` commands for APK installation, runtime permission grants, and app data resets (`pm clear`).
+Octodroid includes named multi-device profiles (`--device`), parallel suite execution (`octodroid test --all-devices`), UI assertions (`assert_visible`, `assert_gone`, `assert_text`), JUnit XML / HTML reports, and failure screenshots, plus optional `octodroid adb` commands for APK installation, runtime permission grants, and app data resets (`pm clear`). QA cases can replay compiled skills with **0 LLM calls** and assertions; `--fallback-cmd` adds bounded step-level recovery on replay failure (saved as new skill versions and reported as `healed`), while `--no-heal` runs strictly. Maestro-style YAML can be exported and imported (`octodroid import`) into the same skill format.
 
 ### Determinism and privacy
 

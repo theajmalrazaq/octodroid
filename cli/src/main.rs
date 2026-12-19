@@ -11,6 +11,8 @@ mod graph;
 mod http;
 mod interrupt;
 mod learn;
+#[allow(dead_code)]
+mod maestro;
 mod ocr;
 mod output;
 mod plan;

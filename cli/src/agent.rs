@@ -5,12 +5,15 @@
 // It deliberately does not rely on fuzzy selectors or spatial heuristics; exact
 // node indices come from the latest observation.
 use crate::codemode;
+use crate::compile;
 use crate::devices;
+use crate::plan;
 use crate::http::{http_request, http_request_raw};
 use crate::ui::{self, ScreenState, UiNode};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static TASK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_MAX_STEPS: u32 = 50;
-pub const DEFAULT_OBSERVATION_NODE_CAP: usize = 80;
+pub const DEFAULT_OBSERVATION_NODE_CAP: usize = 60;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +82,8 @@ pub struct TaskRecord {
     pub steps: u32,
     #[serde(default)]
     pub actions: u32,
+    #[serde(default)]
+    pub skill: String,
     #[serde(default)]
     pub usage: TaskUsage,
     #[serde(default)]
@@ -211,6 +216,7 @@ pub fn create_task_record(
         error: None,
         steps: 0,
         actions: 0,
+        skill: String::new(),
         usage: TaskUsage::default(),
         created_at_ms: now_ms(),
         started_at_ms: None,
@@ -239,6 +245,7 @@ pub fn task_status_json(task: &TaskRecord) -> Value {
         "error": task.error,
         "steps": task.steps,
         "actions": task.actions,
+        "skill": task.skill,
         "usage": task.usage,
         "createdAtMs": task.created_at_ms,
         "startedAtMs": task.started_at_ms,
@@ -603,18 +610,16 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
             format!(" id={}", node.res_id)
         };
         out.push_str(&format!(
-            "[{}] {} \"{}\"{}{} center=({},{})\n",
+            "[{}] {} \"{}\"{}{}\n",
             node.id,
             node.short_class(),
-            one_line(&label, 80).replace('"', "'"),
+            one_line(&label, 70).replace('"', "'"),
             res,
             if flags.is_empty() {
                 String::new()
             } else {
                 format!(" [{}]", flags.join(","))
-            },
-            node.bounds.center_x(),
-            node.bounds.center_y()
+            }
         ));
         shown += 1;
     }
@@ -949,13 +954,54 @@ Rules:\n\
 - Each run_code block allows a bounded number of device actions and observations; keep programs focused. A fresh UI observation is also sent at the start of every turn.\n\
 - Keep log() output concise (short summaries/results), never dump every UI node unless strictly needed.";
 
-fn build_goal_message(task: &str) -> Value {
+fn build_goal_message(task: &str, context: Option<&str>) -> Value {
+    let mut content = format!(
+        "Task goal:\n{task}\n\nWork step by step using the tools. When finished, call complete(success, message)."
+    );
+    if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
+        content.push_str("\n\nPrevious attempt context:\n");
+        content.push_str(ctx);
+    }
     json!({
         "role": "user",
-        "content": format!(
-            "Task goal:\n{task}\n\nWork step by step using the tools. When finished, call complete(success, message)."
-        )
+        "content": content
     })
+}
+
+fn is_observation_message(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match msg.get("content") {
+        Some(Value::String(s)) => s.starts_with("Step ") && s.contains("UI state:"),
+        Some(Value::Array(parts)) => parts.iter().any(|p| {
+            p.get("text")
+                .and_then(Value::as_str)
+                .map(|s| s.starts_with("Step ") && s.contains("UI state:"))
+                .unwrap_or(false)
+        }),
+        _ => false,
+    }
+}
+
+/// Keep the full task goal plus only the most recent UI observations/tool
+/// exchanges so prompt tokens don't grow linearly with task length.
+fn prune_agent_messages(messages: &mut Vec<Value>, keep_observations: usize) {
+    let obs_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| is_observation_message(m))
+        .map(|(i, _)| i)
+        .collect();
+    if obs_indices.len() <= keep_observations || messages.len() < 2 {
+        return;
+    }
+    let start = obs_indices[obs_indices.len() - keep_observations];
+    let mut pruned = Vec::with_capacity(messages.len() - start + 2);
+    pruned.push(messages[0].clone());
+    pruned.push(messages[1].clone());
+    pruned.extend(messages[start..].iter().cloned());
+    *messages = pruned;
 }
 
 fn observation_message(step: u32, text: &str, vision_image: Option<String>) -> Value {
@@ -1020,6 +1066,16 @@ pub fn run_agent(
     llm: &mut dyn LlmClient,
     store_dir: Option<&Path>,
 ) {
+    run_agent_with_context(task, backend, llm, store_dir, None);
+}
+
+pub fn run_agent_with_context(
+    task: &mut TaskRecord,
+    backend: &mut dyn AgentBackend,
+    llm: &mut dyn LlmClient,
+    store_dir: Option<&Path>,
+    context: Option<&str>,
+) {
     task.status = "running".to_string();
     task.started_at_ms = Some(now_ms());
     task.succeeded = None;
@@ -1029,7 +1085,6 @@ pub fn run_agent(
     task.actions = 0;
     task.usage = TaskUsage::default();
     task.finished_at_ms = None;
-    task.events.clear();
     push_event(
         task,
         "task_started",
@@ -1048,7 +1103,7 @@ pub fn run_agent(
     let tools = tool_definitions();
     let mut messages = vec![
         json!({ "role": "system", "content": SYSTEM_PROMPT }),
-        build_goal_message(&task.task),
+        build_goal_message(&task.task, context),
     ];
 
     loop {
@@ -1098,6 +1153,8 @@ pub fn run_agent(
                 "packageName": state.package_name,
                 "nodeCount": state.nodes.len(),
                 "truncated": state.truncated_count,
+                "screenWidth": state.screen_width,
+                "screenHeight": state.screen_height,
                 "formatted": observation,
             }),
         );
@@ -1121,6 +1178,7 @@ pub fn run_agent(
             push_event(task, "screenshot_failed", json!({ "error": e }));
         }
         messages.push(observation_message(task.steps + 1, &observation, vision_image));
+        prune_agent_messages(&mut messages, 2);
 
         let body = json!({
             "model": task.model,
@@ -1232,6 +1290,8 @@ pub fn run_agent(
                         "step": task.steps,
                         "tool": rec.tool,
                         "action": rec.action,
+                        "dsl": rec.step,
+                        "target": rec.target,
                         "result": rec.result,
                     }),
                 );
@@ -1400,10 +1460,301 @@ pub fn run_agent(
 }
 
 // ---------------------------------------------------------------------------
+// Agent ↔ skill compilation + replay-first
+// ---------------------------------------------------------------------------
+
+fn normalize_task_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn fnv1a_hex(raw: &str) -> String {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in raw.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{hash:08x}")
+}
+
+pub(crate) fn task_skill_name(goal: &str) -> String {
+    let normalized = normalize_task_text(goal);
+    let slug: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
+        .collect();
+    let slug = if slug.is_empty() {
+        "goal".to_string()
+    } else {
+        slug
+    };
+    format!("task-{}-{}", slug, &fnv1a_hex(&normalized)[..8])
+}
+
+fn skill_path_in(dir: &Path, name: &str, app: &str) -> PathBuf {
+    let name_part = compile::sanitize_filename(name);
+    let app = app.trim();
+    if app.is_empty() {
+        dir.join(format!("{name_part}.json"))
+    } else {
+        dir.join(format!(
+            "{}__{}.json",
+            compile::sanitize_filename(app),
+            name_part
+        ))
+    }
+}
+
+/// Find a saved skill matching the normalized task text (or deterministic name).
+pub(crate) fn find_skill_for_task_in(
+    goal: &str,
+    dir: &Path,
+) -> Option<(PathBuf, compile::SkillFile)> {
+    let normalized = normalize_task_text(goal);
+    let expected_name = task_skill_name(goal);
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(PathBuf, compile::SkillFile, u64)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(skill) = compile::load_skill(&path) else {
+            continue;
+        };
+        let text_match = !skill.task_text.trim().is_empty()
+            && normalize_task_text(&skill.task_text) == normalized;
+        if !text_match && skill.name != expected_name {
+            continue;
+        }
+        let newest = skill
+            .versions
+            .last()
+            .map(|v| v.created_ms)
+            .unwrap_or(skill.origin.created_ms);
+        if best
+            .as_ref()
+            .map(|(_, _, ts)| newest >= *ts)
+            .unwrap_or(true)
+        {
+            best = Some((path, skill, newest));
+        }
+    }
+    best.map(|(p, s, _)| (p, s))
+}
+
+fn add_step_locator(
+    step: &mut compile::CompiledStep,
+    kind: &str,
+    value: String,
+    weight: u32,
+) {
+    let value = value.trim().to_string();
+    if value.is_empty()
+        || step
+            .locators
+            .iter()
+            .any(|l| l.value.eq_ignore_ascii_case(&value))
+    {
+        return;
+    }
+    step.locators.push(compile::Locator {
+        kind: kind.to_string(),
+        value,
+        weight,
+    });
+}
+
+/// Compile a successful task trajectory into a replayable v2 skill.
+/// The last 3 versions are kept, and a skill is keyed by environment + task text.
+pub(crate) fn compile_skill_from_task_in(
+    task: &TaskRecord,
+    dir: &Path,
+) -> Result<Option<(String, PathBuf, u32)>, String> {
+    let mut actions: Vec<(String, Option<Value>)> = Vec::new();
+    for event in &task.events {
+        if event.kind != "code_action" {
+            continue;
+        }
+        let ok = event
+            .data
+            .get("result")
+            .and_then(|r| r.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !ok {
+            continue;
+        }
+        let Some(dsl) = event.data.get("dsl").and_then(Value::as_str) else {
+            continue;
+        };
+        let dsl = dsl.trim();
+        if dsl.is_empty() || plan::parse_statements(&[dsl.to_string()]).is_err() {
+            continue;
+        }
+        actions.push((
+            dsl.to_string(),
+            event.data.get("target").cloned(),
+        ));
+    }
+    if actions.is_empty() {
+        return Ok(None);
+    }
+
+    let mut package_counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut dims: Option<(u32, u32)> = None;
+    for event in &task.events {
+        if event.kind != "observation" {
+            continue;
+        }
+        if let Some(pkg) = event.data.get("packageName").and_then(Value::as_str) {
+            let pkg = pkg.trim();
+            if !pkg.is_empty() && pkg != "com.octodroid.mobile" {
+                *package_counts.entry(pkg.to_string()).or_default() += 1;
+            }
+        }
+        if let (Some(w), Some(h)) = (
+            event.data.get("screenWidth").and_then(Value::as_u64),
+            event.data.get("screenHeight").and_then(Value::as_u64),
+        ) {
+            if w > 0 && h > 0 {
+                dims = Some((w as u32, h as u32));
+            }
+        }
+    }
+    let app = package_counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(pkg, _)| pkg)
+        .unwrap_or_default();
+    let (screen_class, orientation) = match dims {
+        Some((w, h)) => {
+            let min_dim = w.min(h);
+            let class = if min_dim <= 720 {
+                "compact"
+            } else if min_dim <= 1080 {
+                "regular"
+            } else {
+                "large"
+            };
+            let orient = if w > h { "landscape" } else { "portrait" };
+            (class.to_string(), orient.to_string())
+        }
+        None => (String::new(), String::new()),
+    };
+
+    let name = task_skill_name(&task.task);
+    let statements: Vec<String> = actions.iter().map(|(dsl, _)| dsl.clone()).collect();
+    let now = compile::now_ms();
+    let mut compiled = compile::compile_skill(&name, &app, &statements, &[], None, None, now)?;
+    if let Some(version) = compiled.versions.last_mut() {
+        for (idx, (_, target)) in actions.iter().enumerate() {
+            let Some(step) = version.steps.get_mut(idx) else {
+                continue;
+            };
+            if step.id.is_empty() {
+                step.id = format!("s{}", idx + 1);
+            }
+            let Some(target) = target else {
+                continue;
+            };
+            step.target = Some(target.clone());
+            let res_id = target
+                .get("resId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !res_id.is_empty() && !res_id.contains(['|', '=', '\n', '\r']) {
+                add_step_locator(&mut *step, "res_id", format!("id:{res_id}"), 100);
+            }
+            let raw_label = target
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let raw_desc = target
+                .get("desc")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let label = if raw_label.is_empty() {
+                raw_desc
+            } else {
+                raw_label
+            };
+            if !label.is_empty() && !label.contains(['|', '=', '\n', '\r']) {
+                let editable = target
+                    .get("editable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let clickable = target
+                    .get("clickable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let role = if editable {
+                    "edit"
+                } else if clickable {
+                    "btn"
+                } else {
+                    "exact"
+                };
+                add_step_locator(&mut *step, "text", format!("{role}:{label}"), 60);
+            }
+            if let Some(index) = target.get("index").and_then(Value::as_u64) {
+                add_step_locator(&mut *step, "index", format!("#{index}"), 10);
+            }
+            step.locators.sort_by(|a, b| {
+                b.weight
+                    .cmp(&a.weight)
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.value.cmp(&b.value))
+            });
+        }
+    }
+    compiled.environment = compile::SkillEnvironment {
+        package: app.clone(),
+        app_version: String::new(),
+        locale: String::new(),
+        screen_class,
+        orientation,
+        density_bucket: String::new(),
+        android_major: 0,
+    };
+    compiled.task_text = task.task.clone();
+    compiled.origin = compile::SkillOrigin {
+        kind: "agent".to_string(),
+        task_id: task.id.clone(),
+        source_file: String::new(),
+        created_ms: now,
+    };
+
+    let path = skill_path_in(dir, &name, &app);
+    let version = if path.is_file() {
+        let mut existing = compile::load_skill(&path)?;
+        let active = compiled.active_version(None)?;
+        let steps = active.steps.clone();
+        let assertions = active.assertions.clone();
+        existing.task_text = compiled.task_text.clone();
+        existing.environment = compiled.environment.clone();
+        existing.origin = compiled.origin.clone();
+        let version = existing.add_version_with_assertions(steps, assertions, "agent", now);
+        compile::save_skill(&path, &existing)?;
+        version
+    } else {
+        compile::save_skill(&path, &compiled)?;
+        compiled.active_version(None)?.version
+    };
+    Ok(Some((name, path, version)))
+}
+
+// ---------------------------------------------------------------------------
 // CLI commands
 // ---------------------------------------------------------------------------
 
-const TASK_USAGE: &str = "Usage: octodroid task [--model <name>] [--llm-url <url>] [--max-steps N] [--vision] <goal...>";
+const TASK_USAGE: &str = "Usage: octodroid task [--model <name>] [--llm-url <url>] [--max-steps N] [--vision] [--no-replay] [--replay-only] [--no-compile] <goal...>";
 const TASKS_USAGE: &str = "Usage: octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]";
 
 pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), String> {
@@ -1411,6 +1762,9 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
     let mut url_override: Option<String> = None;
     let mut max_steps = DEFAULT_MAX_STEPS;
     let mut vision = false;
+    let mut no_replay = false;
+    let mut replay_only = false;
+    let mut no_compile = false;
     let mut goal_parts: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1441,6 +1795,9 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
                     .clamp(1, 200);
             }
             "--vision" => vision = true,
+            "--no-replay" => no_replay = true,
+            "--replay-only" => replay_only = true,
+            "--no-compile" => no_compile = true,
             "-h" | "--help" => {
                 println!("{TASK_USAGE}");
                 return Ok(());
@@ -1457,25 +1814,186 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
         return Err(TASK_USAGE.to_string());
     }
     let dev = devices::resolve_device(device_override)?;
-    let llm_cfg = LlmConfig::from_env(model_override.as_deref(), url_override.as_deref())?;
     let dir = tasks_dir();
+    let skills_dir = compile::skills_dir();
+    let initial_model = model_override
+        .clone()
+        .or_else(|| env::var("OCTODROID_LLM_MODEL").ok())
+        .or_else(|| env::var("OPENAI_MODEL").ok())
+        .unwrap_or_else(|| "gpt-4o-mini".to_string());
     let mut task = create_task_record(
-        goal,
+        goal.clone(),
         dev.name.clone(),
-        llm_cfg.model.clone(),
+        initial_model,
         vision,
         max_steps,
     );
-    let id = task.id.clone();
     save_task_at(&dir, &task)?;
+
+    let mut replay_context: Option<String> = None;
+    if !no_replay {
+        if let Some((path, mut skill)) = find_skill_for_task_in(&goal, &skills_dir) {
+            let skill_name = skill.name.clone();
+            task.status = "running".to_string();
+            task.started_at_ms = Some(now_ms());
+            push_event(
+                &mut task,
+                "replay_started",
+                json!({ "skill": skill_name, "path": path.display().to_string() }),
+            );
+            let _ = save_task_at(&dir, &task);
+            let mut plan_backend = plan::LiveBackend::new(&dev.url, &dev.token, false);
+            let mut fallback = compile::NoFallback;
+            let report_res = compile::replay_with_backend(
+                &mut plan_backend,
+                &mut skill,
+                &compile::ReplayOptions::default(),
+                &mut fallback,
+                compile::now_ms(),
+            );
+            let _ = compile::save_skill(&path, &skill);
+            let (replay_ok, replay_report, replay_reason) = match report_res {
+                Ok(report) => {
+                    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    let reason = report
+                        .get("handoffReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("replay did not complete")
+                        .to_string();
+                    push_event(
+                        &mut task,
+                        "replay_result",
+                        json!({
+                            "skill": skill_name,
+                            "path": path.display().to_string(),
+                            "report": report,
+                        }),
+                    );
+                    (ok, report, reason)
+                }
+                Err(e) => {
+                    push_event(
+                        &mut task,
+                        "replay_error",
+                        json!({ "skill": skill_name, "error": e }),
+                    );
+                    (false, Value::Null, e)
+                }
+            };
+            if replay_ok {
+                let completed = replay_report
+                    .get("completedCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                task.status = "completed".to_string();
+                task.succeeded = Some(true);
+                task.steps = 0;
+                task.actions = completed;
+                task.skill = skill_name.clone();
+                let done_message = format!("Replayed skill '{skill_name}' with 0 LLM calls");
+                task.message = done_message.clone();
+                task.error = None;
+                task.finished_at_ms = Some(now_ms());
+                push_event(
+                    &mut task,
+                    "complete",
+                    json!({
+                        "success": true,
+                        "message": done_message,
+                        "replayed": true,
+                        "skill": skill_name,
+                    }),
+                );
+                let _ = save_task_at(&dir, &task);
+                println!(
+                    "{}",
+                    serde_json::to_string(&task_summary_json(&task))
+                        .map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            if replay_only {
+                let msg = format!("Replay failed: {replay_reason}");
+                mark_failed(&mut task, msg);
+                task.finished_at_ms = Some(now_ms());
+                let _ = save_task_at(&dir, &task);
+                println!(
+                    "{}",
+                    serde_json::to_string(&task_summary_json(&task))
+                        .map_err(|e| e.to_string())?
+                );
+                return Err(task.error.clone().unwrap_or(replay_reason));
+            }
+            replay_context = Some(format!(
+                "Replay of saved skill '{skill_name}' failed: {replay_reason}. Continue from the current screen and finish the original goal."
+            ));
+        } else if replay_only {
+            let msg = "No saved skill matches this task".to_string();
+            mark_failed(&mut task, msg.clone());
+            task.finished_at_ms = Some(now_ms());
+            let _ = save_task_at(&dir, &task);
+            println!(
+                "{}",
+                serde_json::to_string(&task_summary_json(&task))
+                    .map_err(|e| e.to_string())?
+            );
+            return Err(msg);
+        }
+    }
+
+    let llm_cfg = match LlmConfig::from_env(model_override.as_deref(), url_override.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            mark_failed(&mut task, e.clone());
+            task.finished_at_ms = Some(now_ms());
+            let _ = save_task_at(&dir, &task);
+            println!(
+                "{}",
+                serde_json::to_string(&task_summary_json(&task))
+                    .map_err(|e| e.to_string())?
+            );
+            return Err(e);
+        }
+    };
+    task.model = llm_cfg.model.clone();
     let mut backend = LiveBackend {
         url: dev.url,
         token: dev.token,
     };
     let mut llm = OpenAiLlm::new(llm_cfg);
-    run_agent(&mut task, &mut backend, &mut llm, Some(&dir));
+    if let Some(context) = replay_context.as_deref() {
+        run_agent_with_context(
+            &mut task,
+            &mut backend,
+            &mut llm,
+            Some(&dir),
+            Some(context),
+        );
+    } else {
+        run_agent(&mut task, &mut backend, &mut llm, Some(&dir));
+    }
     let _ = save_task_at(&dir, &task);
-    let _ = id;
+    if task.status == "completed" && task.succeeded == Some(true) && !no_compile {
+        match compile_skill_from_task_in(&task, &skills_dir) {
+            Ok(Some((name, path, version))) => {
+                task.skill = name.clone();
+                push_event(
+                    &mut task,
+                    "skill_compiled",
+                    json!({
+                        "skill": name,
+                        "path": path.display().to_string(),
+                        "version": version,
+                    }),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                push_event(&mut task, "skill_compile_failed", json!({ "error": e }));
+            }
+        }
+        let _ = save_task_at(&dir, &task);
+    }
     println!(
         "{}",
         serde_json::to_string(&task_summary_json(&task)).map_err(|e| e.to_string())?
@@ -1830,9 +2348,9 @@ mod tests {
         assert_eq!(task.usage.total_tokens, 150);
         assert_eq!(backend.actions.len(), 2);
         assert_eq!(backend.actions[0]["type"], "click");
-        assert_eq!(backend.actions[0]["selector"], "#2");
+        assert_eq!(backend.actions[0]["selector"], "btn:Search settings");
         assert_eq!(backend.actions[1]["type"], "fill");
-        assert_eq!(backend.actions[1]["selector"], "#2");
+        assert_eq!(backend.actions[1]["selector"], "edit:Password");
         assert_eq!(backend.actions[1]["text"], "secret");
         assert!(task.events.iter().any(|e| e.kind == "code_result"));
         assert_eq!(
@@ -1854,6 +2372,24 @@ mod tests {
             .unwrap()
             .iter()
             .any(|t| t["function"]["name"] == "click"));
+
+        // A successful Code Mode run compiles into a replayable skill.
+        let skill_dir = env::temp_dir().join(format!("octodroid_code_skill_{}", task.id));
+        let _ = fs::remove_dir_all(&skill_dir);
+        let (name, path, version) = compile_skill_from_task_in(&task, &skill_dir)
+            .unwrap()
+            .expect("compiled skill");
+        assert_eq!(version, 1);
+        assert!(name.starts_with("task-"));
+        let skill = compile::load_skill(&path).unwrap();
+        assert_eq!(skill.origin.kind, "agent");
+        assert_eq!(skill.task_text, task.task);
+        assert_eq!(skill.active_version(None).unwrap().steps.len(), 2);
+        assert!(skill.active_version(None).unwrap().steps[0]
+            .locators
+            .iter()
+            .any(|l| l.kind == "text" && l.value == "btn:Search settings"));
+        let _ = fs::remove_dir_all(&skill_dir);
     }
 
     #[test]
@@ -2069,6 +2605,143 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /v1/chat/completions "));
         assert!(request.to_lowercase().contains("authorization: bearer test-key"));
+    }
+
+    #[test]
+    fn compiles_successful_task_into_replayable_v2_skill_and_finds_it() {
+        let mut task = create_task_record(
+            "Open Settings and search for About phone".into(),
+            "emu".into(),
+            "mock".into(),
+            false,
+            5,
+        );
+        task.status = "completed".into();
+        task.succeeded = Some(true);
+        task.started_at_ms = Some(1);
+        task.finished_at_ms = Some(2);
+        push_event(
+            &mut task,
+            "observation",
+            json!({
+                "step": 1,
+                "packageName": "com.android.settings",
+                "screenWidth": 1080,
+                "screenHeight": 2400,
+                "nodeCount": 5
+            }),
+        );
+        push_event(
+            &mut task,
+            "code_action",
+            json!({
+                "tool": "launch",
+                "dsl": "launch:com.android.settings",
+                "result": { "ok": true }
+            }),
+        );
+        push_event(
+            &mut task,
+            "code_action",
+            json!({
+                "tool": "click",
+                "dsl": "click:btn:Search settings",
+                "target": {
+                    "index": 4,
+                    "resId": "com.android.settings:id/search_action_bar_title",
+                    "label": "Search settings",
+                    "desc": "",
+                    "clickable": true,
+                    "editable": false,
+                    "x": 540,
+                    "y": 667
+                },
+                "result": { "ok": true }
+            }),
+        );
+        push_event(
+            &mut task,
+            "code_action",
+            json!({
+                "tool": "fill",
+                "dsl": "fill:edit:Search settings=About phone",
+                "target": {
+                    "index": 2,
+                    "resId": "com.google.android.settings.intelligence:id/open_search_view_edit_text",
+                    "label": "Search settings",
+                    "desc": "",
+                    "clickable": true,
+                    "editable": true,
+                    "x": 529,
+                    "y": 230
+                },
+                "result": { "ok": true }
+            }),
+        );
+        // Failed actions must not be compiled into the replay skill.
+        push_event(
+            &mut task,
+            "code_action",
+            json!({
+                "tool": "click",
+                "dsl": "click:btn:Does not exist",
+                "result": { "ok": false }
+            }),
+        );
+
+        let dir = env::temp_dir().join(format!("octodroid_agent_skill_{}", task.id));
+        let _ = fs::remove_dir_all(&dir);
+        let (name, path, version) = compile_skill_from_task_in(&task, &dir)
+            .unwrap()
+            .expect("skill compiled");
+        assert_eq!(version, 1);
+        assert!(name.starts_with("task-"));
+        assert!(path.is_file());
+
+        let skill = compile::load_skill(&path).unwrap();
+        assert_eq!(skill.format_version, 2);
+        assert_eq!(skill.name, name);
+        assert_eq!(skill.app, "com.android.settings");
+        assert_eq!(skill.task_text, task.task);
+        assert_eq!(skill.environment.package, "com.android.settings");
+        assert_eq!(skill.environment.screen_class, "regular");
+        assert_eq!(skill.environment.orientation, "portrait");
+        assert_eq!(skill.origin.kind, "agent");
+        assert_eq!(skill.origin.task_id, task.id);
+        let active = skill.active_version(None).unwrap();
+        assert_eq!(active.steps.len(), 3);
+        assert_eq!(active.steps[0].action, "launch:com.android.settings");
+        assert_eq!(active.steps[0].id, "step-1");
+        assert_eq!(active.steps[1].action, "click:btn:Search settings");
+        assert!(active.steps[1]
+            .locators
+            .iter()
+            .any(|l| l.kind == "res_id" && l.value == "id:com.android.settings:id/search_action_bar_title"));
+        assert!(active.steps[1]
+            .locators
+            .iter()
+            .any(|l| l.kind == "text" && l.value == "btn:Search settings"));
+        assert!(active.steps[1].target.is_some());
+        assert_eq!(active.steps[2].action, "fill:edit:Search settings=About phone");
+        assert!(active.steps[2]
+            .locators
+            .iter()
+            .any(|l| l.kind == "res_id"));
+
+        // Lookup matches normalized task text (case/whitespace) and ignores others.
+        let (found_path, found) =
+            find_skill_for_task_in("  open settings and SEARCH for about phone ", &dir).unwrap();
+        assert_eq!(found_path, path);
+        assert_eq!(found.name, name);
+        assert!(find_skill_for_task_in("Do something else entirely", &dir).is_none());
+
+        // Compiling the same task again adds a new version instead of overwriting.
+        let (_, _, v2) = compile_skill_from_task_in(&task, &dir).unwrap().unwrap();
+        assert_eq!(v2, 2);
+        let skill2 = compile::load_skill(&path).unwrap();
+        assert_eq!(skill2.versions.len(), 2);
+        assert_eq!(skill2.active_version(None).unwrap().source, "agent");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,8 +37,9 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                         Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
-  octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
-                                        LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
+  octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision]
+                 [--no-replay] [--replay-only] [--no-compile] <goal...>
+                                        LLM Code Mode loop; successful runs compile to replay skills (replay-first)
   octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
                                         Inspect or control persisted agent tasks (~/.octodroid_tasks)
   octodroid status                      Check active phone modes (started, mode)
@@ -75,6 +76,8 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Inspect versions, stats, and >50% failure flags
   octodroid export <skill|path> [--format maestro] [--out file]
                                         Export a compiled flow to Maestro-style YAML
+  octodroid import <maestro.yaml> [--name <skill>] [--app <pkg>] [--out file]
+                                        Import a Maestro flow into a versioned Octodroid skill
   octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
                                         Path-find & run breadcrumb route from cached screen graph
   octodroid graph [--app <pkg>]         Inspect cached per-app screen graph
@@ -402,6 +405,9 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "export" => {
             compile::cmd_export(&args[1..])?;
+        }
+        "import" => {
+            compile::cmd_import(&args[1..])?;
         }
         "goto" => {
             compile::cmd_goto(&args[1..], dev_opt)?;

@@ -18,8 +18,9 @@ octodroid audit [--since <seq>] [--limit <n>]
                                       # Read the on-device bridge audit log (JSON)
 octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown] [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                       # Fixed-task benchmark runner
-octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
-                                      # LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
+octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision]
+               [--no-replay] [--replay-only] [--no-compile] <goal...>
+                                      # LLM Code Mode loop: each model turn runs an OctoScript program of UI actions; tries replay first
 octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]
                                       # Persisted tasks/trajectories under ~/.octodroid_tasks (OCTODROID_TASKS_DIR)
 octodroid status                      # Health, started state, and mode (alias: health)
@@ -48,6 +49,8 @@ octodroid skills [list | show <name> | delete <name>] [--app <pkg>]
                                       # Inspect skill versions, failure stats, and >50% failure flags
 octodroid export <skill|path> [--format maestro] [--version N] [--out file]
                                       # Export a compiled flow to Maestro-style YAML
+octodroid import <maestro.yaml> [--format maestro] [--name <skill>] [--app <pkg>] [--out file]
+                                      # Import a Maestro YAML flow into a versioned Octodroid skill
 octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
                                       # Path-find & run a breadcrumb route through the cached screen graph
 octodroid graph [--app <pkg>]         # List cached per-app screen graphs or show states/edges
@@ -63,8 +66,8 @@ octodroid do [--fast] [--compact] [--verbose] [--learn]
              <step1> [<step2> ...]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers (APK install, pm grant/clear, setup)
-octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
-                                      # Run QA suite with assertions & reports
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--no-heal] [--fallback-cmd <cmd>]
+                                      # Run QA suite (skill replay cases 0-LLM + assertions) with JUnit/HTML reports
 octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                 [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>]
                 [--fast] [--until-surprise] [--on-unexpected stop|dismiss|ask] [--list]
@@ -145,7 +148,9 @@ octodroid tasks send <task-id> "actually search for Wi-Fi instead"
   Actions refresh the tree automatically before the next `ui()`/`find()`/index action. Model turns are counted in `steps`; executed device actions are counted in `actions`; the loop stops on `complete(success, message)` inside code, max steps (default 50), cancellation, action budget, or error. No fuzzy selectors or spatial heuristics are used; indices come from the latest observation, and canvas/visual nodes (`OCR`, `VisualBox`, `Template`) click by observed center coordinates.
 - **OctoScript language:** `let`/`const`, `=`, `+=`, `-=`, `++`, `--`, `if`/`else`, `for (let i = 0; i < n; i++)`, `while`, `break`/`continue`, `return`, arrays/indexing/`.length`, property access, `+ - * / %`, `== != < <= > >= && || !`, ternary `?:`, string `+`.
 - **Builtins:** `ui()`/`observe()` → `{package,width,height,count,nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}` (refreshes); `find(text)` → first matching index or `-1`; `find_all(text)`; `click(index)`, `long_click(index)`, `fill(index,text)`, `tap(x,y)`, `tap_pct(x,y)`, `drag(x1,y1,x2,y2,ms?)`, `scroll("up"|"down")`, `swipe(...)`, `launch(app)`, `open_url(url)`, `press("back"|"home"|"recents"|"enter"|"hide_keyboard")` → bool; `wait(ms)`, `wait_for_text(text, timeoutMs?)` → bool; `ask_human(reason)`; `log(value)`; `lower`, `upper`, `contains`, `len`; `complete(success,message)`. Limits per code block: ≤20 actions, ≤40 observations, bounded loop/eval ticks.
-- **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps and actions, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `code_result`, `code_action`, `complete`, ...). `stop` writes a cancel marker checked before each model turn; `send` queues a steering message injected before the next model turn.
+- **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps and actions, skill name, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `code_result`, `code_action`, `replay_started`, `replay_result`, `skill_compiled`, `complete`, ...). `stop` writes a cancel marker checked before each model turn; `send` queues a steering message injected before the next model turn.
+- **Agent → skill compile + replay-first:** when `octodroid task` completes successfully it compiles the executed actions into a versioned v2 skill under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed by task text + app package/screen class/orientation. Each action is recorded with a semantic step (`click:btn:Login`, `fill:id:...=value`, `launch:...`, `tap:...`) plus weighted locators (resource-id, text, index) from the live node snapshot. The next run with the same normalized goal tries `compile::replay_with_backend` first with **0 LLM calls**; if replay succeeds the task finishes as `completed` with `skill` set, and the LLM is never called. If replay fails, its failure is recorded and the Code Mode agent continues from the current screen with that context. Flags: `--no-replay` skips the saved skill, `--replay-only` exits non-zero if no skill replays successfully (no LLM fallback), `--no-compile` skips saving a skill after a successful agent run. Skill files use `formatVersion: 2` with `environment`, `taskText`, `origin`, `healPolicy`, `healHistory`, `assertions` and `stepStats`; v1 files still load.
+- **Context/tokens:** the agent keeps the task goal plus only the most recent 2 UI observations/tool exchanges, caps observations at 60 nodes and strips coordinates from the text tree (Code Mode still gets full node fields via `ui()`), which keeps long tasks from resending the whole history every turn.
 - **Agent integration:** agents call the CLI directly (`octodroid task`, `octodroid tasks`, `octodroid ui`, `octodroid do`), reading JSON output; no MCP server is required.
 - **Deterministic tools remain:** `do` with exact indexed selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop. Legacy fuzzy/spatial helpers (`smart_*`, `find`, spatial selectors, `--recover`) are deprecated, kept only for old scripts.
 
@@ -327,12 +332,40 @@ octodroid goto "Settings > Wi-Fi" --app com.android.settings
 octodroid graph --app com.android.settings
 ```
 
+# Skills v2 metadata: formatVersion 2, environment (package/appVersion/locale/screenClass/orientation/density/androidMajor), taskText, origin (kind/taskId/sourceFile), assertions, healPolicy, healHistory, stepStats, and per-step id/target/assertions/optional. v1 skill files still load with defaults.
+
 - **Compile:** linear action and `extract:` statements only (rejects `if`/`repeat`; expand control flow first). Skills are saved under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed per app when `--app` is passed. Each step records an optional state fingerprint and weighted locators: resource ID `100` > text `60` > canvas template/OCR `55` > index `10`. Locators are enriched from the learned state table when action/state transitions were recorded; otherwise from `--observe` for the first step.
 - **Replay:** no LLM calls during normal execution. Parameters (`$name` / `${name}`) are required unless a default was saved with `--param name=default`. State fingerprints use loose matching by default (package + shared resource IDs or ≥40% shared labels) and exact-only with `--strict-state`. Before each step replay auto-dismisses matched interruption rules/system dialogs and retries safe "not found" failures once after dismissal. It rewrites the action to the highest-weight locator visible on the current screen.
 - **Fallback budget (honest):** fallback is opt-in via `--fallback-cmd <shell command>`; Octodroid does not call a model itself. The command receives a JSON failure context on stdin and may return `{"steps":[...]}` to recover or `{"handoff":true}`. Budget per run: at most **1** fallback call per failed step, **2** consecutive fallback steps, and **5** calls total. Without `--fallback-cmd` (or when the budget is hit), replay stops with `status:"handoff"`, `handoff:true`, the completed steps, the failed step, and remaining steps instead of guessing.
 - **Recovery versions:** a successful fallback trajectory is saved as a new skill version (`source:"recovery"`); at most the latest **3** versions are kept. Every replay records attempts/successes/failures; skills with failure rate **>50%** are flagged (`flagged:true`, `flagReason`).
 - **Screen graph:** `goto` builds a per-app graph from recorded state transitions (`OCTODROID_SCREEN_GRAPH`, default `~/.octodroid_screen_graph.json`), resolves `A > B` breadcrumbs by state names/labels, path-finds with BFS, and executes each edge action. `--dry-run` prints the path without acting.
 - **Maestro export:** maps click/long-click/fill/wait/scroll/system steps and locators to Maestro-style YAML; canvas/HITL/extract or unknown steps are emitted as comments rather than silently dropped. Maestro does not run Octodroid canvas selectors directly, so review exported canvas flows.
+- **Maestro import:** `octodroid import flow.yaml [--name <skill>] [--app <pkg>] [--out file]` parses common Maestro commands (`launchApp`, `tapOn` id/text/point, `longPressOn`, `inputText` merged with previous tap, `assertVisible`, `assertNotVisible`, `back`, `pressKey`, `scroll`, `scrollUntilVisible`, `extendedWaitUntil`, `openLink`), converts `${var}` → `$var` params, records unsupported commands as warnings, and saves a v2 skill with `origin.kind = "maestro_import"`. Round-trip export/import is covered by tests.
+
+### QA suites on skills (self-healing tests)
+
+A suite case can replay a skill with 0 LLM calls and then run assertions:
+
+```json
+{
+  "name": "checkout-suite",
+  "cases": [
+    {
+      "name": "login-add-to-cart",
+      "package": "com.example.shop",
+      "skill": "task-loginaddtocart-a1b2c3d4",
+      "params": { "email": "me@example.com" },
+      "steps": ["assert_visible:Checkout", "assert_text:id:cart_total=$10"]
+    },
+    { "name": "launch-only", "steps": ["launch:com.android.settings", "assert_visible:Search settings"] }
+  ]
+}
+```
+
+- Cases with `skill` load the saved skill, call `replay_with_backend` with `params`, auto-dismiss enabled, and no fallback by default; the case fails with the replay handoff reason if replay doesn't finish. Assertions (`assert_visible:`, `assert_gone:`, `assert_text:<selector>=<expected>`) can be `steps` or `assertions`.
+- `--fallback-cmd <cmd>` enables bounded fallback on failed replay steps; successful recoveries are saved as new skill versions and reported in `healed`. `--no-heal` records strict policy and keeps replay-only (no fallback) behavior. `--recover` remains accepted for legacy step cases.
+- Results include `skill`, `llmCalls`, `actions`, `healed`, and `healPolicy`; JUnit XML and HTML reports include the same information, and failing cases still save failure screenshots with `--artifacts-dir`.
+- `octodroid test --devices d1,d2` / `--all-devices` runs cases in parallel per device; non-skill step cases keep the existing direct `steps` execution behavior.
 
 **Honest limits:** compile does not yet support control flow (`if`/`repeat`/`extract` expressions beyond linear extract), and skill quality depends on recorded state-table transitions or `--observe`; live-device replay success/benchmarks have not been verified in this environment. The screen graph only contains states/edges learned from `do --learn` or `--bind`; unobserved apps/screens are not guessed.
 
