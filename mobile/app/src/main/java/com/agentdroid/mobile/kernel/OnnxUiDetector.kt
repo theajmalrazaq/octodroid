@@ -7,17 +7,25 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import java.io.File
 import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * On-device YOLOv8 (OmniParser icon_detect INT8, 3.23 MB) UI/icon detector via ONNX Runtime.
+ * Optional on-device YOLOv8 UI/icon detector via ONNX Runtime.
+ *
+ * The OmniParser `icon_detect` weights are AGPL-3.0 and are not bundled. Install
+ * them explicitly with `mobile/scripts/fetch-icon-detect.sh`, or place an ONNX
+ * model at `filesDir/models/icon_detect.onnx`. Without a model, tier 2 still
+ * runs on-device OCR and simply reports `not_installed` for CNN icons.
+ *
  * Uses 640x640 letterboxed RGB input matching standard YOLOv8 inference.
  */
 object OnnxUiDetector {
     private const val MODEL_ASSET = "icon_detect.onnx"
+    private const val MODEL_FILE = "models/icon_detect.onnx"
     private const val INPUT_SIZE = 640
 
     @Volatile
@@ -30,6 +38,16 @@ object OnnxUiDetector {
     var lastStatus: String = "uninitialized"
         private set
 
+    private fun loadModelBytes(context: Context): ByteArray? {
+        val external = File(context.filesDir, MODEL_FILE)
+        if (external.isFile) {
+            return runCatching { external.readBytes() }.getOrNull()
+        }
+        return runCatching {
+            context.assets.open(MODEL_ASSET).use { it.readBytes() }
+        }.getOrNull()
+    }
+
     private fun getOrLoadSession(context: Context): Pair<OrtEnvironment, OrtSession>? {
         val existingEnv = env
         val existingSession = session
@@ -41,8 +59,12 @@ object OnnxUiDetector {
                 env!! to session!!
             } else {
                 try {
+                    val modelBytes = loadModelBytes(context)
+                    if (modelBytes == null) {
+                        lastStatus = "not_installed"
+                        return@synchronized null
+                    }
                     val ortEnv = OrtEnvironment.getEnvironment()
-                    val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
                     val opts = OrtSession.SessionOptions().apply {
                         setIntraOpNumThreads(2)
                         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)

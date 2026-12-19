@@ -10,34 +10,35 @@ endorsed by, or sponsored by Google LLC.
 Third-Party Components and Attribution
 ================================================================================
 
-1. Google Artemis Accessibility Helper
-   Location: agentdroid/device/artemis/ArtemisAccessibilityHelper.apk
-   Manifest: agentdroid/device/artemis/helper_manifest.json
-   Source:   https://github.com/google/artemis
-   License:  Apache License, Version 2.0
-   Copyright Google LLC.
-   This repository bundles the compiled Artemis Accessibility Helper APK
-   (com.artemis.helper v1.2.0) unmodified for local Android UI hierarchy
-   inspection and action execution. Its integrity is verified at runtime against
-   the SHA-256 digest recorded in helper_manifest.json.
-
-2. AppAgent
+1. AppAgent
    Source:   https://github.com/mnotgod96/AppAgent
    License:  MIT
    Copyright (c) 2023 Jiaxuan Liu.
    `cli/src/ui.rs` adopts the ranked candidate elements with rich failure
    diagnostics approach instead of a bare "element not found" error (MIT).
 
-3. Mobile-Agent
+2. Mobile-Agent
    Source:   https://github.com/X-PLUG/MobileAgent
    License:  MIT
    Copyright (c) 2022 mPLUG.
    `cli/src/ui.rs` adopts the ranked candidate elements and rich failure
    diagnostics approach (MIT).
 
-4. DroidRun / MobileRun
+3. DroidRun / MobileRun
    Source:   https://github.com/droidrun/mobilerun
    License:  MIT
    Copyright (c) 2025 Niels Schmidt.
    `cli/src/ui.rs` adopts the structured accessibility tree view and 0-1000
    normalized coordinate convention for UI state representation (MIT).
+
+4. OmniParser icon detector (optional, NOT bundled)
+   Source:   https://huggingface.co/microsoft/OmniParser-v2.0/tree/main/icon_detect
+   Project:  https://github.com/microsoft/OmniParser
+   License:  AGPL-3.0 (YOLOv8 based `icon_detect` weights)
+   Copyright Microsoft Corporation.
+   Octodroid does not ship these weights. `mobile/scripts/fetch-icon-detect.sh`
+   downloads them only when the user explicitly opts in, for use by
+   `octodroid ui --tier2`. The downloaded model remains under AGPL-3.0 and is
+   not covered by Octodroid's Apache-2.0 licence. OmniParser also publishes an
+   MIT-licensed detector (`icon_detect_v3`), but it uses a different
+   architecture and is not compatible with the current ONNX decoder.
