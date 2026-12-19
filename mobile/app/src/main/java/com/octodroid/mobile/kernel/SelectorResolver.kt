@@ -30,6 +30,24 @@ object SelectorResolver {
     }
 
     private fun resolveBasic(raw: String, nodes: List<UiNode>): UiNode? {
+        // Canvas selectors: learned image templates and on-device OCR text.
+        if (raw.startsWith("img:", ignoreCase = true)) {
+            val name = raw.drop(4).trim()
+            if (name.isEmpty()) return null
+            return nodes.firstOrNull {
+                it.cls.equals("Template", ignoreCase = true) &&
+                    (it.label.equals("img:$name", ignoreCase = true) || it.desc.equals(name, ignoreCase = true))
+            } ?: nodes.firstOrNull { it.label.equals("img:$name", ignoreCase = true) }
+        }
+        if (raw.startsWith("ocr:", ignoreCase = true)) {
+            val needle = raw.drop(4).trim().trim('"')
+            if (needle.isEmpty()) return null
+            return nodes.firstOrNull {
+                it.cls.equals("OCR", ignoreCase = true) &&
+                    (it.label.contains(needle, ignoreCase = true) || it.desc.contains(needle, ignoreCase = true))
+            }
+        }
+
         // #12 -> 1-based node index
         if (raw.startsWith("#") && raw.drop(1).all { it.isDigit() } && raw.length > 1) {
             val targetId = raw.drop(1).toIntOrNull() ?: return null

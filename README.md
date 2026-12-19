@@ -96,7 +96,9 @@ Game engines (Unity, Unreal, OpenGL/Skia, some Flutter/WebGL views) render to a 
 
 **Optional model licence:** the CNN icon detector used by `--tier2` is Microsoft OmniParser's `icon_detect`, which is **AGPL-3.0** and is **not bundled** with Octodroid. `mobile/scripts/fetch-icon-detect.sh` downloads it only if you opt in. See [NOTICE](NOTICE). Without it, `--tier2` still runs on-device OCR and reports CNN status as `not_installed`.
 
-**Known gaps:** Android only (no iOS). Octodroid does not sell hosted hardware. Turn-based, menu-driven, puzzle/idle games are a better fit than fast action games or 3D scenes with rapid camera rotation; those still favor dedicated continuous-vision loops.
+**Canvas selectors and honest limits:** `img:<name>` (templates taught with `octodroid learn --app <pkg> --crop <name> --rect ...`), `ocr:"text"`, `px:<x>,<y>=<#RRGGBB>`, and `region:changed` let guarded flows target sparse/opaque screens without per-step LLM calls. Templates are fixed-scale grayscale crops (no rotation/scale invariance), region diffs use a coarse 16×16 luma grid, and capture requires Android 11+ MediaProjection. Frame-capture rate limits on real devices have not been researched or benchmarked here; motion blur and rapid camera/UI changes break these heuristics, so turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs fit best. Fast action games, twitch shooters, and 3D scenes with rapid rotation still favor dedicated continuous-vision loops.
+
+**Known gaps:** Android only (no iOS). Octodroid does not sell hosted hardware.
 
 ---
 

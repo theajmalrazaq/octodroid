@@ -4,6 +4,12 @@ import com.octodroid.mobile.kernel.ActionOutcome
 import com.octodroid.mobile.kernel.AgentAccessibilityService
 import com.octodroid.mobile.kernel.InterruptionRuleToggle
 import com.octodroid.mobile.kernel.InterruptionRulesResponse
+import com.octodroid.mobile.kernel.PixelResponse
+import com.octodroid.mobile.kernel.RegionResponse
+import com.octodroid.mobile.kernel.TemplateCropRequest
+import com.octodroid.mobile.kernel.TemplateCropResponse
+import com.octodroid.mobile.kernel.TemplateDeleteResponse
+import com.octodroid.mobile.kernel.TemplateListResponse
 import com.octodroid.mobile.kernel.UiNode
 import com.octodroid.mobile.kernel.WatchCancelResponse
 import com.octodroid.mobile.kernel.WatchListResponse
@@ -341,6 +347,62 @@ class PhoneBridgeServer(
                     val id = queryParam(rawTarget, "id")
                     val removed = svc.watchRegistry.cancel(id)
                     writeJson(output, 200, json.encodeToString(WatchCancelResponse(ok = true, removed = removed)), keepAlive = keepAlive)
+                }
+                method == "GET" && path == "/templates" -> {
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(TemplateListResponse(ok = true, templates = svc.listTemplates())),
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "POST" && path == "/templates" -> {
+                    val req = runCatching { json.decodeFromString<TemplateCropRequest>(body) }.getOrNull()
+                    if (req == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected {app,name,x,y,w,h,percent}"}""", keepAlive = keepAlive)
+                    } else {
+                        val resp = runBlocking { svc.learnTemplate(req) }
+                        writeJson(
+                            output,
+                            if (resp.ok) 200 else 400,
+                            json.encodeToString(resp),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
+                method == "DELETE" && path == "/templates" -> {
+                    val app = queryParam(rawTarget, "app")?.takeIf { it.isNotBlank() }
+                    val name = queryParam(rawTarget, "name")?.takeIf { it.isNotBlank() }
+                    val removed = svc.deleteTemplates(app, name)
+                    writeJson(output, 200, json.encodeToString(TemplateDeleteResponse(ok = true, removed = removed)), keepAlive = keepAlive)
+                }
+                method == "GET" && path == "/pixel" -> {
+                    val x = queryParam(rawTarget, "x")?.toIntOrNull()
+                    val y = queryParam(rawTarget, "y")?.toIntOrNull()
+                    if (x == null || y == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected x and y in 0-1000"}""", keepAlive = keepAlive)
+                    } else {
+                        val color = runBlocking { svc.probePixel(x, y) }
+                        if (color == null) {
+                            writeJson(output, 503, json.encodeToString(PixelResponse(ok = false)), keepAlive = keepAlive)
+                        } else {
+                            writeJson(output, 200, json.encodeToString(PixelResponse(ok = true, color = color)), keepAlive = keepAlive)
+                        }
+                    }
+                }
+                method == "GET" && path == "/region" -> {
+                    val key = queryParam(rawTarget, "key") ?: "default"
+                    val x = queryParam(rawTarget, "x")?.toIntOrNull() ?: 0
+                    val y = queryParam(rawTarget, "y")?.toIntOrNull() ?: 0
+                    val w = queryParam(rawTarget, "w")?.toIntOrNull() ?: 1000
+                    val h = queryParam(rawTarget, "h")?.toIntOrNull() ?: 1000
+                    val changed = runBlocking { svc.regionChanged(key, x, y, w, h) }
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(RegionResponse(ok = true, changed = changed, key = key)),
+                        keepAlive = keepAlive,
+                    )
                 }
                 method == "GET" && path == "/apps" -> {
                     val refresh = rawTarget.contains("refresh=1")

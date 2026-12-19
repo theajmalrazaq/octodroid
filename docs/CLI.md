@@ -24,6 +24,11 @@ octodroid unlock                      # Hide working overlay / release touch loc
 octodroid canvas [--out path] [--no-screenshot]
                                       # Canvas/game-mode nodes, normalized centers, grid screenshot
 octodroid learn [--limit N] [--reset] # Inspect or reset the learned UI state table
+octodroid learn --name-state <id> <name>
+octodroid learn --bind <from> <action> <to>
+octodroid learn --current [--action <action>]
+octodroid learn --app <pkg> --crop <name> --rect x,y,w,h [--pixels]
+octodroid learn --list-templates | --delete-template <name> [--app <pkg>]
 octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>
                                       # Register an on-device watcher; wait for a UI event (or return id with --background)
 octodroid watch --list [--since N]    # List watchers and recent events
@@ -181,15 +186,46 @@ octodroid do --compact "tap_pct:500,820" "tap_pct:500,820"
 
 The response includes `canvasMode`, `sparse`, `tier`, `cnnStatus`, `nodes[].normCenter`, `screenshotPath`, and a `hint`. It is a perception helper, not an action verb: use `tap_pct`/`drag_pct` with the returned centers.
 
+### Canvas selectors and probes
+
+- `img:<name>` — learned per-app grayscale template match (`Template` nodes). Use `click:img:play`, `wait_for:img:play`, or `expect visible:img:play`.
+- `ocr:"text"` — on-device OCR text node (`OCR`). Use `click:ocr:"Play"`, `expect visible:ocr:"Game Over"`. Requires tier-2 OCR support on the phone.
+- `px:<x>,<y>=<#RRGGBB>` — pixel color probe at normalized 0–1000 coordinates, usable as `if`/`expect`/`repeat until` condition, e.g. `if px:500,900=#00ff00 then click:img:play`. Backed by `GET /pixel?x=&y=`.
+- `region:changed[:<key>]` — compares a coarse 16×16 luma grid of a normalized region between calls (`GET /region?key=&x=&y=&w=&h=`). The first call stores a baseline and returns `changed: false`; later calls return `true` when the region differs by more than ~2%. Keyed regions are independent; use `--rect` via `octodroid canvas region key --rect x,y,w,h` to inspect manually.
+
+Guarded `do` flows preflight once and auto-enable tier-2 perception (`canvasMode: true`, `canvasAuto: true`) when the screen is sparse/opaque (few content nodes, SurfaceView/GL/canvas-like WebView), and always enable tier-2 when a step contains `img:`/`ocr:`.
+
+### Teaching templates with `learn`
+
+Crop a named element into the phone's per-app template store:
+
+```bash
+octodroid learn --app com.example.game --crop play --rect 420,780,160,90
+octodroid learn --list-templates
+octodroid do --compact "click:img:play"
+```
+
+`--rect x,y,w,h` is normalized 0–1000 by default (`--pixels` switches to screen pixels). Templates are stored as `<package>__<name>.tpl` grayscale crops on the phone and matched at fixed scale (similarity threshold 0.82) for `img:` nodes; they are not rotation/scale invariant and a crop should be retaught if the UI scale changes. `octodroid learn --delete-template <name> [--app <pkg>]` removes one or all apps' templates.
+
+**Honest limits:** pixel/region/template/OCR probes rely on Android 11+ MediaProjection screenshots. Matching and region diffing are coarse and CPU-bound; frame-capture rate limits on real devices have not been benchmarked or researched, and _fast action games, twitch shooters, or rapid 3D camera motion_ are not supported well because capture latency, template scale changes, and motion blur break these heuristics. Turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs are the intended targets. OCR via tier-2 depends on on-device Tesseract/ML Kit availability; the optional CNN icon detector still requires opting into the AGPL-3.0 model (see NOTICE).
+
 ## Learned state table
 
-`octodroid learn` prints the persistent state table (`stateCount`, `transitionCount`, states with labels, resource IDs, visit counts and recorded action edges). `octodroid learn --reset` clears it. Use `octodroid do --learn ...` to populate it during normal flows.
+`octodroid learn` prints the persistent state table (`stateCount`, `transitionCount`, states with labels, resource IDs, visit counts, optional `name`, and recorded action edges with `targetName`). `octodroid learn --reset` clears it. Use `octodroid do --learn ...` to populate it during normal flows.
 
 ```bash
 octodroid do --learn --compact "click btn:Login expect visible:Inbox"
 octodroid learn --limit 10
-OCTODROID_STATE_TABLE=/tmp/my_states.json octodroid learn
+octodroid learn --name-state 3f9a2c1b7d4e8f01 inbox
+octodroid learn --name-state <game_state_id> game
+octodroid learn --bind inbox "click btn:Open" game
+octodroid learn --bind lobby "tap img:play" game
+octodroid learn --current --action "tap img:play"
 ```
+
+`--current` classifies the live screen and returns a machine-readable status: known screens report `status: "known_state"`, `llmNeeded: false`, the state `id`/`name`, and recorded `actions`; when `--action` is given it reports `actionFound` and `nextState`. Unknown screens report `status: "unknown_state"`, `llmNeeded: true`, and observed labels/resource IDs so an agent only wakes its LLM on `unknown_state`. Known screens whose action is not yet recorded report `actionFound: false` with `llmNeeded: false`, signaling exploration rather than a novel screen.
+
+Named states and explicit `--bind` edges are manually editable building blocks used by the state table; they do not auto-execute actions yet (see Phase 4 compile/replay for deterministic re-execution).
 
 ## Smart steps and recovery
 

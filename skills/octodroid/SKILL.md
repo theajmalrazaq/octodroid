@@ -41,6 +41,9 @@ octodroid ocr                       # screenshot + Tesseract OCR (tesseract-ocr 
 octodroid unlock                    # hide working overlay / release touch lock
 octodroid canvas [--out path] [--no-screenshot]  # sparse/canvas nodes + normCenter + grid screenshot
 octodroid learn [--limit N] [--reset]            # inspect/reset learned state table
+octodroid learn --current [--action <action>]     # classify screen; llmNeeded only on unknown_state
+octodroid learn --app <pkg> --crop <name> --rect x,y,w,h  # teach img:<name> template
+octodroid canvas pixel <x>,<y> | canvas region [key] [--rect x,y,w,h]
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
 octodroid watch --list | --cancel [id]
 octodroid watch --rules [--enable id | --disable id]  # toggle built-in interruption dismissal
@@ -114,7 +117,10 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 ## Canvas / games and learned states
 
 - `octodroid canvas` returns nodes from `/nodes?tier2=1` with `normCenter` (0–1000) plus a grid screenshot; use `tap_pct:<x>,<y>` / `drag_pct:...` when `canvasMode` is true or the tree is sparse.
-- `octodroid do --learn ...` records before/after screen states and transitions in `~/.octodroid_state_table.json`; inspect with `octodroid learn [--limit N]` and clear with `--reset`.
+- `octodroid do --learn ...` records before/after screen states and transitions in `~/.octodroid_state_table.json`; inspect with `octodroid learn [--limit N]` and clear with `--reset`. Name states with `learn --name-state <id> <name>` and bind actions with `learn --bind <from> "<action>" <to>`.
+- Canvas selectors: `img:<name>` (learned grayscale template, teach with `learn --app <pkg> --crop <name> --rect x,y,w,h` in 0–1000 coords), `ocr:"text"` (on-device OCR node). Conditions: `px:<x>,<y>=<#RRGGBB>` and `region:changed[:<key>]` (first call is a baseline, `changed:false`). Guarded `do` auto-enables tier-2 OCR/template perception on sparse/opaque screens and reports `canvasMode`/`canvasAuto`.
+- `learn --current [--action <action>]` returns `llmNeeded: true` only for `unknown_state`; skip LLM calls while `status` is `known_state`. Known screens with `actionFound:false` mean the action is unrecorded, not that the screen is new.
+- Limits (be honest): these heuristics suit turn-based/menu/puzzle/idle games and static opaque UIs. Fast action/twitch/3D camera-motion games are not reliable; template matching is fixed-scale grayscale, region diff is coarse, and frame-capture rate limits are unbenchmarked and require Android 11+ MediaProjection.
 
 ## Recipes
 

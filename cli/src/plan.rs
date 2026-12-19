@@ -16,6 +16,8 @@ pub enum Condition {
     Gone(String),
     Text(String),
     Package(String),
+    Pixel { x: u32, y: u32, color: String },
+    RegionChanged(String),
     Not(Box<Condition>),
 }
 
@@ -123,6 +125,56 @@ pub fn parse_condition(raw: &str) -> Result<Condition, String> {
     }
     if let Some(rest) = trimmed.strip_prefix('!') {
         return Ok(Condition::Not(Box::new(parse_condition(rest)?)));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("px:") || lower.starts_with("pixel:") {
+        let rest = if lower.starts_with("pixel:") {
+            &trimmed[6..]
+        } else {
+            &trimmed[3..]
+        };
+        let (xy, color) = rest
+            .split_once('=')
+            .ok_or_else(|| format!("Pixel condition needs x,y=#RRGGBB, got '{trimmed}'"))?;
+        let (xs, ys) = xy
+            .split_once(',')
+            .ok_or_else(|| format!("Pixel condition needs x,y=#RRGGBB, got '{trimmed}'"))?;
+        let x: u32 = xs
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid pixel x in '{trimmed}'"))?;
+        let y: u32 = ys
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid pixel y in '{trimmed}'"))?;
+        if x > 1000 || y > 1000 {
+            return Err(format!("Pixel coordinates must be 0-1000 in '{trimmed}'"));
+        }
+        let color = color.trim();
+        if color.is_empty() {
+            return Err(format!("Pixel condition needs a color in '{trimmed}'"));
+        }
+        return Ok(Condition::Pixel {
+            x,
+            y,
+            color: color.to_string(),
+        });
+    }
+    if lower.starts_with("region:") {
+        let rest = trimmed[7..].trim();
+        if rest.eq_ignore_ascii_case("changed") {
+            return Ok(Condition::RegionChanged("default".to_string()));
+        }
+        if rest.to_ascii_lowercase().starts_with("changed:") {
+            let key = rest[8..].trim();
+            if key.is_empty() {
+                return Err(format!("Region condition needs a key in '{trimmed}'"));
+            }
+            return Ok(Condition::RegionChanged(key.to_string()));
+        }
+        return Err(format!(
+            "Unsupported region condition '{trimmed}' (use region:changed or region:changed:<key>)"
+        ));
     }
     if let Some((key, value)) = trimmed.split_once(':') {
         let key_l = key.trim().to_ascii_lowercase();
@@ -509,6 +561,14 @@ fn describe_condition(cond: &Condition) -> String {
         Condition::Gone(s) => format!("gone:{s}"),
         Condition::Text(s) => format!("text:{s}"),
         Condition::Package(s) => format!("pkg:{s}"),
+        Condition::Pixel { x, y, color } => format!("px:{x},{y}={color}"),
+        Condition::RegionChanged(key) => {
+            if key == "default" {
+                "region:changed".to_string()
+            } else {
+                format!("region:changed:{key}")
+            }
+        }
         Condition::Not(inner) => format!("!{}", describe_condition(inner)),
     }
 }
@@ -566,6 +626,23 @@ fn screen_text(state: &ScreenState) -> String {
         .join("\n")
 }
 
+fn normalize_color(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let with_hash = if trimmed.starts_with('#') {
+        trimmed
+    } else {
+        format!("#{trimmed}")
+    };
+    match with_hash.as_str() {
+        "#0f0" => "#00ff00".to_string(),
+        "#f00" => "#ff0000".to_string(),
+        "#00f" => "#0000ff".to_string(),
+        "#fff" => "#ffffff".to_string(),
+        "#000" => "#000000".to_string(),
+        _ => with_hash,
+    }
+}
+
 fn eval_condition(
     cond: &Condition,
     state: &ScreenState,
@@ -588,6 +665,9 @@ fn eval_condition(
         Condition::Package(pkg) => {
             let pkg_i = interpolate(pkg, vars)?;
             Ok(state.package_name.eq_ignore_ascii_case(&pkg_i))
+        }
+        Condition::Pixel { .. } | Condition::RegionChanged(_) => {
+            Err("Canvas condition requires a live backend".to_string())
         }
         Condition::Not(inner) => Ok(!eval_condition(inner, state, vars)?),
     }
@@ -614,11 +694,18 @@ pub trait PlanBackend {
     fn interruption_rules(&mut self) -> Vec<InterruptionRule> {
         Vec::new()
     }
+    fn probe_pixel(&mut self, _x: u32, _y: u32) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn region_changed(&mut self, _key: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 struct LiveBackend<'a> {
     url: &'a str,
     token: &'a str,
+    force_tier2: bool,
 }
 
 impl<'a> PlanBackend for LiveBackend<'a> {
@@ -692,7 +779,7 @@ impl<'a> PlanBackend for LiveBackend<'a> {
     }
 
     fn state(&mut self) -> Result<ScreenState, String> {
-        ui::fetch_state(self.url, self.token)
+        ui::fetch_state_opts(self.url, self.token, self.force_tier2)
     }
 
     fn dump(&mut self) -> Result<String, String> {
@@ -723,6 +810,42 @@ impl<'a> PlanBackend for LiveBackend<'a> {
             }
             _ => interrupt::default_rules(),
         }
+    }
+
+    fn probe_pixel(&mut self, x: u32, y: u32) -> Result<Option<String>, String> {
+        let path = format!("/pixel?x={x}&y={y}");
+        let (status, body) = http_request(self.url, self.token, "GET", &path, None)?;
+        if status >= 400 {
+            return Ok(None);
+        }
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        Ok(value
+            .get("color")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()))
+    }
+
+    fn region_changed(&mut self, key: &str) -> Result<bool, String> {
+        let encoded: String = key
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let path = format!("/region?key={encoded}");
+        let (status, body) = http_request(self.url, self.token, "GET", &path, None)?;
+        if status >= 400 {
+            return Ok(false);
+        }
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        Ok(value
+            .get("changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 }
 
@@ -828,6 +951,32 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
     fn remember_diff(&mut self, diff: &str) {
         if !diff.trim().is_empty() {
             self.last_diff = diff.to_string();
+        }
+    }
+
+    fn eval_cond(&mut self, cond: &Condition) -> Result<bool, String> {
+        match cond {
+            Condition::Not(inner) => Ok(!self.eval_cond(inner)?),
+            Condition::Pixel { x, y, color } => {
+                let want = normalize_color(&interpolate(color, &self.vars)?);
+                match self.backend.probe_pixel(*x, *y)? {
+                    Some(got) => Ok(normalize_color(&got) == want),
+                    None => Ok(false),
+                }
+            }
+            Condition::RegionChanged(key) => {
+                let interpolated = interpolate(key, &self.vars)?;
+                let key = if interpolated.trim().is_empty() {
+                    "default"
+                } else {
+                    interpolated.trim()
+                };
+                self.backend.region_changed(key)
+            }
+            _ => {
+                let state = self.backend.state()?;
+                eval_condition(cond, &state, &self.vars)
+            }
         }
     }
 
@@ -1025,8 +1174,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
                     return Ok(PolicyAction::Stop);
                 }
                 *interventions += 1;
-                let state = self.backend.state()?;
-                if eval_condition(cond, &state, &self.vars)? {
+                if self.eval_cond(cond)? {
                     self.note_surprise(step, "expectation_failed", &reason, true);
                     self.push_checkpoint(
                         step,
@@ -1064,8 +1212,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
                     return Ok(PolicyAction::Stop);
                 }
                 *interventions += 1;
-                let state = self.backend.state()?;
-                if eval_condition(cond, &state, &self.vars)? {
+                if self.eval_cond(cond)? {
                     self.note_surprise(step, "expectation_failed", &reason, true);
                     self.push_checkpoint(
                         step,
@@ -1173,8 +1320,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
 
             // Action succeeded.
             if let Some(cond) = expect {
-                let state = self.backend.state()?;
-                let satisfied = eval_condition(cond, &state, &self.vars)?;
+                let satisfied = self.eval_cond(cond)?;
                 if !satisfied {
                     let desc = expect_desc.as_deref().unwrap_or("");
                     match self.handle_expect_mismatch(
@@ -1193,8 +1339,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
                         }
                         PolicyAction::Retry => {
                             // Re-check without re-running the action.
-                            let state = self.backend.state()?;
-                            if eval_condition(cond, &state, &self.vars)? {
+                            if self.eval_cond(cond)? {
                                 self.outcomes.extend(batch.outcomes);
                                 self.push_checkpoint(
                                     &resolved_step,
@@ -1276,8 +1421,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
             if self.failed {
                 return Ok(Flow::Stop);
             }
-            let state = self.backend.state()?;
-            if eval_condition(until, &state, &self.vars)? {
+            if self.eval_cond(until)? {
                 self.push_checkpoint(
                     &step_desc,
                     true,
@@ -1307,8 +1451,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
             UnexpectedPolicy::Dismiss => {
                 if self.try_dismiss(&step_desc)? {
                     interventions += 1;
-                    let state = self.backend.state()?;
-                    if eval_condition(until, &state, &self.vars)? {
+                    if self.eval_cond(until)? {
                         self.note_surprise(&step_desc, "loop_limit", &reason, true);
                         self.push_checkpoint(
                             &step_desc,
@@ -1332,8 +1475,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
             }
             UnexpectedPolicy::Ask => {
                 if self.try_ask(&reason)? {
-                    let state = self.backend.state()?;
-                    if eval_condition(until, &state, &self.vars)? {
+                    if self.eval_cond(until)? {
                         self.note_surprise(&step_desc, "loop_limit", &reason, true);
                         self.push_checkpoint(
                             &step_desc,
@@ -1377,8 +1519,7 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
             PlanStep::Action { step, expect } => self.exec_action(step, expect),
             PlanStep::Extract { var, pattern } => self.exec_extract(var, pattern),
             PlanStep::If { cond, then } => {
-                let state = self.backend.state()?;
-                if eval_condition(cond, &state, &self.vars)? {
+                if self.eval_cond(cond)? {
                     self.exec_step(then)
                 } else {
                     let desc = format!("if {} then {}", describe_condition(cond), then.describe());
@@ -1473,14 +1614,68 @@ pub fn execute_statements<B: PlanBackend>(
     run_plan(backend, &parsed, opts)
 }
 
+fn cond_uses_canvas(cond: &Condition) -> bool {
+    match cond {
+        Condition::Visible(sel) | Condition::Gone(sel) => {
+            let lower = sel.to_ascii_lowercase();
+            lower.contains("img:") || lower.contains("ocr:")
+        }
+        Condition::Not(inner) => cond_uses_canvas(inner),
+        _ => false,
+    }
+}
+
+fn step_uses_canvas(step: &PlanStep) -> bool {
+    match step {
+        PlanStep::Action { step, expect } => {
+            let lower = step.to_ascii_lowercase();
+            lower.contains("img:")
+                || lower.contains("ocr:")
+                || expect.as_ref().map(cond_uses_canvas).unwrap_or(false)
+        }
+        PlanStep::Extract { .. } => false,
+        PlanStep::If { cond, then } => cond_uses_canvas(cond) || step_uses_canvas(then),
+        PlanStep::Repeat { body, until, .. } => step_uses_canvas(body) || cond_uses_canvas(until),
+    }
+}
+
 pub fn execute_live(
     url: &str,
     token: &str,
     steps: &[PlanStep],
     opts: &PlanOptions,
 ) -> Result<(bool, Value), String> {
-    let mut backend = LiveBackend { url, token };
-    run_plan(&mut backend, steps, opts)
+    let explicit_canvas = steps.iter().any(step_uses_canvas);
+    let mut auto_canvas = false;
+    let force_tier2 = if explicit_canvas {
+        true
+    } else {
+        // Preflight once to auto-switch sparse/opaque screens into canvas
+        // perception (tier-2 OCR/CNN) for guarded flows.
+        match ui::fetch_state(url, token) {
+            Ok(preflight) if crate::canvas::is_sparse_state(&preflight) => {
+                auto_canvas = true;
+                true
+            }
+            _ => false,
+        }
+    };
+    let mut backend = LiveBackend {
+        url,
+        token,
+        force_tier2,
+    };
+    let (ok, mut response) = run_plan(&mut backend, steps, opts)?;
+    if explicit_canvas || auto_canvas {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("canvasMode".to_string(), json!(true));
+            obj.insert(
+                "canvasAuto".to_string(),
+                json!(auto_canvas && !explicit_canvas),
+            );
+        }
+    }
+    Ok((ok, response))
 }
 
 pub fn compact_plan_response(body: &Value) -> String {
@@ -1489,7 +1684,14 @@ pub fn compact_plan_response(body: &Value) -> String {
         return compact;
     };
     if let Some(obj) = parsed.as_object_mut() {
-        for key in ["checkpoints", "variables", "surprises", "dismissed"] {
+        for key in [
+            "checkpoints",
+            "variables",
+            "surprises",
+            "dismissed",
+            "canvasMode",
+            "canvasAuto",
+        ] {
             if let Some(v) = body.get(key) {
                 obj.insert(key.to_string(), v.clone());
             }
@@ -1556,6 +1758,8 @@ mod tests {
         on_act: ActFn,
         dump_text: String,
         rules: Vec<InterruptionRule>,
+        pixel_color: Option<String>,
+        region: bool,
     }
 
     impl FakeBackend {
@@ -1569,6 +1773,8 @@ mod tests {
                 on_act: Box::new(on_act),
                 dump_text: String::new(),
                 rules: Vec::new(),
+                pixel_color: None,
+                region: false,
             }
         }
     }
@@ -1598,6 +1804,12 @@ mod tests {
         }
         fn interruption_rules(&mut self) -> Vec<InterruptionRule> {
             self.rules.clone()
+        }
+        fn probe_pixel(&mut self, _x: u32, _y: u32) -> Result<Option<String>, String> {
+            Ok(self.pixel_color.clone())
+        }
+        fn region_changed(&mut self, _key: &str) -> Result<bool, String> {
+            Ok(self.region)
         }
     }
 
@@ -2035,6 +2247,45 @@ mod tests {
             .flatten()
             .any(|s| s.starts_with("hitl:")));
         assert_eq!(resp["surprises"][0]["policy"], "ask");
+    }
+
+    #[test]
+    fn parses_and_evaluates_canvas_pixel_region_conditions() {
+        assert_eq!(
+            parse_condition("px:500,250=#00ff00").unwrap(),
+            Condition::Pixel {
+                x: 500,
+                y: 250,
+                color: "#00ff00".into()
+            }
+        );
+        assert_eq!(
+            parse_condition("region:changed:lobby").unwrap(),
+            Condition::RegionChanged("lobby".into())
+        );
+        assert_eq!(
+            describe_condition(&Condition::RegionChanged("default".into())),
+            "region:changed"
+        );
+        assert!(parse_condition("px:500,250").is_err());
+        assert!(parse_condition("px:1200,0=#fff").is_err());
+        assert!(parse_condition("region:bogus").is_err());
+
+        let st = state("com.game", &[("android.view.View", "Play")]);
+        let mut backend = FakeBackend::new(st, |_, _| {
+            (true, vec![fake_outcome(true, None)], "diff".into())
+        });
+        backend.pixel_color = Some("#00FF00".into());
+        backend.region = true;
+        let statements = vec![
+            "if px:500,250=#0f0 then click:#1".to_string(),
+            "repeat click:#1 until region:changed max 2".to_string(),
+        ];
+        let parsed = parse_statements(&statements).unwrap();
+        let (ok, resp) = run_plan(&mut backend, &parsed, &PlanOptions::default()).unwrap();
+        assert!(ok, "{resp}");
+        assert_eq!(backend.calls.len(), 2, "if branch and one repeat iteration");
+        assert!(resp["checkpoints"][0]["detail"].is_null());
     }
 
     #[test]

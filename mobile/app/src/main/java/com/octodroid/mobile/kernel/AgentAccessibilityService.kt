@@ -29,6 +29,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 import kotlin.system.measureTimeMillis
 
 /**
@@ -94,6 +97,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private val diffEngine = ScreenDiffEngine()
     val watchRegistry = ScreenWatcherRegistry()
     val interruptionPolicy = InterruptionPolicy()
+    private val templateStore by lazy { TemplateStore(File(filesDir, "templates")) }
+    private val regionFingerprints = ConcurrentHashMap<String, ByteArray>()
     @Volatile
     var pausedReason: String? = null
     @Volatile
@@ -344,6 +349,21 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         return label
     }
 
+    private fun usesCanvasSelector(vararg selectors: String): Boolean =
+        selectors.any { raw ->
+            val lower = raw.lowercase()
+            lower.startsWith("img:") || lower.startsWith("ocr:") ||
+                lower.contains(":img:") || lower.contains(":ocr:")
+        }
+
+    private suspend fun snapshotForSelector(vararg selectors: String): ScreenSnapshot {
+        return if (usesCanvasSelector(*selectors)) {
+            dumpSnapshotWithTier2(forceTier2 = true).first
+        } else {
+            dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+        }
+    }
+
     override suspend fun execute(
         type: String,
         selector: String,
@@ -378,7 +398,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "wait", "tap", "tap_pct", "drag", "drag_pct", "hitl", "wait_human", "hide_keyboard",
         )
         val snap = if (needsPreSnapshot) {
-            dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+            snapshotForSelector(selector, ifVisible, expect)
         } else {
             emptySnapshot()
         }
@@ -493,14 +513,14 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                             if (dismissed != null) {
                                 autoDismissed = dismissed
                                 autoDismissCount++
-                                found = SelectorResolver.resolve(targetQuery, dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes)
+                                found = SelectorResolver.resolve(targetQuery, snapshotForSelector(targetQuery).nodes)
                                 if (found != null) break
                             }
                         }
                         attempts++
                         if (!performScroll(snap.screenWidth, snap.screenHeight, direction)) break
                         settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
-                        val nextSnap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+                        val nextSnap = snapshotForSelector(targetQuery)
                         found = SelectorResolver.resolve(targetQuery, nextSnap.nodes)
                     }
                 }
@@ -679,7 +699,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            curNodes = snapshotForSelector(needle).nodes
                             continue
                         }
                     }
@@ -688,7 +708,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                    curNodes = snapshotForSelector(needle).nodes
                 }
             }
             "wait_any" -> {
@@ -707,7 +727,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            curNodes = snapshotForSelector(selector).nodes
                             continue
                         }
                     }
@@ -716,7 +736,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                    curNodes = snapshotForSelector(selector).nodes
                 }
             }
             "wait_gone" -> {
@@ -733,7 +753,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            curNodes = snapshotForSelector(needle).nodes
                             continue
                         }
                     }
@@ -742,7 +762,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                    curNodes = snapshotForSelector(needle).nodes
                 }
             }
             "hitl", "wait_human" -> {
@@ -924,7 +944,125 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 emptyList()
             }
             val merged = snap.nodes + ocrNodes + iconNodes + fallbackVisualNodes
-            snap.copy(nodes = merged) to 2
+            val learned = templateStore.loadForApp(snap.packageName)
+            val templateNodes = if (learned.isEmpty()) {
+                emptyList()
+            } else {
+                val frameW = 160
+                val frameH = ((bmp.height.toFloat() / bmp.width.coerceAtLeast(1)) * frameW).toInt().coerceIn(1, 2000)
+                val frame = GrayImage(frameW, frameH, Tier2VisionEngine.downscaleLuma(bmp, frameW, frameH))
+                var tplId = (merged.maxOfOrNull { it.id } ?: 0) + 1
+                val sx = snap.screenWidth.toFloat() / frameW.toFloat()
+                val sy = snap.screenHeight.toFloat() / frameH.toFloat()
+                learned.mapNotNull { (name, tpl) ->
+                    val match = TemplateMatcher.findBest(tpl, frame, minScore = 0.82)
+                        ?: return@mapNotNull null
+                    val left = (match.x * sx).roundToInt().coerceIn(0, snap.screenWidth - 1)
+                    val top = (match.y * sy).roundToInt().coerceIn(0, snap.screenHeight - 1)
+                    val right = ((match.x + tpl.width) * sx).roundToInt().coerceIn(left + 1, snap.screenWidth)
+                    val bottom = ((match.y + tpl.height) * sy).roundToInt().coerceIn(top + 1, snap.screenHeight)
+                    UiNode(
+                        id = tplId++,
+                        cls = "Template",
+                        label = "img:$name",
+                        desc = snap.packageName,
+                        resId = "",
+                        bounds = NodeBounds(left, top, right, bottom),
+                        clickable = true,
+                    )
+                }
+            }
+            snap.copy(nodes = merged + templateNodes) to 2
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    suspend fun learnTemplate(request: TemplateCropRequest): TemplateCropResponse {
+        val app = request.app.trim()
+        val name = request.name.trim()
+        if (app.isEmpty() || name.isEmpty()) {
+            return TemplateCropResponse(ok = false, error = "app and name are required")
+        }
+        val bmp = captureRawBitmap(maxWidth = 540)
+            ?: return TemplateCropResponse(ok = false, app = app, name = name, error = "Screenshot unavailable (requires Android 11+)")
+        return try {
+            val frameW = 160
+            val frameH = ((bmp.height.toFloat() / bmp.width.coerceAtLeast(1)) * frameW).toInt().coerceIn(1, 2000)
+            val frame = GrayImage(frameW, frameH, Tier2VisionEngine.downscaleLuma(bmp, frameW, frameH))
+            val (screenW, screenH) = getDisplaySize()
+            val left = if (request.percent) request.x / 1000.0 * frameW else request.x.toDouble() / screenW.coerceAtLeast(1) * frameW
+            val top = if (request.percent) request.y / 1000.0 * frameH else request.y.toDouble() / screenH.coerceAtLeast(1) * frameH
+            val width = if (request.percent) request.w / 1000.0 * frameW else request.w.toDouble() / screenW.coerceAtLeast(1) * frameW
+            val height = if (request.percent) request.h / 1000.0 * frameH else request.h.toDouble() / screenH.coerceAtLeast(1) * frameH
+            val crop = TemplateMatcher.cropGray(
+                frame,
+                left.roundToInt(),
+                top.roundToInt(),
+                (left + width).roundToInt(),
+                (top + height).roundToInt(),
+            ) ?: return TemplateCropResponse(ok = false, app = app, name = name, error = "Empty crop rectangle")
+            if (!templateStore.save(app, name, crop)) {
+                return TemplateCropResponse(ok = false, app = app, name = name, error = "Could not save template")
+            }
+            TemplateCropResponse(ok = true, app = app, name = name, width = crop.width, height = crop.height)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    fun listTemplates(): List<String> = templateStore.list()
+
+    fun deleteTemplates(app: String?, name: String?): Int = templateStore.delete(app, name)
+
+    suspend fun probePixel(x: Int, y: Int): String? {
+        val bmp = captureRawBitmap(maxWidth = 1080) ?: return null
+        return try {
+            val px = (x.coerceIn(0, 1000) * (bmp.width - 1) / 1000.0).roundToInt().coerceIn(0, bmp.width - 1)
+            val py = (y.coerceIn(0, 1000) * (bmp.height - 1) / 1000.0).roundToInt().coerceIn(0, bmp.height - 1)
+            val color = bmp.getPixel(px, py)
+            String.format("#%02X%02X%02X", Color.red(color), Color.green(color), Color.blue(color))
+        } catch (_: Throwable) {
+            null
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    suspend fun regionChanged(key: String, x: Int, y: Int, w: Int, h: Int): Boolean {
+        val bmp = captureRawBitmap(maxWidth = 540) ?: return false
+        return try {
+            val gridW = 16
+            val gridH = 16
+            val left = (x.coerceIn(0, 1000) * bmp.width / 1000.0).roundToInt().coerceIn(0, bmp.width - 1)
+            val top = (y.coerceIn(0, 1000) * bmp.height / 1000.0).roundToInt().coerceIn(0, bmp.height - 1)
+            val right = ((x + w).coerceIn(0, 1000) * bmp.width / 1000.0).roundToInt().coerceIn(left + 1, bmp.width)
+            val bottom = ((y + h).coerceIn(0, 1000) * bmp.height / 1000.0).roundToInt().coerceIn(top + 1, bmp.height)
+            val fingerprint = ByteArray(gridW * gridH)
+            for (gy in 0 until gridH) {
+                val sy = top + ((bottom - top) * gy / gridH)
+                for (gx in 0 until gridW) {
+                    val sx = left + ((right - left) * gx / gridW)
+                    val c = bmp.getPixel(sx.coerceIn(0, bmp.width - 1), sy.coerceIn(0, bmp.height - 1))
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    fingerprint[gy * gridW + gx] = (((r * 77) + (g * 150) + (b * 29)) shr 8).toByte()
+                }
+            }
+            val normalizedKey = key.ifBlank { "default" }
+            val prev = regionFingerprints.put(normalizedKey, fingerprint)
+            if (prev == null || prev.size != fingerprint.size) {
+                false
+            } else {
+                var diff = 0L
+                for (i in prev.indices) {
+                    diff += kotlin.math.abs((prev[i].toInt() and 0xFF) - (fingerprint[i].toInt() and 0xFF))
+                }
+                diff.toDouble() / (prev.size.toDouble() * 255.0) > 0.02
+            }
+        } catch (_: Throwable) {
+            false
         } finally {
             bmp.recycle()
         }

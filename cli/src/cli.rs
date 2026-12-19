@@ -37,8 +37,20 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid unlock                      Dismiss working overlay & unlock phone screen
   octodroid canvas [--out path] [--no-screenshot]
                                         Canvas/game-mode nodes + normalized centers + grid screenshot
+  octodroid canvas pixel <x>,<y>        Probe pixel color at normalized 0-1000 coordinate
+  octodroid canvas region [key] [--rect x,y,w,h]
+                                        Baseline/diff a screen region (first call = baseline, changed=false)
   octodroid learn [--limit N] [--reset]
                                         Inspect/reset the learned UI state table
+  octodroid learn --name-state <id> <name>
+                                        Name a learned state (e.g. lobby)
+  octodroid learn --bind <from> <action> <to>
+                                        Bind a named screen action (e.g. lobby "tap img:play" game)
+  octodroid learn --current [--action <action>]
+                                        Classify current screen; llmNeeded is true only for unknown_state
+  octodroid learn --app <pkg> --crop <name> --rect x,y,w,h [--pixels]
+                                        Crop a named element into a per-app template
+  octodroid learn --list-templates | --delete-template <name> [--app <pkg>]
   octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
                   [--cooldown-ms N] [--background] <query>
                                         Register on-device watcher & wait for a UI event
@@ -52,10 +64,11 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                 repeat <step> until <condition> max <N>
                 extract:<name>=<regex>
     Conditions: visible:<selector> | gone:<selector> | text:<substring> | pkg:<package>
+                px:<x>,<y>=<#RRGGBB> | region:changed[:<key>]
     Variables:  $name or ${name} in steps/conditions (set with extract)
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
-    click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
+    click:<selector>                     Click #idx, #res_id, text, spatial (btn:below:Label), img:<name>, ocr:"text"
     long_click:<selector>                Long-press element
     fill:<selector>=<text>               Focus + set text
     press_enter                          Submit focused input (IME Enter / Search)
@@ -334,7 +347,7 @@ pub(crate) fn run() -> Result<(), String> {
             canvas::cmd_canvas(&args[1..], dev_opt)?;
         }
         "learn" | "states" => {
-            cmd_learn(&args[1..])?;
+            cmd_learn(&args[1..], dev_opt)?;
         }
         "do" => {
             let mut fast_batch = false;
@@ -529,9 +542,50 @@ pub(crate) fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_learn(args: &[String]) -> Result<(), String> {
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn parse_rect_arg(raw: &str) -> Result<(i64, i64, i64, i64), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err("--rect expects x,y,w,h".to_string());
+    }
+    let nums: Vec<i64> = parts
+        .iter()
+        .map(|v| {
+            v.parse::<i64>()
+                .map_err(|_| format!("--rect expects numbers, got '{raw}'"))
+        })
+        .collect::<Result<_, _>>()?;
+    if nums.iter().any(|v| *v < 0) || nums[2] <= 0 || nums[3] <= 0 {
+        return Err("--rect requires non-negative x,y and positive w,h".to_string());
+    }
+    Ok((nums[0], nums[1], nums[2], nums[3]))
+}
+
+fn cmd_learn(args: &[String], device_override: Option<&str>) -> Result<(), String> {
     let mut limit = 50usize;
     let mut reset = false;
+    let mut name_state: Option<(String, String)> = None;
+    let mut bind_action: Option<(String, String, String)> = None;
+    let mut current = false;
+    let mut current_action: Option<String> = None;
+    let mut app: Option<String> = None;
+    let mut crop: Option<String> = None;
+    let mut rect: Option<(i64, i64, i64, i64)> = None;
+    let mut pixels = false;
+    let mut list_templates = false;
+    let mut delete_template: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -545,8 +599,85 @@ fn cmd_learn(args: &[String]) -> Result<(), String> {
                     .clamp(1, 1000);
             }
             "--reset" => reset = true,
+            "--name-state" => {
+                let id = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--name-state requires <state_id> <name>".to_string())?
+                    .clone();
+                let name = args
+                    .get(i + 2)
+                    .ok_or_else(|| "--name-state requires <state_id> <name>".to_string())?
+                    .clone();
+                name_state = Some((id, name));
+                i += 2;
+            }
+            "--bind" => {
+                let from = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--bind requires <from> <action> <to>".to_string())?
+                    .clone();
+                let action = args
+                    .get(i + 2)
+                    .ok_or_else(|| "--bind requires <from> <action> <to>".to_string())?
+                    .clone();
+                let to = args
+                    .get(i + 3)
+                    .ok_or_else(|| "--bind requires <from> <action> <to>".to_string())?
+                    .clone();
+                bind_action = Some((from, action, to));
+                i += 3;
+            }
+            "--current" => current = true,
+            "--action" => {
+                i += 1;
+                current_action = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--action requires a value".to_string())?
+                        .clone(),
+                );
+            }
+            "--app" => {
+                i += 1;
+                app = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--app requires a package or app name".to_string())?
+                        .clone(),
+                );
+            }
+            "--crop" => {
+                i += 1;
+                crop = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--crop requires a template name".to_string())?
+                        .clone(),
+                );
+            }
+            "--rect" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--rect requires x,y,w,h".to_string())?;
+                rect = Some(parse_rect_arg(raw)?);
+            }
+            "--pixels" => pixels = true,
+            "--list-templates" => list_templates = true,
+            "--delete-template" => {
+                i += 1;
+                delete_template = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--delete-template requires a name".to_string())?
+                        .clone(),
+                );
+            }
             "-h" | "--help" => {
-                println!("Usage: octodroid learn [--limit N] [--reset]");
+                println!(
+                    "Usage: octodroid learn [--limit N] [--reset]\n\
+                     \x20      octodroid learn --name-state <state_id> <name>\n\
+                     \x20      octodroid learn --bind <from_state> <action> <to_state>\n\
+                     \x20      octodroid learn --current [--action <action>]\n\
+                     \x20      octodroid learn --app <pkg> --crop <name> --rect x,y,w,h [--pixels]\n\
+                     \x20      octodroid learn --list-templates | --delete-template <name> [--app <pkg>]"
+                );
                 return Ok(());
             }
             other if other.starts_with("--limit=") => {
@@ -555,11 +686,100 @@ fn cmd_learn(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "--limit expects a number".to_string())?
                     .clamp(1, 1000);
             }
+            other if other.starts_with("--action=") => {
+                current_action = Some(other[9..].to_string());
+            }
+            other if other.starts_with("--rect=") => {
+                rect = Some(parse_rect_arg(&other[7..])?);
+            }
             other => return Err(format!("Unknown learn flag: {other}")),
         }
         i += 1;
     }
+
     let path = learn::table_path();
+
+    // Template teaching / inspection talks to the phone bridge.
+    if list_templates || delete_template.is_some() || crop.is_some() || rect.is_some() {
+        let (url, token) = resolve_connection_for(device_override)?;
+        if let Some(name) = delete_template {
+            let mut query = format!("name={}", encode_query(&name));
+            if let Some(a) = app.as_deref().filter(|a| !a.trim().is_empty()) {
+                query.push_str(&format!("&app={}", encode_query(a.trim())));
+            }
+            let (status, body) =
+                http_request(&url, &token, "DELETE", &format!("/templates?{query}"), None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("Template delete failed (HTTP {status})"));
+            }
+            return Ok(());
+        }
+        if list_templates {
+            let (status, body) = http_request(&url, &token, "GET", "/templates", None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("Template list failed (HTTP {status})"));
+            }
+            return Ok(());
+        }
+        let name =
+            crop.ok_or_else(|| "--crop <name> is required to learn a template".to_string())?;
+        let app_name = app
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| "--app <package> is required to learn a template".to_string())?;
+        let (x, y, w, h) =
+            rect.ok_or_else(|| "--rect x,y,w,h is required to learn a template".to_string())?;
+        let payload = format!(
+            "{{\"app\":{},\"name\":{},\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"percent\":{}}}",
+            json_escape(app_name),
+            json_escape(&name),
+            !pixels
+        );
+        let (status, body) = http_request(&url, &token, "POST", "/templates", Some(&payload))?;
+        println!("{body}");
+        if status >= 400 {
+            return Err(format!("Template crop failed (HTTP {status})"));
+        }
+        return Ok(());
+    }
+
+    if let Some((state_ref, name)) = name_state {
+        let id = learn::name_state_at(&path, &state_ref, &name)?;
+        println!(
+            "{}",
+            json!({"ok": true, "id": id, "name": name.trim(), "tablePath": path.display().to_string()})
+        );
+        return Ok(());
+    }
+    if let Some((from, action, to)) = bind_action {
+        let (from_id, to_id) = learn::bind_action_at(&path, &from, &action, &to, learn::now_ms())?;
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "from": from_id,
+                "action": action.trim(),
+                "to": to_id,
+                "tablePath": path.display().to_string(),
+            })
+        );
+        return Ok(());
+    }
+    if current {
+        let (url, token) = resolve_connection_for(device_override)?;
+        let state = ui::fetch_state(&url, &token)?;
+        let mut out = learn::classify_state_at(&path, &state, current_action.as_deref())?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ok".to_string(), json!(true));
+            obj.insert("tablePath".to_string(), json!(path.display().to_string()));
+        }
+        println!("{out}");
+        return Ok(());
+    }
+
     if reset {
         learn::reset_table_at(&path)?;
         println!(

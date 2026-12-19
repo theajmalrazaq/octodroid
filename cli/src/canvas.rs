@@ -91,7 +91,110 @@ pub fn canvas_response(
     })
 }
 
+fn parse_xy(raw: &str) -> Result<(u32, u32), String> {
+    let (xs, ys) = raw
+        .split_once(',')
+        .ok_or_else(|| format!("Expected x,y in 0-1000, got '{raw}'"))?;
+    let x: u32 = xs
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid x in '{raw}'"))?;
+    let y: u32 = ys
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid y in '{raw}'"))?;
+    if x > 1000 || y > 1000 {
+        return Err(format!("Coordinates must be 0-1000, got '{raw}'"));
+    }
+    Ok((x, y))
+}
+
+fn parse_rect(raw: &str) -> Result<(u32, u32, u32, u32), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err("Expected x,y,w,h".to_string());
+    }
+    let nums: Vec<u32> = parts
+        .iter()
+        .map(|v| {
+            v.parse::<u32>()
+                .map_err(|_| format!("Invalid rect '{raw}'"))
+        })
+        .collect::<Result<_, _>>()?;
+    if nums.iter().any(|v| *v > 1000) || nums[2] == 0 || nums[3] == 0 {
+        return Err(format!(
+            "Rect coordinates must be 0-1000 with w,h > 0: '{raw}'"
+        ));
+    }
+    Ok((nums[0], nums[1], nums[2], nums[3]))
+}
+
 pub fn cmd_canvas(args: &[String], device_override: Option<&str>) -> Result<(), String> {
+    if let Some(first) = args.first().map(|s| s.as_str()) {
+        if first == "pixel" {
+            let target = args
+                .get(1)
+                .ok_or_else(|| "Usage: octodroid canvas pixel <x>,<y>".to_string())?;
+            let (x, y) = parse_xy(target)?;
+            let (url, token) = crate::http::resolve_connection_for(device_override)?;
+            let path = format!("/pixel?x={x}&y={y}");
+            let (status, body) = http_request(&url, &token, "GET", &path, None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("Pixel probe failed (HTTP {status})"));
+            }
+            return Ok(());
+        }
+        if first == "region" {
+            let key = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let mut rect = (0u32, 0u32, 1000u32, 1000u32);
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--rect" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--rect requires x,y,w,h".to_string())?;
+                        rect = parse_rect(raw)?;
+                    }
+                    other if other.starts_with("--rect=") => {
+                        rect = parse_rect(&other[7..])?;
+                    }
+                    "-h" | "--help" => {
+                        println!("Usage: octodroid canvas region [key] [--rect x,y,w,h]");
+                        return Ok(());
+                    }
+                    other => return Err(format!("Unknown canvas region flag: {other}")),
+                }
+                i += 1;
+            }
+            let (url, token) = crate::http::resolve_connection_for(device_override)?;
+            let encoded: String = key
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            let path = format!(
+                "/region?key={encoded}&x={}&y={}&w={}&h={}",
+                rect.0, rect.1, rect.2, rect.3
+            );
+            let (status, body) = http_request(&url, &token, "GET", &path, None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("Region probe failed (HTTP {status})"));
+            }
+            return Ok(());
+        }
+    }
     let mut out_path = "/tmp/octodroid_canvas.jpg".to_string();
     let mut no_screenshot = false;
     let mut i = 0usize;
@@ -235,6 +338,19 @@ mod tests {
             ],
         );
         assert!(is_sparse_state(&webview));
+    }
+
+    #[test]
+    fn parses_pixel_and_region_arguments() {
+        assert_eq!(parse_xy("500,250").unwrap(), (500, 250));
+        assert_eq!(parse_xy(" 0 , 1000 ").unwrap(), (0, 1000));
+        assert!(parse_xy("500").is_err());
+        assert!(parse_xy("1001,0").is_err());
+        assert!(parse_xy("a,b").is_err());
+        assert_eq!(parse_rect("10,20,300,400").unwrap(), (10, 20, 300, 400));
+        assert!(parse_rect("10,20,0,40").is_err());
+        assert!(parse_rect("1,2,3").is_err());
+        assert!(parse_rect("1,2,3,9999").is_err());
     }
 
     #[test]

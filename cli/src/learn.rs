@@ -31,6 +31,8 @@ pub struct LearnedState {
     pub package_name: String,
     pub signature: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
     pub res_ids: Vec<String>,
@@ -179,6 +181,7 @@ impl StateTable {
                 id: key.clone(),
                 package_name: state.package_name.clone(),
                 signature: format!("{}:{}", state.package_name, labels.join("|")),
+                name: String::new(),
                 labels: labels.clone(),
                 res_ids: res_ids.clone(),
                 seen: 0,
@@ -232,6 +235,142 @@ impl StateTable {
         (from, to)
     }
 
+    /// Resolve a state reference: exact id, or unique case-insensitive name.
+    pub fn resolve_ref(&self, reference: &str) -> Option<String> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.states.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        self.states
+            .values()
+            .find(|s| !s.name.is_empty() && s.name.eq_ignore_ascii_case(trimmed))
+            .map(|s| s.id.clone())
+    }
+
+    pub fn name_state(&mut self, state_ref: &str, name: &str) -> Result<String, String> {
+        let id = self
+            .resolve_ref(state_ref)
+            .ok_or_else(|| format!("Unknown state '{state_ref}'"))?;
+        let clean: String = name.trim().chars().take(60).collect();
+        if clean.is_empty() {
+            return Err("State name cannot be empty".to_string());
+        }
+        if let Some(other) = self
+            .states
+            .values()
+            .find(|s| s.id != id && !s.name.is_empty() && s.name.eq_ignore_ascii_case(&clean))
+        {
+            return Err(format!(
+                "State name '{clean}' is already used by {}",
+                other.id
+            ));
+        }
+        if let Some(entry) = self.states.get_mut(&id) {
+            entry.name = clean;
+        }
+        Ok(id)
+    }
+
+    pub fn bind_action(
+        &mut self,
+        from_ref: &str,
+        action: &str,
+        to_ref: &str,
+        now_ms: u64,
+    ) -> Result<(String, String), String> {
+        let from = self
+            .resolve_ref(from_ref)
+            .ok_or_else(|| format!("Unknown source state '{from_ref}'"))?;
+        let to = self
+            .resolve_ref(to_ref)
+            .ok_or_else(|| format!("Unknown target state '{to_ref}'"))?;
+        let action_key = action.trim().to_string();
+        if action_key.is_empty() {
+            return Err("Action cannot be empty".to_string());
+        }
+        let entry = self
+            .states
+            .get_mut(&from)
+            .ok_or_else(|| format!("Unknown source state '{from_ref}'"))?;
+        let edge = entry
+            .actions
+            .entry(action_key.clone())
+            .or_insert_with(|| LearnedAction {
+                action: action_key.clone(),
+                target: to.clone(),
+                count: 0,
+                last_used_ms: 0,
+            });
+        edge.target = to.clone();
+        edge.count = edge.count.max(1);
+        edge.last_used_ms = now_ms;
+        Ok((from, to))
+    }
+
+    /// Classify the current screen against the learned table. Only an unknown
+    /// state sets `llmNeeded: true`, so callers can wake an LLM selectively.
+    pub fn classify_current(&self, state: &ScreenState, action: Option<&str>) -> Value {
+        let key = state_key(state);
+        let Some(learned) = self.states.get(&key) else {
+            let (labels, res_ids) = state_labels(state);
+            return json!({
+                "status": "unknown_state",
+                "llmNeeded": true,
+                "known": false,
+                "id": key,
+                "packageName": state.package_name,
+                "observed": {"labels": labels, "resIds": res_ids},
+                "hint": "Screen is not in the state table; ask the LLM for the next action.",
+            });
+        };
+        let actions: Vec<Value> = learned
+            .actions
+            .values()
+            .filter(|a| a.count > 0)
+            .map(|a| {
+                let target_name = self
+                    .states
+                    .get(&a.target)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                json!({
+                    "action": a.action,
+                    "target": a.target,
+                    "targetName": target_name,
+                    "count": a.count,
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "status": "known_state",
+            "llmNeeded": false,
+            "known": true,
+            "id": learned.id,
+            "name": learned.name,
+            "packageName": learned.package_name,
+            "seen": learned.seen,
+            "actions": actions,
+        });
+        if let Some(act) = action.map(str::trim).filter(|a| !a.is_empty()) {
+            out["action"] = json!(act);
+            if let Some(edge) = learned.actions.get(act) {
+                let target = self.states.get(&edge.target);
+                out["actionFound"] = json!(true);
+                out["nextState"] = json!({
+                    "id": edge.target,
+                    "name": target.map(|s| s.name.clone()).unwrap_or_default(),
+                    "seen": target.map(|s| s.seen).unwrap_or(0),
+                });
+            } else {
+                out["actionFound"] = json!(false);
+            }
+        }
+        out
+    }
+
     pub fn summary(&self, limit: usize) -> Value {
         let mut states: Vec<&LearnedState> = self.states.values().collect();
         states.sort_by(|a, b| {
@@ -253,9 +392,15 @@ impl StateTable {
                     .values()
                     .filter(|a| a.count > 0)
                     .map(|a| {
+                        let target_name = self
+                            .states
+                            .get(&a.target)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
                         json!({
                             "action": a.action,
                             "target": a.target,
+                            "targetName": target_name,
                             "count": a.count,
                             "lastUsedMs": a.last_used_ms,
                         })
@@ -263,6 +408,7 @@ impl StateTable {
                     .collect();
                 json!({
                     "id": s.id,
+                    "name": s.name,
                     "packageName": s.package_name,
                     "labels": s.labels,
                     "resIds": s.res_ids,
@@ -320,6 +466,35 @@ pub fn reset_table_at(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not reset state table '{}': {e}", path.display()))?;
     }
     Ok(())
+}
+
+pub fn name_state_at(path: &Path, state_ref: &str, name: &str) -> Result<String, String> {
+    let mut table = StateTable::load(path)?;
+    let id = table.name_state(state_ref, name)?;
+    table.save(path)?;
+    Ok(id)
+}
+
+pub fn bind_action_at(
+    path: &Path,
+    from_ref: &str,
+    action: &str,
+    to_ref: &str,
+    now_ms: u64,
+) -> Result<(String, String), String> {
+    let mut table = StateTable::load(path)?;
+    let pair = table.bind_action(from_ref, action, to_ref, now_ms)?;
+    table.save(path)?;
+    Ok(pair)
+}
+
+pub fn classify_state_at(
+    path: &Path,
+    state: &ScreenState,
+    action: Option<&str>,
+) -> Result<Value, String> {
+    let table = StateTable::load(path)?;
+    Ok(table.classify_current(state, action))
 }
 
 #[cfg(test)]
@@ -490,6 +665,68 @@ mod tests {
         let path = temp_table("corrupt");
         fs::write(&path, "not json").unwrap();
         assert!(StateTable::load(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+    #[test]
+    fn names_states_binds_named_actions_and_classifies_unknown() {
+        let path = temp_table("named");
+        let lobby = screen(
+            "com.game",
+            vec![node(1, "android.widget.Button", "Play", "", 0)],
+        );
+        let game = screen(
+            "com.game",
+            vec![node(1, "android.widget.TextView", "Level 1", "", 0)],
+        );
+        let unknown = screen(
+            "com.game",
+            vec![node(1, "android.widget.TextView", "Shop", "", 0)],
+        );
+        let lobby_id = observe_state_at(&path, &lobby, 1).unwrap().id;
+        let game_id = observe_state_at(&path, &game, 2).unwrap().id;
+        assert_eq!(name_state_at(&path, &lobby_id, "lobby").unwrap(), lobby_id);
+        assert_eq!(name_state_at(&path, &game_id, "Game").unwrap(), game_id);
+        // Duplicate names rejected; unknown refs rejected.
+        assert!(name_state_at(&path, &game_id, "LOBBY").is_err());
+        assert!(name_state_at(&path, "nope", "x").is_err());
+
+        // Bind a canvas action between named states.
+        let (from, to) = bind_action_at(&path, "lobby", "tap img:play", "Game", 50).unwrap();
+        assert_eq!(from, lobby_id);
+        assert_eq!(to, game_id);
+
+        let summary = list_table_at(&path, 10).unwrap();
+        let lobby_summary = summary["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == lobby_id.as_str())
+            .unwrap();
+        assert_eq!(lobby_summary["name"], "lobby");
+        assert_eq!(lobby_summary["actions"][0]["action"], "tap img:play");
+        assert_eq!(lobby_summary["actions"][0]["targetName"], "Game");
+
+        let known = classify_state_at(&path, &lobby, Some("tap img:play")).unwrap();
+        assert_eq!(known["status"], "known_state");
+        assert_eq!(known["llmNeeded"], false);
+        assert_eq!(known["name"], "lobby");
+        assert_eq!(known["actionFound"], true);
+        assert_eq!(known["nextState"]["name"], "Game");
+        assert_eq!(known["nextState"]["id"], game_id);
+
+        let known_missing = classify_state_at(&path, &lobby, Some("tap img:bogus")).unwrap();
+        assert_eq!(known_missing["status"], "known_state");
+        assert_eq!(known_missing["llmNeeded"], false);
+        assert_eq!(known_missing["actionFound"], false);
+
+        let unknown_out = classify_state_at(&path, &unknown, Some("tap:#1")).unwrap();
+        assert_eq!(unknown_out["status"], "unknown_state");
+        assert_eq!(unknown_out["llmNeeded"], true);
+        assert_eq!(unknown_out["known"], false);
+        assert_eq!(unknown_out["observed"]["labels"][0], "Shop");
+
+        assert!(bind_action_at(&path, "lobby", "", "Game", 1).is_err());
+        assert!(bind_action_at(&path, "lobby", "x", "missing", 1).is_err());
         let _ = fs::remove_file(&path);
     }
 }

@@ -31,6 +31,33 @@ fn resolve_basic<'a>(raw: &str, nodes: &'a [UiNode]) -> Option<&'a UiNode> {
     if trimmed.is_empty() {
         return None;
     }
+    let lower_prefix = trimmed.to_ascii_lowercase();
+    if lower_prefix.starts_with("img:") {
+        let name = trimmed[4..].trim();
+        if name.is_empty() {
+            return None;
+        }
+        let label = format!("img:{name}");
+        return nodes
+            .iter()
+            .find(|n| {
+                n.cls.eq_ignore_ascii_case("Template")
+                    && (n.label.eq_ignore_ascii_case(&label) || n.desc.eq_ignore_ascii_case(name))
+            })
+            .or_else(|| nodes.iter().find(|n| n.label.eq_ignore_ascii_case(&label)));
+    }
+    if lower_prefix.starts_with("ocr:") {
+        let needle = trimmed[4..].trim().trim_matches('"');
+        if needle.is_empty() {
+            return None;
+        }
+        let needle_l = needle.to_lowercase();
+        return nodes.iter().find(|n| {
+            n.cls.eq_ignore_ascii_case("OCR")
+                && (n.label.to_lowercase().contains(&needle_l)
+                    || n.desc.to_lowercase().contains(&needle_l))
+        });
+    }
 
     // #12 -> 1-based node id
     if let Some(rest) = trimmed.strip_prefix('#') {
@@ -231,6 +258,45 @@ mod tests {
         assert!(resolve("", &nodes).is_none());
         assert!(resolve("#999", &nodes).is_none());
         assert!(resolve("btn:Email", &nodes).is_none());
+    }
+
+    #[test]
+    fn resolves_canvas_template_and_ocr_selectors() {
+        let mut nodes = sample();
+        nodes.push(UiNode {
+            id: 9,
+            cls: "Template".into(),
+            label: "img:attack".into(),
+            bounds: NodeBounds {
+                left: 100,
+                top: 100,
+                right: 180,
+                bottom: 180,
+            },
+            clickable: true,
+            ..Default::default()
+        });
+        nodes.push(UiNode {
+            id: 10,
+            cls: "OCR".into(),
+            label: "Victory!".into(),
+            bounds: NodeBounds {
+                left: 300,
+                top: 900,
+                right: 700,
+                bottom: 980,
+            },
+            clickable: true,
+            ..Default::default()
+        });
+        assert_eq!(resolve("img:attack", &nodes).unwrap().id, 9);
+        assert_eq!(resolve("IMG:attack", &nodes).unwrap().id, 9);
+        assert_eq!(resolve("ocr:victory", &nodes).unwrap().id, 10);
+        assert_eq!(resolve("ocr:\"Victory\"", &nodes).unwrap().id, 10);
+        assert!(resolve("img:missing", &nodes).is_none());
+        assert!(resolve("ocr:defeat", &nodes).is_none());
+        // OCR selector must not match non-OCR nodes.
+        assert!(resolve("ocr:Save", &nodes).is_none());
     }
 
     #[test]
