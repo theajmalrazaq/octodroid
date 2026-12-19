@@ -580,7 +580,7 @@ fn is_dialog_package(pkg: &str) -> bool {
         || p.contains("com.google.android.gms")
 }
 
-fn dialog_context_present(state: &ui::ScreenState) -> bool {
+pub(crate) fn dialog_context_present(state: &ui::ScreenState) -> bool {
     if is_dialog_package(&state.package_name) {
         return true;
     }
@@ -601,7 +601,7 @@ fn dialog_context_present(state: &ui::ScreenState) -> bool {
     permission_dialog || crash_dialog
 }
 
-fn detect_dialog_button(state: &ui::ScreenState, target_query: &str) -> Option<UiNode> {
+pub(crate) fn detect_dialog_button(state: &ui::ScreenState, target_query: &str) -> Option<UiNode> {
     if !dialog_context_present(state) {
         return None;
     }

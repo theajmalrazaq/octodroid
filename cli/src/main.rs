@@ -5,6 +5,7 @@ mod devices;
 mod http;
 mod ocr;
 mod output;
+mod plan;
 mod qa;
 mod selector;
 mod smart;

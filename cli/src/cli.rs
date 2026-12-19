@@ -5,6 +5,7 @@ use crate::devices;
 use crate::http::*;
 use crate::ocr::*;
 use crate::output::*;
+use crate::plan;
 use crate::qa;
 use crate::smart;
 use crate::steps::*;
@@ -31,7 +32,15 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
-  octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
+  octodroid do [--fast] [--compact] [--verbose] [--recover]
+               [--on-unexpected dismiss|stop|ask] [--until-surprise]
+               <step1> [<step2> ...]
+    Statements: <step> [expect <condition>]
+                if <condition> then <step>
+                repeat <step> until <condition> max <N>
+                extract:<name>=<regex>
+    Conditions: visible:<selector> | gone:<selector> | text:<substring> | pkg:<package>
+    Variables:  $name or ${name} in steps/conditions (set with extract)
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
     click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
@@ -310,61 +319,111 @@ pub(crate) fn run() -> Result<(), String> {
             let mut compact = false;
             let mut verbose = false;
             let mut recover = false;
-            let mut steps = Vec::new();
-            for arg in &args[1..] {
-                match arg.as_str() {
+            let mut until_surprise = false;
+            let mut on_unexpected = plan::UnexpectedPolicy::Stop;
+            let mut raw_tokens: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--fast" => fast_batch = true,
                     "--compact" => compact = true,
                     "--verbose" => verbose = true,
                     "--recover" => recover = true,
-                    _ => steps.push(arg.clone()),
+                    "--until-surprise" => until_surprise = true,
+                    "--on-unexpected" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or_else(|| {
+                            "--on-unexpected requires dismiss|stop|ask".to_string()
+                        })?;
+                        on_unexpected = plan::UnexpectedPolicy::parse(raw)?;
+                    }
+                    other if other.starts_with("--on-unexpected=") => {
+                        on_unexpected = plan::UnexpectedPolicy::parse(&other[16..])?;
+                    }
+                    other => raw_tokens.push(other.to_string()),
                 }
+                i += 1;
             }
-            if steps.is_empty() {
+            if raw_tokens.is_empty() {
                 return Err(
-                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]"
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] [--on-unexpected dismiss|stop|ask] [--until-surprise] <step1> [<step2> ...]"
                         .to_string(),
                 );
             }
-            let mut has_smart = false;
-            for step in &steps {
-                if smart::parse_smart_step(step)?.is_some() {
-                    has_smart = true;
-                }
-            }
+            let statements = plan::assemble_statements(&raw_tokens)?;
+            let parsed_steps = plan::parse_statements(&statements)?;
+            let plan_mode = until_surprise
+                || on_unexpected != plan::UnexpectedPolicy::Stop
+                || parsed_steps.iter().any(|s| s.has_plan_feature());
             let (url, token) = resolve_connection_for(dev_opt)?;
-            if recover || has_smart {
-                let (ok, response) =
-                    smart::execute_custom_do(&url, &token, &steps, fast_batch, verbose, recover)?;
-                let raw_body = response.to_string();
+            if plan_mode {
+                let opts = plan::PlanOptions {
+                    fast_batch,
+                    verbose,
+                    recover,
+                    policy: on_unexpected,
+                    until_surprise,
+                };
+                let (ok, response) = plan::execute_live(&url, &token, &parsed_steps, &opts)?;
                 let body = if compact {
-                    compact_act_response(&raw_body)
+                    plan::compact_plan_response(&response)
                 } else {
-                    raw_body
+                    response.to_string()
                 };
                 println!("{body}");
                 if !ok {
-                    return Err("Action failed".to_string());
+                    let err = response
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Plan failed");
+                    return Err(err.to_string());
                 }
             } else {
-                let mut action_jsons = Vec::with_capacity(steps.len());
-                for step in &steps {
-                    action_jsons.push(step_to_action_json(step)?);
+                let mut has_smart = false;
+                for step in &statements {
+                    if smart::parse_smart_step(step)?.is_some() {
+                        has_smart = true;
+                    }
                 }
-                let payload = format!(
-                    "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
-                    action_jsons.join(",")
-                );
-                let (status, raw_body) =
-                    http_request(&url, &token, "POST", "/act", Some(&payload))?;
-                let body = if compact {
-                    compact_act_response(&raw_body)
+                if recover || has_smart {
+                    let (ok, response) = smart::execute_custom_do(
+                        &url,
+                        &token,
+                        &statements,
+                        fast_batch,
+                        verbose,
+                        recover,
+                    )?;
+                    let raw_body = response.to_string();
+                    let body = if compact {
+                        compact_act_response(&raw_body)
+                    } else {
+                        raw_body
+                    };
+                    println!("{body}");
+                    if !ok {
+                        return Err("Action failed".to_string());
+                    }
                 } else {
-                    raw_body
-                };
-                println!("{body}");
-                if status >= 400 || body.contains("\"ok\":false") {
-                    return Err(format!("Action failed (HTTP {status})"));
+                    let mut action_jsons = Vec::with_capacity(statements.len());
+                    for step in &statements {
+                        action_jsons.push(step_to_action_json(step)?);
+                    }
+                    let payload = format!(
+                        "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
+                        action_jsons.join(",")
+                    );
+                    let (status, raw_body) =
+                        http_request(&url, &token, "POST", "/act", Some(&payload))?;
+                    let body = if compact {
+                        compact_act_response(&raw_body)
+                    } else {
+                        raw_body
+                    };
+                    println!("{body}");
+                    if status >= 400 || body.contains("\"ok\":false") {
+                        return Err(format!("Action failed (HTTP {status})"));
+                    }
                 }
             }
         }

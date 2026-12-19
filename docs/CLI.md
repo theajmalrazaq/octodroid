@@ -21,7 +21,9 @@ octodroid screenshot [--grid] [--som] [path]
                                       # Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
 octodroid ocr                         # Screenshot + Tesseract OCR
 octodroid unlock                      # Hide working overlay / release touch lock
-octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
+octodroid do [--fast] [--compact] [--verbose] [--recover]
+             [--on-unexpected dismiss|stop|ask] [--until-surprise]
+             <step1> [<step2> ...]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers (APK install, pm grant/clear, setup)
 octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
@@ -35,6 +37,9 @@ octodroid sdk                         # Print the built-in CLI cheatsheet
 - `--compact` — return only `{"ok", "captured", "error", "diffText"}` plus diagnostics/recoveries when relevant.
 - `--verbose` — keep per-action diffs in the outcome list.
 - `--recover` — on a failed `click`/`fill`/`wait_for`/`smart_*`, re-observe, dismiss common system dialogs, scroll, fuzzy-resolve the selector, and retry once.
+- `--on-unexpected dismiss|stop|ask` — what to do when a guarded plan hits an unexpected dialog, failed action, or failed postcondition. `stop` (default) ends immediately with the diff; `dismiss` clicks a safe system-dialog button and retries (bounded); `ask` triggers `hitl:` and waits for the user, then retries. Re-checking a failed postcondition never replays the preceding action.
+- `--until-surprise` — check for unexpected system/permission dialogs before each statement and stop (or apply `--on-unexpected`) on the first surprise instead of running the next step blindly.
+- Guarded plan responses include `checkpoints` (per-step ok/expect/detail/diff), `variables` (from `extract`), and `surprises` (unexpected states/interventions).
 
 Example compact output:
 
@@ -71,7 +76,35 @@ Example compact output:
 | `back`, `home`, `recents`, `dismiss`, `hide_keyboard` | System/overlay actions |
 | `hitl:<reason>` / `wait_human:<reason>` | Release touch and wait for user input; overlay shows reason + **Resume** |
 
-Bare strings passed to `octodroid do` default to `click:<string>`.
+Bare strings passed to `octodroid do` default to `click:<string>`. Space-separated action syntax (`click btn:Login`, `fill edit:below:Email value`) is also accepted.
+
+### Guarded scripts
+
+Statements can carry postconditions, control flow, and extracted variables in one `do` call. Quote statements that contain spaces; unquoted keywords (`if ... then ...`, `repeat ... until ... max N`, `expect ...`) are reassembled too.
+
+```bash
+octodroid do --compact --until-surprise \
+  "launch com.mail" \
+  "click btn:Login expect visible:Email" \
+  "extract:mail=([a-z]+@example\.com)" \
+  "fill edit:below:Email=$mail" \
+  "if visible:Allow then click btn:Allow" \
+  "repeat click btn:Next until visible:Done max 8" \
+  "click btn:Send expect visible:Sent"
+```
+
+- `expect <condition>` after any step: checks the live `/nodes` tree and stops with the current diff if the condition is false.
+- Conditions: `visible:<selector>`, `gone:<selector>`, `text:<substring>`, `pkg:<package>`, and `!<condition>` for negation. Selector syntax matches `click:` selectors.
+- `if <condition> then <step>` — runs the step only when the condition holds; skipped branches are recorded in `checkpoints`.
+- `repeat <step> until <condition> max <N>` — runs the step again until the condition holds; default max is 10, allowed range 1–1000. Reaching max stops cleanly with a `loop_limit` surprise.
+- `extract:<name>=<regex>` — captures the first group (or whole match) from the current screen labels/descriptions into `$name` / `${name}`. Undefined variables are an error; invalid regexes are rejected before any action runs.
+- `--on-unexpected` retries are bounded to two interventions per step.
+
+Example guarded mismatch output:
+
+```json
+{"ok":false,"error":"Expected 'visible:Email' after click:btn:Login was not satisfied","checkpoints":[{"index":1,"step":"click:btn:Login","ok":false,"expect":"visible:Email","diff":"pkg=com.mail diff (+1 ~1 -1 =2)"}],"diffText":"pkg=com.mail diff (+1 ~1 -1 =2)","surprises":[{"kind":"expectation_failed","policy":"stop","resolved":false}]}
+```
 
 ## Selectors
 
@@ -144,6 +177,14 @@ octodroid do --compact --recover "smart_click:optimize storage" "smart_wait:Stor
 
 # Extract a value
 octodroid do --compact "launch:Settings" "wait_for:Battery" "click:Battery" "capture:Battery=([0-9]+%)"
+
+# Guarded script with postconditions and extracted variable
+octodroid do --compact --until-surprise --on-unexpected dismiss \
+  "launch com.mail" \
+  "click btn:Login expect visible:Email" \
+  "extract:code=OTP: ?([0-9]{6})" \
+  "fill edit:below:OTP=$code" \
+  "click btn:Verify expect visible:Inbox"
 
 # Human-in-the-loop (blocks until the user taps Resume on the phone)
 octodroid do --compact "hitl:Complete the 2FA prompt on the phone"

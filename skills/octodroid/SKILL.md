@@ -39,7 +39,8 @@ octodroid find [--role btn|edit|any] [--limit N] <query>
 octodroid screenshot [--grid] [--som] [path]
 octodroid ocr                       # screenshot + Tesseract OCR (tesseract-ocr required)
 octodroid unlock                    # hide working overlay / release touch lock
-octodroid do [--fast] [--compact] [--verbose] [--recover] <step>...
+octodroid do [--fast] [--compact] [--verbose] [--recover]
+             [--on-unexpected dismiss|stop|ask] [--until-surprise] <step>...
 octodroid pair <URL> <TOKEN>
 octodroid daemon [status|stop]
 octodroid sdk                       # built-in cheatsheet
@@ -49,6 +50,7 @@ octodroid sdk                       # built-in cheatsheet
 - `do --compact`: short JSON result with captured values and final `diffText`.
 - `do --verbose`: keep per-action diffs for debugging.
 - `do --recover`: bounded recovery (dismiss, scroll, fuzzy-resolve) for recoverable failures.
+- `do --on-unexpected dismiss|stop|ask` + `--until-surprise`: guarded-script policy for unexpected dialogs, failed actions, and failed postconditions.
 - Connection overrides: `OCTODROID_URL` / `OCTODROID_TOKEN` (else `~/.octodroid_bridge.json`).
 - Tuning: `OCTODROID_SMART_SCROLLS` (default 2), `OCTODROID_RECOVER_SCROLLS` (default 4), `OCTODROID_SMART_WAIT_MS` (default 5000), `OCTODROID_TIMEOUT_SECS` (default 300).
 
@@ -73,6 +75,30 @@ octodroid sdk                       # built-in cheatsheet
 | `drag:...` / `drag_pct:...` | Multi-point path `x1,y1;x2,y2[;...][@ms]` |
 | `back`, `home`, `recents`, `dismiss`, `hide_keyboard` | Key/system/overlay actions |
 | `hitl:<reason>` (alias `wait_human:`) | Wait for human input; phone shows reason + Resume |
+
+## Guarded scripts
+
+Use guarded statements when a flow has several steps and you want one CLI call that stops with a useful diff at the first mismatch:
+
+- `<step> expect <condition>` — postcondition checked against `/nodes` after the step.
+- Conditions: `visible:<selector>`, `gone:<selector>`, `text:<substring>`, `pkg:<package>`, `!<condition>`.
+- `if <condition> then <step>` — conditional step.
+- `repeat <step> until <condition> max <N>` — bounded loop (default max 10).
+- `extract:<name>=<regex>` — capture a variable from screen text; use `$name` or `${name}` in later steps/conditions.
+- `--on-unexpected stop|dismiss|ask` (default `stop`) — stop with diff, dismiss a safe dialog and retry, or call `hitl:` and retry.
+- `--until-surprise` — proactively check for unexpected system dialogs before each statement.
+- Plan output includes `checkpoints`, `variables`, `surprises`, and final `diffText`. Postcondition retries never replay the preceding action.
+
+```bash
+octodroid do --compact --until-surprise --on-unexpected dismiss \
+  "launch com.mail" \
+  "click btn:Login expect visible:Email" \
+  "extract:code=OTP: ?([0-9]{6})" \
+  "fill edit:below:OTP=$code" \
+  "if visible:Allow then click btn:Allow" \
+  "repeat click btn:Next until visible:Done max 8" \
+  "click btn:Verify expect visible:Inbox"
+```
 
 ## Recipes
 
