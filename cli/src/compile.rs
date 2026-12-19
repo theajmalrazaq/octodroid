@@ -315,8 +315,13 @@ pub fn save_skill(path: &Path, skill: &SkillFile) -> Result<(), String> {
     fs::write(path, raw).map_err(|e| format!("Could not write '{}': {e}", path.display()))
 }
 
-fn param_regex() -> Regex {
-    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex")
+fn param_regex() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("constant param regex is valid")
+    })
 }
 
 pub fn param_names_in(text: &str) -> Vec<String> {
@@ -340,7 +345,9 @@ pub fn interpolate_params(input: &str, vars: &HashMap<String, String>) -> Result
     let mut out = String::with_capacity(input.len());
     let mut last = 0usize;
     for caps in re.captures_iter(input) {
-        let whole = caps.get(0).unwrap();
+        let Some(whole) = caps.get(0) else {
+            continue;
+        };
         let name = caps
             .get(1)
             .or_else(|| caps.get(2))
