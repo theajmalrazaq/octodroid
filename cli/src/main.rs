@@ -11,7 +11,6 @@ mod graph;
 mod http;
 mod interrupt;
 mod learn;
-mod mcp;
 mod ocr;
 mod output;
 mod plan;

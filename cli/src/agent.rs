@@ -1399,39 +1399,6 @@ pub fn run_agent(
     }
 }
 
-/// Start a task in a background thread (used by the MCP server).
-pub fn spawn_task(
-    mut task: TaskRecord,
-    device_override: Option<String>,
-    llm_config: LlmConfig,
-    dir: PathBuf,
-) -> Result<TaskRecord, String> {
-    save_task_at(&dir, &task)?;
-    let queued = task.clone();
-    let id = task.id.clone();
-    std::thread::spawn(move || {
-        let connection = devices::resolve_device(device_override.as_deref());
-        let (url, token) = match connection {
-            Ok(d) => (d.url, d.token),
-            Err(e) => {
-                task.status = "failed".to_string();
-                task.succeeded = Some(false);
-                task.error = Some(e.clone());
-                task.message = e;
-                task.finished_at_ms = Some(now_ms());
-                let _ = save_task_at(&dir, &task);
-                return;
-            }
-        };
-        let mut backend = LiveBackend { url, token };
-        let mut llm = OpenAiLlm::new(llm_config);
-        run_agent(&mut task, &mut backend, &mut llm, Some(&dir));
-        let _ = save_task_at(&dir, &task);
-        let _ = id;
-    });
-    Ok(queued)
-}
-
 // ---------------------------------------------------------------------------
 // CLI commands
 // ---------------------------------------------------------------------------

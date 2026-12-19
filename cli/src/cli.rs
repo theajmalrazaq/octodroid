@@ -8,7 +8,6 @@ use crate::daemon::*;
 use crate::devices;
 use crate::http::*;
 use crate::learn;
-use crate::mcp;
 use crate::ocr::*;
 use crate::output::*;
 use crate::plan;
@@ -42,7 +41,6 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
   octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
                                         Inspect or control persisted agent tasks (~/.octodroid_tasks)
-  octodroid mcp                         Run the MCP stdio server (run_task, get_task_status, trajectory, act)
   octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -167,9 +165,6 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "tasks" | "task-list" => {
             agent::cmd_tasks(&args[1..])?;
-        }
-        "mcp" => {
-            mcp::cmd_mcp()?;
         }
         "tokens" | "token" => {
             security::cmd_tokens(&args[1..], dev_opt)?;

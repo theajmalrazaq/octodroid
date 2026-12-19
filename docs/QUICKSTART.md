@@ -41,7 +41,7 @@ octodroid task "Open Settings, search for About phone, and report the Android ve
 octodroid tasks trajectory <task-id>
 ```
 
-Use `octodroid ui` / `octodroid ui --json` for inspection, or `octodroid mcp` to expose `run_task` and direct controls to an MCP host.
+Use `octodroid ui` / `octodroid ui --json` for inspection; agents call the `octodroid` CLI directly (`task`, `tasks`, `ui`, `act` via `do`).
 
 ## 4. Use with an AI agent
 

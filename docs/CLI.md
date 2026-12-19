@@ -22,7 +22,6 @@ octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal..
                                       # LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
 octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]
                                       # Persisted tasks/trajectories under ~/.octodroid_tasks (OCTODROID_TASKS_DIR)
-octodroid mcp                        # Run the MCP stdio server (run_task, get_task_status, get_task_trajectory, stop_task, send_task_message, list_devices, get_ui_state, act)
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage the local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -116,7 +115,7 @@ octodroid audit --since 0 --limit 50  # recent audit entries + lastSeq
 - **Audit log:** in-memory ring buffer plus optional JSONL at `filesDir/audit.jsonl`, recording `seq`, `ts`, `tokenId`, `tokenLabel`, `method`, `path`, `action`, `selector`, `status`, `detail`. Raw tokens and secrets are never logged. The CLI `audit` command reads `GET /audit?since=<seq>&limit=<n>`.
 - **Verification note:** these components have JVM unit tests (`SecurityTest.kt`) and Rust CLI tests, but live-device verification of the Allow/Deny overlay, tunnel/local auth, rotation, rate limits, and scope enforcement has not been run in this environment; treat device-level behavior as unverified until exercised on a real phone.
 
-## LLM-driven Code Mode agent loop (`task`, `tasks`, `mcp`)
+## LLM-driven Code Mode agent loop (`task`, `tasks`)
 
 For open-ended or unfamiliar screens, let an OpenAI-compatible chat model drive the phone in **Code Mode**: each turn it writes a small JavaScript-like OctoScript program that can observe the UI, loop, branch and execute many actions in one model round trip.
 
@@ -147,7 +146,7 @@ octodroid tasks send <task-id> "actually search for Wi-Fi instead"
 - **OctoScript language:** `let`/`const`, `=`, `+=`, `-=`, `++`, `--`, `if`/`else`, `for (let i = 0; i < n; i++)`, `while`, `break`/`continue`, `return`, arrays/indexing/`.length`, property access, `+ - * / %`, `== != < <= > >= && || !`, ternary `?:`, string `+`.
 - **Builtins:** `ui()`/`observe()` → `{package,width,height,count,nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}` (refreshes); `find(text)` → first matching index or `-1`; `find_all(text)`; `click(index)`, `long_click(index)`, `fill(index,text)`, `tap(x,y)`, `tap_pct(x,y)`, `drag(x1,y1,x2,y2,ms?)`, `scroll("up"|"down")`, `swipe(...)`, `launch(app)`, `open_url(url)`, `press("back"|"home"|"recents"|"enter"|"hide_keyboard")` → bool; `wait(ms)`, `wait_for_text(text, timeoutMs?)` → bool; `ask_human(reason)`; `log(value)`; `lower`, `upper`, `contains`, `len`; `complete(success,message)`. Limits per code block: ≤20 actions, ≤40 observations, bounded loop/eval ticks.
 - **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps and actions, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `code_result`, `code_action`, `complete`, ...). `stop` writes a cancel marker checked before each model turn; `send` queues a steering message injected before the next model turn.
-- **MCP server:** `octodroid mcp` speaks JSON-RPC over stdio and exposes `run_task` (spawns a background task and returns queued id), `get_task_status`, `get_task_summary`, `get_task_trajectory`, `list_tasks`, `stop_task`, `send_task_message`, `list_devices`, `get_ui_state`, `act`. Configure it as a local stdio MCP server with command `octodroid` and argument `mcp`.
+- **Agent integration:** agents call the CLI directly (`octodroid task`, `octodroid tasks`, `octodroid ui`, `octodroid do`), reading JSON output; no MCP server is required.
 - **Deterministic tools remain:** `do` with exact indexed selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop. Legacy fuzzy/spatial helpers (`smart_*`, `find`, spatial selectors, `--recover`) are deprecated, kept only for old scripts.
 
 ## Step DSL
