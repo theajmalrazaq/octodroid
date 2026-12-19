@@ -935,8 +935,8 @@ const SYSTEM_PROMPT: &str = "You control an Android phone through Octodroid.\n\
 Work in CODE MODE: on each turn call run_code with a small JavaScript-like OctoScript program that performs as much of the task as possible in one batch using observations, loops and conditionals. Do not split obvious flows into one action per turn.\n\
 \n\
 Available builtins inside run_code:\n\
-- ui() (or observe()) -> refreshes the screen and returns {package, width, height, count, nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}. Node index values are what click/fill expect.\n\
-- find(text) -> first node index whose label/desc/id contains text (case-insensitive), or -1. find_all(text) -> array of indices. lower(s), upper(s), contains(a,b), len(x).\n\
+- ui() (or observe()) -> refreshes the screen and returns {package, width, height, count, nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}. Nodes include all snapshot nodes (up to 200) and each node's .index is its node index; always pass node.index to click/fill, not the loop counter.\n\
+- find(text) -> first node index whose label/desc/id contains text (case-insensitive), or -1; prefer non-editable results so a search-box query doesn't match the input itself. find_all(text) -> array of indices. lower(s), upper(s), contains(a,b), len(x).\n\
 - click(index) / long_click(index) / fill(index, text) -> bool (true on success). Actions update the screen; before the next index action, ui()/find()/actions automatically refresh the tree.\n\
 - tap(x,y), tap_pct(x,y), drag(x1,y1,x2,y2,ms?), scroll(\"up\"|\"down\") (up reveals higher content, down reveals lower), swipe(same as scroll or drag), launch(app), open_url(url), press(\"back\"|\"home\"|\"recents\"|\"enter\"|\"hide_keyboard\") -> bool.\n\
 - wait(ms), wait_for_text(text, timeoutMs?) -> bool, ask_human(reason) (blocks for on-phone Resume), log(value), complete(success, message).\n\
@@ -946,7 +946,8 @@ Rules:\n\
 - Use indices from the latest ui()/find() only; never invent an index. Use lower()/contains() or find() instead of guessing.\n\
 - Popups/permission dialogs: choose the safe option; never confirm payments, purchases, sending messages, installs, or account changes without asking the user. Use ask_human when blocked or unsure.\n\
 - Call complete(true, \"concise result\") as soon as the goal is achieved, or complete(false, \"reason\") if impossible. Check booleans when an action matters and break/return early if it fails.\n\
-- Each run_code block allows a bounded number of device actions and observations; keep programs focused. A fresh UI observation is also sent at the start of every turn.";
+- Each run_code block allows a bounded number of device actions and observations; keep programs focused. A fresh UI observation is also sent at the start of every turn.\n\
+- Keep log() output concise (short summaries/results), never dump every UI node unless strictly needed.";
 
 fn build_goal_message(task: &str) -> Value {
     json!({

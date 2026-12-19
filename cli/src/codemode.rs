@@ -755,13 +755,13 @@ impl<'a> Runtime<'a> {
         map.insert("width".into(), SVal::Num(st.screen_width as f64));
         map.insert("height".into(), SVal::Num(st.screen_height as f64));
         map.insert("count".into(), SVal::Num(st.nodes.len() as f64));
+        // Include every node (not just labeled ones) so array position + 1
+        // matches the node index the model sees, up to the same cap as the
+        // phone snapshot.
         let nodes: Vec<SVal> = st
             .nodes
             .iter()
-            .filter(|n| {
-                n.is_interactive() || !n.label.trim().is_empty() || !n.desc.trim().is_empty()
-            })
-            .take(150)
+            .take(200)
             .map(Self::node_value)
             .collect();
         map.insert("nodes".into(), SVal::Array(nodes));
@@ -782,9 +782,16 @@ impl<'a> Runtime<'a> {
             .state
             .as_ref()
             .and_then(|st| {
+                // Prefer non-editable nodes so searching for the text currently
+                // typed into a search box selects the result, not the input.
                 st.nodes
                     .iter()
-                    .find(|n| Self::label_matches(n, &needle_lower))
+                    .find(|n| !n.editable && Self::label_matches(n, &needle_lower))
+                    .or_else(|| {
+                        st.nodes
+                            .iter()
+                            .find(|n| Self::label_matches(n, &needle_lower))
+                    })
                     .map(|n| n.id as f64)
             })
             .unwrap_or(-1.0);
@@ -900,9 +907,19 @@ impl<'a> Runtime<'a> {
                     .state
                     .as_ref()
                     .map(|st| {
-                        st.nodes
+                        let matches: Vec<&crate::ui::UiNode> = st
+                            .nodes
                             .iter()
                             .filter(|n| Self::label_matches(n, &needle))
+                            .collect();
+                        let mut ordered: Vec<&crate::ui::UiNode> = matches
+                            .iter()
+                            .copied()
+                            .filter(|n| !n.editable)
+                            .collect();
+                        ordered.extend(matches.iter().copied().filter(|n| n.editable));
+                        ordered
+                            .into_iter()
                             .map(|n| SVal::Num(n.id as f64))
                             .collect()
                     })
@@ -1566,6 +1583,41 @@ mod tests {
         assert!(!out.ok, "action limit should stop the script");
         assert_eq!(out.actions.len(), 2);
         assert!(out.error.unwrap().contains("Action limit reached"));
+    }
+
+    #[test]
+    fn ui_nodes_keep_all_indices_and_find_skips_editable_for_results() {
+        let mut st = screen(&["Settings", "About phone"]);
+        st.nodes[0].editable = false;
+        // Search screen: editable box contains the same text as a result below it.
+        let mut editable = node(1, "android.widget.EditText", "About emulated device", true);
+        editable.editable = true;
+        let mut result = node(2, "android.widget.TextView", "About emulated device", true);
+        result.editable = false;
+        let mut filler = node(3, "android.widget.FrameLayout", "", false);
+        filler.clickable = false;
+        let st = ScreenState {
+            package_name: "com.google.android.settings.intelligence".into(),
+            screen_width: 1080,
+            screen_height: 2400,
+            nodes: vec![editable, result, filler],
+            truncated_count: 0,
+        };
+        let mut backend = fake(vec![st.clone()]);
+        let code = r#"
+            let s = ui();
+            log("count=" + s.nodes.length + " idx0=" + s.nodes[0].index + " idx2=" + s.nodes[2].index);
+            let hit = find("About emulated device");
+            log("hit=" + hit);
+            click(hit);
+        "#;
+        let out = execute_code(&mut backend, &st, code, 5);
+        assert!(out.ok, "{:?}", out.error);
+        // All nodes included, indices preserved 1..3.
+        assert_eq!(out.logs[0], json!("count=3 idx0=1 idx2=3"));
+        // find prefers the non-editable result (index 2), not the editable box (index 1).
+        assert_eq!(out.logs[1], json!("hit=2"));
+        assert_eq!(out.actions[0].action["selector"], "#2");
     }
 
     #[test]
