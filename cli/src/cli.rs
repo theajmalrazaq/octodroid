@@ -1,8 +1,10 @@
 // Command dispatch.
 use crate::adb;
+use crate::canvas;
 use crate::daemon::*;
 use crate::devices;
 use crate::http::*;
+use crate::learn;
 use crate::ocr::*;
 use crate::output::*;
 use crate::plan;
@@ -33,12 +35,16 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
+  octodroid canvas [--out path] [--no-screenshot]
+                                        Canvas/game-mode nodes + normalized centers + grid screenshot
+  octodroid learn [--limit N] [--reset]
+                                        Inspect/reset the learned UI state table
   octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
                   [--cooldown-ms N] [--background] <query>
                                         Register on-device watcher & wait for a UI event
   octodroid watch --list [--since N]    List active watchers and recent events
   octodroid watch --cancel [id]         Cancel one watcher (or all)
-  octodroid do [--fast] [--compact] [--verbose] [--recover]
+  octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
                [--on-unexpected dismiss|stop|ask] [--until-surprise]
                <step1> [<step2> ...]
     Statements: <step> [expect <condition>]
@@ -68,6 +74,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     drag_pct:<x1>,<y1>;<x2>,<y2>[;@ms]   Multi-point percentage (0-100) drag
     back | home | dismiss | hide_keyboard
   --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
+  --learn                               Record observed screen states and transitions in ~/.octodroid_state_table.json
   Fast-path: batch 2-5 steps in `octodroid do --compact --recover` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
 "#;
 
@@ -323,12 +330,19 @@ pub(crate) fn run() -> Result<(), String> {
         "watch" => {
             watch::cmd_watch(&args[1..], dev_opt)?;
         }
+        "canvas" => {
+            canvas::cmd_canvas(&args[1..], dev_opt)?;
+        }
+        "learn" | "states" => {
+            cmd_learn(&args[1..])?;
+        }
         "do" => {
             let mut fast_batch = false;
             let mut compact = false;
             let mut verbose = false;
             let mut recover = false;
             let mut until_surprise = false;
+            let mut learn_enabled = false;
             let mut on_unexpected = plan::UnexpectedPolicy::Stop;
             let mut raw_tokens: Vec<String> = Vec::new();
             let mut i = 1usize;
@@ -339,6 +353,7 @@ pub(crate) fn run() -> Result<(), String> {
                     "--verbose" => verbose = true,
                     "--recover" => recover = true,
                     "--until-surprise" => until_surprise = true,
+                    "--learn" => learn_enabled = true,
                     "--on-unexpected" => {
                         i += 1;
                         let raw = args.get(i).ok_or_else(|| {
@@ -355,7 +370,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
             if raw_tokens.is_empty() {
                 return Err(
-                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] [--on-unexpected dismiss|stop|ask] [--until-surprise] <step1> [<step2> ...]"
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn] [--on-unexpected dismiss|stop|ask] [--until-surprise] <step1> [<step2> ...]"
                         .to_string(),
                 );
             }
@@ -366,6 +381,11 @@ pub(crate) fn run() -> Result<(), String> {
                 || parsed_steps.iter().any(|s| s.has_plan_feature());
             let (url, token) = resolve_connection_for(dev_opt)?;
             if plan_mode {
+                let before_learn = if learn_enabled {
+                    ui::fetch_state(&url, &token).ok()
+                } else {
+                    None
+                };
                 let opts = plan::PlanOptions {
                     fast_batch,
                     verbose,
@@ -374,6 +394,20 @@ pub(crate) fn run() -> Result<(), String> {
                     until_surprise,
                 };
                 let (ok, response) = plan::execute_live(&url, &token, &parsed_steps, &opts)?;
+                if learn_enabled {
+                    if let Some(before) = before_learn.as_ref() {
+                        if let Ok(after) = ui::fetch_state(&url, &token) {
+                            let action = statements.join("; ");
+                            let _ = learn::record_transition_at(
+                                &learn::table_path(),
+                                before,
+                                &action,
+                                &after,
+                                learn::now_ms(),
+                            );
+                        }
+                    }
+                }
                 let body = if compact {
                     plan::compact_plan_response(&response)
                 } else {
@@ -395,6 +429,11 @@ pub(crate) fn run() -> Result<(), String> {
                     }
                 }
                 if recover || has_smart {
+                    let before_learn = if learn_enabled {
+                        ui::fetch_state(&url, &token).ok()
+                    } else {
+                        None
+                    };
                     let (ok, response) = smart::execute_custom_do(
                         &url,
                         &token,
@@ -403,6 +442,20 @@ pub(crate) fn run() -> Result<(), String> {
                         verbose,
                         recover,
                     )?;
+                    if learn_enabled {
+                        if let Some(before) = before_learn.as_ref() {
+                            if let Ok(after) = ui::fetch_state(&url, &token) {
+                                let action = statements.join("; ");
+                                let _ = learn::record_transition_at(
+                                    &learn::table_path(),
+                                    before,
+                                    &action,
+                                    &after,
+                                    learn::now_ms(),
+                                );
+                            }
+                        }
+                    }
                     let raw_body = response.to_string();
                     let body = if compact {
                         compact_act_response(&raw_body)
@@ -412,6 +465,37 @@ pub(crate) fn run() -> Result<(), String> {
                     println!("{body}");
                     if !ok {
                         return Err("Action failed".to_string());
+                    }
+                } else if learn_enabled {
+                    for step in &statements {
+                        let before = ui::fetch_state(&url, &token).ok();
+                        let action_json = step_to_action_json(step)?;
+                        let payload = format!(
+                            "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
+                            action_json
+                        );
+                        let (status, raw_body) =
+                            http_request(&url, &token, "POST", "/act", Some(&payload))?;
+                        let body = if compact {
+                            compact_act_response(&raw_body)
+                        } else {
+                            raw_body
+                        };
+                        println!("{body}");
+                        if status >= 400 || body.contains("\"ok\":false") {
+                            return Err(format!("Action failed (HTTP {status})"));
+                        }
+                        if let Some(before) = before.as_ref() {
+                            if let Ok(after) = ui::fetch_state(&url, &token) {
+                                let _ = learn::record_transition_at(
+                                    &learn::table_path(),
+                                    before,
+                                    step,
+                                    &after,
+                                    learn::now_ms(),
+                                );
+                            }
+                        }
                     }
                 } else {
                     let mut action_jsons = Vec::with_capacity(statements.len());
@@ -442,5 +526,49 @@ pub(crate) fn run() -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+fn cmd_learn(args: &[String]) -> Result<(), String> {
+    let mut limit = 50usize;
+    let mut reset = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                i += 1;
+                limit = args
+                    .get(i)
+                    .ok_or_else(|| "--limit requires a number".to_string())?
+                    .parse::<usize>()
+                    .map_err(|_| "--limit expects a number".to_string())?
+                    .clamp(1, 1000);
+            }
+            "--reset" => reset = true,
+            "-h" | "--help" => {
+                println!("Usage: octodroid learn [--limit N] [--reset]");
+                return Ok(());
+            }
+            other if other.starts_with("--limit=") => {
+                limit = other[8..]
+                    .parse::<usize>()
+                    .map_err(|_| "--limit expects a number".to_string())?
+                    .clamp(1, 1000);
+            }
+            other => return Err(format!("Unknown learn flag: {other}")),
+        }
+        i += 1;
+    }
+    let path = learn::table_path();
+    if reset {
+        learn::reset_table_at(&path)?;
+        println!(
+            "{}",
+            json!({"ok": true, "reset": true, "tablePath": path.display().to_string()})
+        );
+        return Ok(());
+    }
+    let summary = learn::list_table_at(&path, limit)?;
+    println!("{summary}");
     Ok(())
 }

@@ -21,11 +21,14 @@ octodroid screenshot [--grid] [--som] [path]
                                       # Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
 octodroid ocr                         # Screenshot + Tesseract OCR
 octodroid unlock                      # Hide working overlay / release touch lock
+octodroid canvas [--out path] [--no-screenshot]
+                                      # Canvas/game-mode nodes, normalized centers, grid screenshot
+octodroid learn [--limit N] [--reset] # Inspect or reset the learned UI state table
 octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>
                                       # Register an on-device watcher; wait for a UI event (or return id with --background)
 octodroid watch --list [--since N]    # List watchers and recent events
 octodroid watch --cancel [id]         # Cancel one watcher (or all)
-octodroid do [--fast] [--compact] [--verbose] [--recover]
+octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
              [--on-unexpected dismiss|stop|ask] [--until-surprise]
              <step1> [<step2> ...]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
@@ -43,6 +46,7 @@ octodroid sdk                         # Print the built-in CLI cheatsheet
 - `--recover` — on a failed `click`/`fill`/`wait_for`/`smart_*`, re-observe, dismiss common system dialogs, scroll, fuzzy-resolve the selector, and retry once.
 - `--on-unexpected dismiss|stop|ask` — what to do when a guarded plan hits an unexpected dialog, failed action, or failed postcondition. `stop` (default) ends immediately with the diff; `dismiss` clicks a safe system-dialog button and retries (bounded); `ask` triggers `hitl:` and waits for the user, then retries. Re-checking a failed postcondition never replays the preceding action.
 - `--until-surprise` — check for unexpected system/permission dialogs before each statement and stop (or apply `--on-unexpected`) on the first surprise instead of running the next step blindly.
+- `--learn` — best-effort recording of observed screen states and action transitions into `~/.octodroid_state_table.json` (override with `OCTODROID_STATE_TABLE`). Simple batched steps are executed one at a time so each step gets its own before/after transition.
 - Guarded plan responses include `checkpoints` (per-step ok/expect/detail/diff), `variables` (from `extract`), and `surprises` (unexpected states/interventions).
 
 Example compact output:
@@ -153,6 +157,27 @@ octodroid watch --kind package --timeout-ms 10000 com.android.settings
 ```
 
 Bridge endpoints: `POST /watch`, `GET /watch?since=<seq>[&id=<id>]`, `GET /watch/events?since=<seq>`, `DELETE /watch[?id=<id>]`. Events include `seq`, `watcherId`, `timestampMs`, `packageName`, `eventType`, and `matchedText`.
+
+## Canvas and game mode
+
+`octodroid canvas` fetches `/nodes?tier2=1` (on-device OCR plus optional CNN icons), computes normalized 0–1000 centers for each node, saves a `--grid --som` screenshot (default `/tmp/octodroid_canvas.jpg`) and reports whether the accessibility tree looks sparse/canvas-like:
+
+```bash
+octodroid canvas --out /tmp/game.jpg
+octodroid do --compact "tap_pct:500,820" "tap_pct:500,820"
+```
+
+The response includes `canvasMode`, `sparse`, `tier`, `cnnStatus`, `nodes[].normCenter`, `screenshotPath`, and a `hint`. It is a perception helper, not an action verb: use `tap_pct`/`drag_pct` with the returned centers.
+
+## Learned state table
+
+`octodroid learn` prints the persistent state table (`stateCount`, `transitionCount`, states with labels, resource IDs, visit counts and recorded action edges). `octodroid learn --reset` clears it. Use `octodroid do --learn ...` to populate it during normal flows.
+
+```bash
+octodroid do --learn --compact "click btn:Login expect visible:Inbox"
+octodroid learn --limit 10
+OCTODROID_STATE_TABLE=/tmp/my_states.json octodroid learn
+```
 
 ## Smart steps and recovery
 
