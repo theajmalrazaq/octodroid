@@ -78,19 +78,20 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             private set
 
         val SYSTEM_DIALOG_DISMISS_TARGETS = listOf(
-            "While using the app",
-            "Only this time",
-            "Allow",
-            "Grant",
-            "Wait",
+            "Don't allow",
+            "Don\u2019t allow",
+            "Deny",
+            "Not now",
+            "No thanks",
+            "Maybe later",
+            "Later",
+            "Cancel",
             "Close app",
-            "OK",
             "Dismiss",
             "Got it",
-            "Not now",
             "Skip",
-            "Continue",
-            "Accept",
+            "Wait",
+            "OK",
         )
     }
 
@@ -578,15 +579,18 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "dismiss" -> {
                 var dismissedAny = false
                 dispatchMs = measureTimeMillis {
-                    for (candidate in SYSTEM_DIALOG_DISMISS_TARGETS) {
-                        val hit = SelectorResolver.resolve("exact:$candidate", uiNodes)
-                        if (hit != null) {
-                            val rawNode = lastRawNodes.firstOrNull { it.first.id == hit.id }?.second
-                            if (clickNodeOrTap(rawNode, hit)) {
-                                dismissedAny = true
-                                matchedId = hit.id
-                                break
-                            }
+                    val targets = SYSTEM_DIALOG_DISMISS_TARGETS
+                        .map { it.trim().lowercase().replace('\u2019', '\'').replace('\u2018', '\'') }
+                        .toSet()
+                    for (candidate in uiNodes) {
+                        val rawLabel = (if (candidate.label.isNotBlank()) candidate.label else candidate.desc)
+                            .trim().lowercase().replace('\u2019', '\'').replace('\u2018', '\'')
+                        if (rawLabel.isEmpty() || rawLabel !in targets) continue
+                        val rawNode = lastRawNodes.firstOrNull { it.first.id == candidate.id }?.second
+                        if (clickNodeOrTap(rawNode, candidate)) {
+                            dismissedAny = true
+                            matchedId = candidate.id
+                            break
                         }
                     }
                 }
@@ -874,30 +878,45 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private suspend fun captureRawBitmap(maxWidth: Int = 720, mutable: Boolean = false): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val deferred = CompletableDeferred<Bitmap?>()
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    val hw = screenshot.hardwareBuffer
-                    val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
-                    val copy = bmp?.copy(Bitmap.Config.ARGB_8888, mutable)
-                    hw.close()
-                    deferred.complete(copy)
-                }
+        var raw: Bitmap? = null
+        // AccessibilityService.takeScreenshot is rate-limited (calling it again
+        // too soon fails with ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT). Retry
+        // briefly so repeated pixel/template/OCR probes don't silently lose
+        // canvas perception.
+        for (attempt in 0 until 4) {
+            val deferred = CompletableDeferred<Bitmap?>()
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hw = screenshot.hardwareBuffer
+                        val bmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
+                        val copy = bmp?.copy(Bitmap.Config.ARGB_8888, mutable)
+                        hw.close()
+                        deferred.complete(copy)
+                    }
 
-                override fun onFailure(errorCode: Int) {
-                    deferred.complete(null)
-                }
-            },
-        )
-        val raw = withTimeoutOrNull(1200L) { deferred.await() } ?: return null
-        return if (raw.width > maxWidth && maxWidth > 0) {
-            val targetH = ((raw.height.toFloat() / raw.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(raw, maxWidth, targetH, true).also { raw.recycle() }
+                    override fun onFailure(errorCode: Int) {
+                        deferred.complete(null)
+                    }
+                },
+            )
+            val got = withTimeoutOrNull(1200L) { deferred.await() }
+            if (got != null) {
+                raw = got
+                break
+            }
+            if (attempt < 3) {
+                delay(200L)
+            }
+        }
+        val captured = raw ?: return null
+        return if (captured.width > maxWidth && maxWidth > 0) {
+            val targetH = ((captured.height.toFloat() / captured.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(captured, maxWidth, targetH, true).also { captured.recycle() }
         } else {
-            raw
+            captured
         }
     }
 
@@ -1276,7 +1295,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 45L): Boolean {
         overlay.setTouchBlocking(false)
-        delay(20L)
+        // WindowManager applies FLAG_NOT_TOUCHABLE asynchronously; wait at
+        // least a frame so the gesture isn't swallowed by our overlay window.
+        delay(120L)
         try {
             val path = Path().apply { moveTo(x, y) }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
@@ -1304,7 +1325,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private suspend fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
         overlay.setTouchBlocking(false)
-        delay(20L)
+        delay(120L)
         try {
             val path = Path().apply {
                 moveTo(x1, y1)
@@ -1336,7 +1357,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private suspend fun dispatchDragPath(points: List<Pair<Float, Float>>, durationMs: Long): Boolean {
         if (points.size < 2) return false
         overlay.setTouchBlocking(false)
-        delay(20L)
+        delay(120L)
         try {
             val path = Path().apply {
                 moveTo(points[0].first, points[0].second)

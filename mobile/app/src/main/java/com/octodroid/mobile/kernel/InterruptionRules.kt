@@ -54,19 +54,19 @@ class InterruptionPolicy {
         if (nodes.isEmpty()) return null
         val pkg = packageName.trim().lowercase()
         val labels = nodes.map { nodeLabel(it) }.filter { it.isNotEmpty() }
-        val combined = labels.joinToString(" ").lowercase()
+        val combined = labels.joinToString(" ").let { normalizeLabel(it) }
         for (rule in rules) {
             if (!rule.enabled) continue
             val packageOk = rule.packageHints.isEmpty() ||
                 rule.packageHints.any { pkg.contains(it.lowercase()) }
             if (!packageOk) continue
             val contentOk = rule.requiredAnyLabels.isEmpty() ||
-                rule.requiredAnyLabels.any { combined.contains(it.lowercase()) }
+                rule.requiredAnyLabels.any { combined.contains(normalizeLabel(it)) }
             if (!contentOk) continue
             for (wanted in rule.dismissButtonLabels) {
+                val wantedNorm = normalizeLabel(wanted)
                 val hit = nodes.firstOrNull { node ->
-                    val label = nodeLabel(node)
-                    label.equals(wanted, ignoreCase = true)
+                    normalizeLabel(nodeLabel(node)) == wantedNorm
                 }
                 if (hit != null) {
                     return InterruptionMatch(rule, hit, nodeLabel(hit))
@@ -75,6 +75,9 @@ class InterruptionPolicy {
         }
         return null
     }
+
+    private fun normalizeLabel(raw: String): String =
+        raw.trim().lowercase().replace('\u2019', '\'').replace('\u2018', '\'')
 
     private fun nodeLabel(node: UiNode): String =
         node.label.trim().ifEmpty { node.desc.trim() }

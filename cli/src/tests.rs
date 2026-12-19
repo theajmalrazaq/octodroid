@@ -296,7 +296,22 @@ fn daemon_forwards_json_raw_and_reuses_keepalive() {
         }
         DaemonReply::Json { .. } => panic!("expected raw reply"),
     }
-    assert_eq!(phone.requests.load(Ordering::SeqCst), 3);
+    // DELETE is used by tokens revoke, watch cancel, and template delete.
+    match daemon_or_direct_at(
+        &sock,
+        &phone.url,
+        "tok",
+        "DELETE",
+        "/tokens?id=tok-2",
+        None,
+        false,
+    )
+    .unwrap()
+    {
+        DaemonReply::Json { status, .. } => assert_eq!(status, 200),
+        DaemonReply::Raw(_) => panic!("expected JSON reply"),
+    }
+    assert_eq!(phone.requests.load(Ordering::SeqCst), 4);
     assert_eq!(
         phone.accepts.load(Ordering::SeqCst),
         1,

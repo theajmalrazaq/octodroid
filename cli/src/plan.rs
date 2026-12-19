@@ -2234,7 +2234,8 @@ mod tests {
         };
         let (ok, resp) = execute_statements(&mut backend, &["click Save".into()], &opts).unwrap();
         assert!(ok, "response: {resp}");
-        assert!(backend.calls.iter().flatten().any(|s| s == "click:#1"));
+        assert!(backend.calls.iter().flatten().any(|s| s == "click:#2"));
+        assert!(!backend.calls.iter().flatten().any(|s| s == "click:#1"));
         assert!(backend.calls.iter().flatten().any(|s| s == "click:Save"));
         assert_eq!(resp["surprises"][0]["resolved"], true);
         assert!(resp["outcomes"].as_array().unwrap().iter().all(outcome_ok));
@@ -2369,7 +2370,7 @@ mod tests {
     fn until_surprise_stops_on_unexpected_dialog_before_steps() {
         let st = state(
             "android.permissioncontroller",
-            &[("android.widget.Button", "Allow")],
+            &[("android.widget.Button", "Deny")],
         );
         let mut backend = FakeBackend::new(st, |steps, _st| {
             (
@@ -2394,7 +2395,7 @@ mod tests {
         // With dismiss policy, the dialog is cleared and the step runs.
         let st = state(
             "android.permissioncontroller",
-            &[("android.widget.Button", "Allow")],
+            &[("android.widget.Button", "Deny")],
         );
         let mut backend = FakeBackend::new(st, |steps, st| {
             let step = steps[0].as_str();

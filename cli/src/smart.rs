@@ -555,21 +555,30 @@ fn parse_recover_step(step: &str) -> Option<RecoverKind> {
     }
 }
 
+/// Safe negative/neutral dialog buttons only. Never auto-click affirmative
+/// actions such as "Allow", "While using the app", "Only this time", "Continue"
+/// or "Accept" on a permission/grant dialog.
 const RECOVERY_DIALOG_LABELS: &[&str] = &[
-    "While using the app",
-    "Only this time",
-    "Allow",
-    "Grant",
-    "Wait",
+    "Don't allow",
+    "Deny",
+    "Not now",
+    "No thanks",
+    "Maybe later",
+    "Later",
+    "Cancel",
     "Close app",
-    "OK",
     "Dismiss",
     "Got it",
-    "Not now",
     "Skip",
-    "Continue",
-    "Accept",
+    "Wait",
+    "OK",
 ];
+
+fn normalize_dialog_label(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+}
 
 fn is_dialog_package(pkg: &str) -> bool {
     let p = pkg.trim().to_lowercase();
@@ -584,20 +593,21 @@ pub(crate) fn dialog_context_present(state: &ui::ScreenState) -> bool {
     if is_dialog_package(&state.package_name) {
         return true;
     }
-    let combined = state
-        .nodes
-        .iter()
-        .map(|n| format!("{} {}", n.label, n.desc))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let combined = normalize_dialog_label(
+        &state
+            .nodes
+            .iter()
+            .map(|n| format!("{} {}", n.label, n.desc))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let permission_dialog = combined.contains("allow")
         && (combined.contains("access")
             || combined.contains("while using the app")
             || combined.contains("only this time"));
     let crash_dialog = combined.contains("keeps stopping")
         || combined.contains("isn't responding")
-        || combined.contains("isn’t responding");
+        || combined.contains("isn\u{2019}t responding");
     permission_dialog || crash_dialog
 }
 
@@ -605,24 +615,25 @@ pub(crate) fn detect_dialog_button(state: &ui::ScreenState, target_query: &str) 
     if !dialog_context_present(state) {
         return None;
     }
-    let target = target_query.trim().to_lowercase();
-    for node in &state.nodes {
-        let label = if !node.label.is_empty() {
-            node.label.trim()
-        } else {
-            node.desc.trim()
-        };
-        if label.is_empty() {
-            continue;
-        }
-        if label.to_lowercase() == target {
-            continue;
-        }
-        if RECOVERY_DIALOG_LABELS
-            .iter()
-            .any(|d| label.eq_ignore_ascii_case(d))
-        {
-            return Some(node.clone());
+    let target = normalize_dialog_label(target_query);
+    for wanted in RECOVERY_DIALOG_LABELS {
+        let wanted_norm = normalize_dialog_label(wanted);
+        for node in &state.nodes {
+            let label = if !node.label.is_empty() {
+                node.label.trim()
+            } else {
+                node.desc.trim()
+            };
+            if label.is_empty() {
+                continue;
+            }
+            let label_norm = normalize_dialog_label(label);
+            if label_norm == target {
+                continue;
+            }
+            if label_norm == wanted_norm {
+                return Some(node.clone());
+            }
         }
     }
     None
@@ -1091,20 +1102,34 @@ mod tests {
 
     #[test]
     fn detects_system_dialog_buttons() {
+        // A permission dialog must always choose the safe negative button,
+        // never "While using the app" / "Allow".
         let st = ui::ScreenState {
-            package_name: "com.android.permissioncontroller".into(),
+            package_name: "com.google.android.permissioncontroller".into(),
             screen_width: 1080,
             screen_height: 2400,
             nodes: vec![
                 UiNode {
                     id: 1,
-                    label: "Allow".into(),
-                    clickable: true,
+                    label: "Allow Camera to access this device’s location?".into(),
+                    clickable: false,
                     ..Default::default()
                 },
                 UiNode {
                     id: 2,
-                    label: "Settings".into(),
+                    label: "While using the app".into(),
+                    clickable: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: 3,
+                    label: "Only this time".into(),
+                    clickable: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: 4,
+                    label: "Don’t allow".into(),
                     clickable: true,
                     ..Default::default()
                 },
@@ -1112,9 +1137,32 @@ mod tests {
             truncated_count: 0,
         };
         let hit = detect_dialog_button(&st, "Settings").unwrap();
-        assert_eq!(hit.label, "Allow");
+        assert_eq!(hit.label, "Don’t allow");
+        assert_eq!(hit.id, 4);
         // If the target itself is the dialog button, do not dismiss it.
-        assert!(detect_dialog_button(&st, "Allow").is_none());
+        assert!(detect_dialog_button(&st, "Don’t allow").is_none());
+
+        // Affirmative-only permission dialogs are not auto-dismissed.
+        let allow_only = ui::ScreenState {
+            package_name: "com.google.android.permissioncontroller".into(),
+            nodes: vec![
+                UiNode {
+                    id: 1,
+                    label: "Allow access to photos?".into(),
+                    ..Default::default()
+                },
+                UiNode {
+                    id: 2,
+                    label: "Allow".into(),
+                    clickable: true,
+                    ..Default::default()
+                },
+            ],
+            screen_width: 1080,
+            screen_height: 2400,
+            truncated_count: 0,
+        };
+        assert!(detect_dialog_button(&allow_only, "Settings").is_none());
 
         // A normal app screen with a "Continue" button is not a system dialog.
         let app = ui::ScreenState {

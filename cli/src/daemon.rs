@@ -523,7 +523,7 @@ pub(crate) fn handle_daemon_client(
 
     let validation = if url.is_empty() || token.is_empty() {
         Err("Missing url or token".to_string())
-    } else if method != "GET" && method != "POST" {
+    } else if method != "GET" && method != "POST" && method != "DELETE" {
         Err(format!("Unsupported method: {method}"))
     } else if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
         Err("Invalid path".to_string())

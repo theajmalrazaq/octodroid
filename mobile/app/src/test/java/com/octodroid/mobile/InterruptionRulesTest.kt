@@ -38,6 +38,19 @@ class InterruptionRulesTest {
         assertEquals("permission_dialog", hit!!.rule.id)
         assertEquals(4, hit.button.id)
         assertEquals("Don't allow", hit.label)
+
+        // Android 15 uses U+2019 in "Don’t allow"; matching must still pick the
+        // safe negative button, never "While using the app".
+        val curly = listOf(
+            node(1, "Allow Camera to access this device’s location?"),
+            node(2, "While using the app"),
+            node(3, "Only this time"),
+            node(4, "Don’t allow"),
+        )
+        val curlyHit = policy.findMatch("com.google.android.permissioncontroller", curly)
+        assertNotNull(curlyHit)
+        assertEquals(4, curlyHit!!.button.id)
+        assertEquals("Don’t allow", curlyHit.label)
     }
 
     @Test

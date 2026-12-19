@@ -40,6 +40,7 @@ class WorkingOverlay(private val context: Context) {
     private var touchBlocker: View? = null
     private var blockerParams: WindowManager.LayoutParams? = null
     private var bottomScrim: LinearLayout? = null
+    private var scrimParams: WindowManager.LayoutParams? = null
     private var statusView: TextView? = null
     private var actionBtn: TextView? = null
     private var denyBtn: TextView? = null
@@ -260,6 +261,7 @@ class WorkingOverlay(private val context: Context) {
                 touchBlocker = blocker
                 blockerParams = bParams
                 bottomScrim = scrim
+                scrimParams = sParams
                 statusView = text
                 actionBtn = btn
                 denyBtn = deny
@@ -317,6 +319,21 @@ class WorkingOverlay(private val context: Context) {
             baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
         runCatching { wm.updateViewLayout(blocker, params) }
+        // The bottom scrim is its own overlay window; it must also become
+        // touch-transparent while dispatching gestures, or taps near the bottom
+        // of the screen (canvas buttons, keyboards) are swallowed by it.
+        val scrim = bottomScrim ?: return
+        val sParams = scrimParams ?: return
+        val scrimBase = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        sParams.flags = if (block) {
+            scrimBase
+        } else {
+            scrimBase or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        runCatching { wm.updateViewLayout(scrim, sParams) }
     }
 
     private fun ensureOverlayAndApply(initialText: String, apply: () -> Unit) {
@@ -411,6 +428,7 @@ class WorkingOverlay(private val context: Context) {
             touchBlocker = null
             blockerParams = null
             bottomScrim = null
+            scrimParams = null
             statusView = null
             actionBtn = null
             denyBtn = null

@@ -40,6 +40,14 @@ fn node_label(node: &UiNode) -> &str {
     }
 }
 
+/// Normalize dialog labels for comparison: case-insensitive and apostrophe-agnostic
+/// (Android system dialogs use U+2019 in "Don’t allow").
+pub(crate) fn normalize_label(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+}
+
 pub fn find_match(rules: &[InterruptionRule], state: &ScreenState) -> Option<InterruptionMatch> {
     if state.nodes.is_empty() {
         return None;
@@ -51,7 +59,7 @@ pub fn find_match(rules: &[InterruptionRule], state: &ScreenState) -> Option<Int
         .map(|n| node_label(n).to_string())
         .filter(|l| !l.is_empty())
         .collect();
-    let combined = labels.join(" ").to_lowercase();
+    let combined = normalize_label(&labels.join(" "));
     for rule in rules {
         if !rule.enabled {
             continue;
@@ -68,15 +76,16 @@ pub fn find_match(rules: &[InterruptionRule], state: &ScreenState) -> Option<Int
             || rule
                 .required_any_labels
                 .iter()
-                .any(|l| combined.contains(&l.to_lowercase()));
+                .any(|l| combined.contains(&normalize_label(l)));
         if !content_ok {
             continue;
         }
         for wanted in &rule.dismiss_button_labels {
+            let wanted_norm = normalize_label(wanted);
             if let Some(button) = state
                 .nodes
                 .iter()
-                .find(|n| node_label(n).eq_ignore_ascii_case(wanted))
+                .find(|n| normalize_label(node_label(n)) == wanted_norm)
             {
                 return Some(InterruptionMatch {
                     rule_id: rule.id.clone(),
@@ -235,6 +244,21 @@ mod tests {
         let hit = find_match(&rules, &with_deny).unwrap();
         assert_eq!(hit.rule_id, "permission_dialog");
         assert_eq!(hit.label, "Don't allow");
+
+        // Android 15 uses U+2019 in "Don’t allow"; it must still resolve to the
+        // safe negative button and never to the affirmative option.
+        let curly = state(
+            "com.google.android.permissioncontroller",
+            &[
+                "Allow Camera to access this device’s location?",
+                "While using the app",
+                "Only this time",
+                "Don’t allow",
+            ],
+        );
+        let curly_hit = find_match(&rules, &curly).unwrap();
+        assert_eq!(curly_hit.rule_id, "permission_dialog");
+        assert_eq!(curly_hit.label, "Don’t allow");
     }
 
     #[test]
