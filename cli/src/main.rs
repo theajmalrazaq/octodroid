@@ -1,8 +1,10 @@
 mod adb;
 mod canvas;
 mod cli;
+mod compile;
 mod daemon;
 mod devices;
+mod graph;
 mod http;
 mod interrupt;
 mod learn;

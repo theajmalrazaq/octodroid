@@ -44,6 +44,12 @@ octodroid learn [--limit N] [--reset]            # inspect/reset learned state t
 octodroid learn --current [--action <action>]     # classify screen; llmNeeded only on unknown_state
 octodroid learn --app <pkg> --crop <name> --rect x,y,w,h  # teach img:<name> template
 octodroid canvas pixel <x>,<y> | canvas region [key] [--rect x,y,w,h]
+octodroid compile <name> [--app <pkg>] [--observe] [--param k=v]... -- <step>...  # save versioned skill
+octodroid replay <skill|path> [--app <pkg>] [--param k=v]... [--fallback-cmd <cmd>]  # no-LLM replay
+octodroid skills [list | show | delete] [--app <pkg>]  # versions, stats, >50% failure flag
+octodroid export <skill|path> [--format maestro] [--out file]  # Maestro-style YAML
+octodroid goto "<A > B>" [--app <pkg>] [--dry-run]  # breadcrumb path-find through screen graph
+octodroid graph [--app <pkg>]       # inspect cached screen graph
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
 octodroid watch --list | --cancel [id]
 octodroid watch --rules [--enable id | --disable id]  # toggle built-in interruption dismissal
@@ -121,6 +127,13 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 - Canvas selectors: `img:<name>` (learned grayscale template, teach with `learn --app <pkg> --crop <name> --rect x,y,w,h` in 0–1000 coords), `ocr:"text"` (on-device OCR node). Conditions: `px:<x>,<y>=<#RRGGBB>` and `region:changed[:<key>]` (first call is a baseline, `changed:false`). Guarded `do` auto-enables tier-2 OCR/template perception on sparse/opaque screens and reports `canvasMode`/`canvasAuto`.
 - `learn --current [--action <action>]` returns `llmNeeded: true` only for `unknown_state`; skip LLM calls while `status` is `known_state`. Known screens with `actionFound:false` mean the action is unrecorded, not that the screen is new.
 - Limits (be honest): these heuristics suit turn-based/menu/puzzle/idle games and static opaque UIs. Fast action/twitch/3D camera-motion games are not reliable; template matching is fixed-scale grayscale, region diff is coarse, and frame-capture rate limits are unbenchmarked and require Android 11+ MediaProjection.
+
+## Compiled skills, replay, and goto
+
+- Use `compile` for repeated deterministic flows. It saves parameter slots (`$name`), per-step state fingerprints, and weighted locators (resource ID > canvas template/OCR > text > spatial > index). Compile supports linear actions and `extract:` only; `if`/`repeat` are rejected, so expand control flow first.
+- Use `replay` instead of re-reasoning the same flow: it makes no LLM calls, checks state fingerprints loosely by default (`--strict-state` for exact), auto-dismisses interruption dialogs, and rewrites selectors to the best visible locator. Its failure report is machine-readable: `status:"handoff"`, completed steps, failed step, and remaining steps.
+- Fallback is bounded and opt-in: `--fallback-cmd <cmd>` receives failure JSON on stdin and returns `{"steps":[...]}`. Limits are 1 call per failed step, 2 consecutive steps, and 5 per run; without recovery, replay stops and hands back progress. Successful recovery is saved as a new version (max 3 versions kept); skills failing >50% are flagged.
+- Use `goto "Settings > Wi-Fi"` after states/actions were recorded (`do --learn`, `learn --name-state`, `learn --bind`) to execute a cached screen-graph route; `--dry-run` previews it. `export --format maestro` converts a compiled flow to YAML (unsupported steps are comments).
 
 ## Recipes
 

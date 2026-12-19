@@ -26,6 +26,21 @@ pub struct LearnedAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct LearnedNode {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub res_id: String,
+    #[serde(default)]
+    pub cls: String,
+    #[serde(default)]
+    pub norm_center: Option<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct LearnedState {
     pub id: String,
     pub package_name: String,
@@ -36,6 +51,8 @@ pub struct LearnedState {
     pub labels: Vec<String>,
     #[serde(default)]
     pub res_ids: Vec<String>,
+    #[serde(default)]
+    pub nodes: Vec<LearnedNode>,
     #[serde(default)]
     pub seen: u64,
     #[serde(default)]
@@ -142,6 +159,33 @@ fn state_labels(state: &ScreenState) -> (Vec<String>, Vec<String>) {
     (labels, res_ids)
 }
 
+fn state_nodes(state: &ScreenState) -> Vec<LearnedNode> {
+    let sw = state.screen_width.max(1) as f64;
+    let sh = state.screen_height.max(1) as f64;
+    let mut out = Vec::new();
+    for node in &state.nodes {
+        let label = node.label.trim();
+        let desc = node.desc.trim();
+        let res = node.res_id.trim();
+        if label.is_empty() && desc.is_empty() && res.is_empty() {
+            continue;
+        }
+        let cx = ((node.bounds.center_x() as f64 / sw) * 1000.0).round();
+        let cy = ((node.bounds.center_y() as f64 / sh) * 1000.0).round();
+        out.push(LearnedNode {
+            label: label.chars().take(80).collect(),
+            desc: desc.chars().take(80).collect(),
+            res_id: res.chars().take(120).collect(),
+            cls: node.cls.chars().take(80).collect(),
+            norm_center: Some([cx.clamp(0.0, 1000.0) as u32, cy.clamp(0.0, 1000.0) as u32]),
+        });
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    out
+}
+
 impl StateTable {
     pub fn load(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -174,6 +218,7 @@ impl StateTable {
     fn touch_state(&mut self, state: &ScreenState, now_ms: u64) -> String {
         let key = state_key(state);
         let (labels, res_ids) = state_labels(state);
+        let nodes = state_nodes(state);
         let entry = self
             .states
             .entry(key.clone())
@@ -184,6 +229,7 @@ impl StateTable {
                 name: String::new(),
                 labels: labels.clone(),
                 res_ids: res_ids.clone(),
+                nodes: Vec::new(),
                 seen: 0,
                 last_seen_ms: 0,
                 actions: BTreeMap::new(),
@@ -195,11 +241,15 @@ impl StateTable {
         if !res_ids.is_empty() {
             entry.res_ids = res_ids;
         }
+        if !nodes.is_empty() {
+            entry.nodes = nodes;
+        }
         entry.seen = entry.seen.saturating_add(1);
         entry.last_seen_ms = now_ms;
         key
     }
 
+    #[cfg(test)]
     pub fn observe_state(&mut self, state: &ScreenState, now_ms: u64) -> LearnedState {
         let key = self.touch_state(state, now_ms);
         self.states.get(&key).cloned().unwrap_or_default()
@@ -439,6 +489,7 @@ pub fn record_transition_at(
     Ok(pair)
 }
 
+#[cfg(test)]
 pub fn observe_state_at(
     path: &Path,
     state: &ScreenState,

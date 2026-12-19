@@ -29,6 +29,18 @@ octodroid learn --bind <from> <action> <to>
 octodroid learn --current [--action <action>]
 octodroid learn --app <pkg> --crop <name> --rect x,y,w,h [--pixels]
 octodroid learn --list-templates | --delete-template <name> [--app <pkg>]
+octodroid compile <name> [--app <pkg>] [--out path] [--observe] [--param name=default]... -- <step>...
+                                      # Compile linear steps into a versioned skill (params + fingerprints + weighted locators)
+octodroid replay <skill|path> [--app <pkg>] [--version N] [--param k=v]...
+                [--strict-state] [--fast] [--verbose] [--no-auto-dismiss] [--fallback-cmd <cmd>]
+                                      # Deterministic replay without an LLM; bounded fallback hands back completed steps
+octodroid skills [list | show <name> | delete <name>] [--app <pkg>]
+                                      # Inspect skill versions, failure stats, and >50% failure flags
+octodroid export <skill|path> [--format maestro] [--version N] [--out file]
+                                      # Export a compiled flow to Maestro-style YAML
+octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
+                                      # Path-find & run a breadcrumb route through the cached screen graph
+octodroid graph [--app <pkg>]         # List cached per-app screen graphs or show states/edges
 octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>
                                       # Register an on-device watcher; wait for a UI event (or return id with --background)
 octodroid watch --list [--since N]    # List watchers and recent events
@@ -225,7 +237,37 @@ octodroid learn --current --action "tap img:play"
 
 `--current` classifies the live screen and returns a machine-readable status: known screens report `status: "known_state"`, `llmNeeded: false`, the state `id`/`name`, and recorded `actions`; when `--action` is given it reports `actionFound` and `nextState`. Unknown screens report `status: "unknown_state"`, `llmNeeded: true`, and observed labels/resource IDs so an agent only wakes its LLM on `unknown_state`. Known screens whose action is not yet recorded report `actionFound: false` with `llmNeeded: false`, signaling exploration rather than a novel screen.
 
-Named states and explicit `--bind` edges are manually editable building blocks used by the state table; they do not auto-execute actions yet (see Phase 4 compile/replay for deterministic re-execution).
+Named states and explicit `--bind` edges are manually editable building blocks for `octodroid goto`, `compile`, and the screen graph.
+
+## Compiled skills, replay, and screen graph
+
+```bash
+# Compile a linear flow (offline; add --observe to read the live screen for the first fingerprint/locators)
+octodroid compile login --app com.example.mail --param email=me@example.com \
+  -- "fill:edit:Email=$email" "click:btn:Login expect visible:Inbox" "wait_for:Inbox"
+
+# Deterministic replay: parameter slots, loose fingerprint check, weighted locators, auto-dismiss
+octodroid replay login --app com.example.mail --param email=you@example.com
+
+# Versions, stats, and >50% failure flag
+octodroid skills list
+octodroid skills show login --app com.example.mail
+octodroid export login --app com.example.mail --format maestro --out login.yaml
+
+# Screen-graph path-finding from recorded transitions (`do --learn`, `learn --bind`)
+octodroid goto "Settings > Wi-Fi" --app com.android.settings --dry-run
+octodroid goto "Settings > Wi-Fi" --app com.android.settings
+octodroid graph --app com.android.settings
+```
+
+- **Compile:** linear action and `extract:` statements only (rejects `if`/`repeat`; expand control flow first). Skills are saved under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed per app when `--app` is passed. Each step records an optional state fingerprint and weighted locators: resource ID `100` > canvas template/OCR `55` > text `60` > spatial `30` > index `10`. Locators are enriched from the learned state table when action/state transitions were recorded; otherwise from `--observe` for the first step.
+- **Replay:** no LLM calls during normal execution. Parameters (`$name` / `${name}`) are required unless a default was saved with `--param name=default`. State fingerprints use loose matching by default (package + shared resource IDs or ≥40% shared labels) and exact-only with `--strict-state`. Before each step replay auto-dismisses matched interruption rules/system dialogs and retries safe "not found" failures once after dismissal. It rewrites the action to the highest-weight locator visible on the current screen.
+- **Fallback budget (honest):** fallback is opt-in via `--fallback-cmd <shell command>`; Octodroid does not call a model itself. The command receives a JSON failure context on stdin and may return `{"steps":[...]}` to recover or `{"handoff":true}`. Budget per run: at most **1** fallback call per failed step, **2** consecutive fallback steps, and **5** calls total. Without `--fallback-cmd` (or when the budget is hit), replay stops with `status:"handoff"`, `handoff:true`, the completed steps, the failed step, and remaining steps instead of guessing.
+- **Recovery versions:** a successful fallback trajectory is saved as a new skill version (`source:"recovery"`); at most the latest **3** versions are kept. Every replay records attempts/successes/failures; skills with failure rate **>50%** are flagged (`flagged:true`, `flagReason`).
+- **Screen graph:** `goto` builds a per-app graph from recorded state transitions (`OCTODROID_SCREEN_GRAPH`, default `~/.octodroid_screen_graph.json`), resolves `A > B` breadcrumbs by state names/labels, path-finds with BFS, and executes each edge action. `--dry-run` prints the path without acting.
+- **Maestro export:** maps click/long-click/fill/wait/scroll/system steps and locators to Maestro-style YAML; canvas/HITL/extract or unknown steps are emitted as comments rather than silently dropped. Maestro does not run Octodroid canvas selectors directly, so review exported canvas flows.
+
+**Honest limits:** compile does not yet support control flow (`if`/`repeat`/`extract` expressions beyond linear extract), and skill quality depends on recorded state-table transitions or `--observe`; live-device replay success/benchmarks have not been verified in this environment. The screen graph only contains states/edges learned from `do --learn` or `--bind`; unobserved apps/screens are not guessed.
 
 ## Smart steps and recovery
 
@@ -245,6 +287,9 @@ Named states and explicit `--bind` edges are manually editable building blocks u
 | `OCTODROID_SMART_SCROLLS` | `2` | Auto-scroll attempts for smart steps |
 | `OCTODROID_RECOVER_SCROLLS` | `4` | Scroll attempts during recovery |
 | `OCTODROID_SMART_WAIT_MS` | `5000` | Smart wait timeout |
+| `OCTODROID_STATE_TABLE` | `~/.octodroid_state_table.json` | Learned UI state table path |
+| `OCTODROID_SKILLS_DIR` | `~/.octodroid_skills` | Compiled skill storage directory |
+| `OCTODROID_SCREEN_GRAPH` | `~/.octodroid_screen_graph.json` | Per-app screen-graph cache path |
 
 ## Recipes
 

@@ -1,6 +1,7 @@
 // Command dispatch.
 use crate::adb;
 use crate::canvas;
+use crate::compile;
 use crate::daemon::*;
 use crate::devices;
 use crate::http::*;
@@ -51,6 +52,18 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid learn --app <pkg> --crop <name> --rect x,y,w,h [--pixels]
                                         Crop a named element into a per-app template
   octodroid learn --list-templates | --delete-template <name> [--app <pkg>]
+  octodroid compile <name> [--app <pkg>] [--observe] [--param k=v]... -- <steps...>
+                                        Compile a versioned skill (params, fingerprints, weighted locators)
+  octodroid replay <skill|path> [--app <pkg>] [--version N] [--param k=v]...
+                    [--strict-state] [--no-auto-dismiss] [--fallback-cmd <cmd>]
+                                        Replay without an LLM; bounded fallback hands back completed steps
+  octodroid skills [list | show <name> | delete <name>] [--app <pkg>]
+                                        Inspect versions, stats, and >50% failure flags
+  octodroid export <skill|path> [--format maestro] [--out file]
+                                        Export a compiled flow to Maestro-style YAML
+  octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
+                                        Path-find & run breadcrumb route from cached screen graph
+  octodroid graph [--app <pkg>]         Inspect cached per-app screen graph
   octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
                   [--cooldown-ms N] [--background] <query>
                                         Register on-device watcher & wait for a UI event
@@ -348,6 +361,24 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "learn" | "states" => {
             cmd_learn(&args[1..], dev_opt)?;
+        }
+        "compile" => {
+            compile::cmd_compile(&args[1..], dev_opt)?;
+        }
+        "replay" => {
+            compile::cmd_replay(&args[1..], dev_opt)?;
+        }
+        "skills" | "skill" => {
+            compile::cmd_skills(&args[1..])?;
+        }
+        "export" => {
+            compile::cmd_export(&args[1..])?;
+        }
+        "goto" => {
+            compile::cmd_goto(&args[1..], dev_opt)?;
+        }
+        "graph" => {
+            compile::cmd_graph(&args[1..])?;
         }
         "do" => {
             let mut fast_batch = false;

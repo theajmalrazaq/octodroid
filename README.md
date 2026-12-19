@@ -84,7 +84,7 @@ Octodroid includes named multi-device profiles (`--device`), parallel suite exec
 
 ### Determinism and privacy
 
-Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
+Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. `octodroid compile` saves repeatable flows with parameters, state fingerprints, and weighted locators; `octodroid replay` runs them without an LLM, auto-dismisses dialogs, and stops with a machine-readable handoff when a step fails (optional fallback is budgeted, and recovered trajectories become skill versions). A learned per-app screen graph supports `octodroid goto "Settings > Wi-Fi"`, and compiled flows export to Maestro-style YAML. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
 
 ### Games and canvas UIs
 

@@ -555,7 +555,7 @@ impl PlanStep {
     }
 }
 
-fn describe_condition(cond: &Condition) -> String {
+pub(crate) fn describe_condition(cond: &Condition) -> String {
     match cond {
         Condition::Visible(s) => format!("visible:{s}"),
         Condition::Gone(s) => format!("gone:{s}"),
@@ -643,7 +643,37 @@ fn normalize_color(raw: &str) -> String {
     }
 }
 
-fn eval_condition(
+pub(crate) fn eval_condition_with_backend(
+    backend: &mut dyn PlanBackend,
+    cond: &Condition,
+    vars: &HashMap<String, String>,
+) -> Result<bool, String> {
+    match cond {
+        Condition::Not(inner) => Ok(!eval_condition_with_backend(backend, inner, vars)?),
+        Condition::Pixel { x, y, color } => {
+            let want = normalize_color(&interpolate(color, vars)?);
+            match backend.probe_pixel(*x, *y)? {
+                Some(got) => Ok(normalize_color(&got) == want),
+                None => Ok(false),
+            }
+        }
+        Condition::RegionChanged(key) => {
+            let interpolated = interpolate(key, vars)?;
+            let key = if interpolated.trim().is_empty() {
+                "default"
+            } else {
+                interpolated.trim()
+            };
+            backend.region_changed(key)
+        }
+        _ => {
+            let state = backend.state()?;
+            eval_condition(cond, &state, vars)
+        }
+    }
+}
+
+pub(crate) fn eval_condition(
     cond: &Condition,
     state: &ScreenState,
     vars: &HashMap<String, String>,
@@ -702,10 +732,20 @@ pub trait PlanBackend {
     }
 }
 
-struct LiveBackend<'a> {
+pub(crate) struct LiveBackend<'a> {
     url: &'a str,
     token: &'a str,
     force_tier2: bool,
+}
+
+impl<'a> LiveBackend<'a> {
+    pub(crate) fn new(url: &'a str, token: &'a str, force_tier2: bool) -> Self {
+        Self {
+            url,
+            token,
+            force_tier2,
+        }
+    }
 }
 
 impl<'a> PlanBackend for LiveBackend<'a> {
@@ -1605,6 +1645,7 @@ fn run_plan<B: PlanBackend>(
     Ok((ok, response))
 }
 
+#[cfg(test)]
 pub fn execute_statements<B: PlanBackend>(
     backend: &mut B,
     statements: &[String],
