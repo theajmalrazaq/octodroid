@@ -3,6 +3,7 @@ use crate::http::*;
 use crate::ocr::parse_tesseract_tsv;
 use crate::output::compact_act_response;
 use crate::steps::step_to_action_json;
+use serde_json::Value;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -430,4 +431,59 @@ fn lost_daemon_response_never_replays_post_but_retries_get() {
 fn daemon_rejects_unknown_subcommand() {
     let err = run_daemon(Some("bogus")).unwrap_err();
     assert!(err.contains("Unknown daemon subcommand"));
+}
+
+#[test]
+fn rejects_malformed_steps_with_errors_instead_of_panicking() {
+    for bad in [
+        "",
+        "click:",
+        "launch:",
+        "fill:no-equals",
+        "tap:abc,10",
+        "tap:10",
+        "tap_pct:x,2",
+        "drag:10,10",
+        "drag:10,10;bad,20",
+        "drag_pct:1,2;3,4@nope",
+    ] {
+        assert!(
+            step_to_action_json(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parses_every_documented_step_verb() {
+    let cases = [
+        ("back", "back"),
+        ("home", "home"),
+        ("dismiss", "dismiss"),
+        ("hide_keyboard", "hide_keyboard"),
+        ("press_enter", "press_enter"),
+        ("wait", "wait"),
+        ("scroll", "scroll"),
+        ("click:#1", "click"),
+        ("long_click:Save", "long_click"),
+        ("launch:com.app", "launch"),
+        ("open_url:https://example.com", "open_url"),
+        ("scroll_to:Bottom", "scroll_to"),
+        ("wait_for:Done", "wait_for"),
+        ("wait_gone:Loading", "wait_gone"),
+        ("wait_any:Yes|No", "wait_any"),
+        ("hitl:captcha", "hitl"),
+        ("smart_click:Save", "click"),
+        ("fill:#a=hello", "fill"),
+        ("capture:\\d+", "capture"),
+        ("tap:10,20", "tap"),
+        ("tap_pct:50,50", "tap_pct"),
+        ("drag:1,1;2,2", "drag"),
+        ("drag_pct:1,1;2,2", "drag_pct"),
+    ];
+    for (step, expected_type) in cases {
+        let json = step_to_action_json(step).unwrap_or_else(|e| panic!("{step}: {e}"));
+        let v: Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(v["type"], expected_type, "step {step} -> {json}");
+    }
 }

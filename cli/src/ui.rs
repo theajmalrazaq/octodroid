@@ -987,4 +987,90 @@ mod tests {
         assert!(text.contains("norm("));
         assert!(text.contains("Search settings"));
     }
+
+    #[test]
+    fn empty_query_and_unknown_role_are_safe() {
+        let ns = nodes();
+        assert!(resolve_ranked("", None, &ns, 1080, 2400).is_empty());
+        assert!(resolve_ranked("   ", None, &ns, 1080, 2400).is_empty());
+        assert!(resolve_ranked("Settings", Some("edit"), &ns, 1080, 2400)
+            .iter()
+            .all(|c| c.editable));
+    }
+
+    #[test]
+    fn scoring_is_case_insensitive_and_prefers_exact() {
+        let ns = nodes();
+        let upper = resolve_ranked("OPTIMIZE NOW", None, &ns, 1080, 2400);
+        assert_eq!(upper[0].node_id, 5);
+        assert!(upper[0].score >= upper[1].score);
+        let settings = resolve_ranked("settings", None, &ns, 1080, 2400);
+        assert_eq!(settings[0].node_id, 1);
+        assert!(settings[0].label.eq_ignore_ascii_case("Settings"));
+    }
+
+    #[test]
+    fn normalized_centers_are_clamped_to_0_1000() {
+        let ns = vec![UiNode {
+            id: 1,
+            cls: "android.widget.Button".into(),
+            label: "Edge".into(),
+            bounds: NodeBounds {
+                left: -200,
+                top: -500,
+                right: 4000,
+                bottom: 5000,
+            },
+            clickable: true,
+            ..Default::default()
+        }];
+        let cands = resolve_ranked("Edge", None, &ns, 1080, 2400);
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].norm_center[0] <= 1000);
+        assert!(cands[0].norm_center[1] <= 1000);
+        let empty = vec![UiNode {
+            id: 1,
+            cls: "android.view.View".into(),
+            label: "Zero".into(),
+            bounds: NodeBounds::default(),
+            ..Default::default()
+        }];
+        let zero = resolve_ranked("Zero", None, &empty, 1080, 2400);
+        assert_eq!(zero[0].norm_center, [0, 0]);
+        assert!(zero[0].score > 0.0);
+    }
+
+    #[test]
+    fn deduplicates_nested_row_and_text_child() {
+        let ns = vec![
+            UiNode {
+                id: 1,
+                cls: "android.widget.LinearLayout".into(),
+                label: "Wi-Fi".into(),
+                bounds: NodeBounds {
+                    left: 0,
+                    top: 100,
+                    right: 1080,
+                    bottom: 220,
+                },
+                clickable: true,
+                ..Default::default()
+            },
+            UiNode {
+                id: 2,
+                cls: "android.widget.TextView".into(),
+                label: "Wi-Fi".into(),
+                bounds: NodeBounds {
+                    left: 40,
+                    top: 120,
+                    right: 400,
+                    bottom: 200,
+                },
+                ..Default::default()
+            },
+        ];
+        let cands = resolve_ranked("Wi-Fi", None, &ns, 1080, 2400);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].node_id, 1);
+    }
 }
