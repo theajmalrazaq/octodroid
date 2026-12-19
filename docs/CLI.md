@@ -216,6 +216,7 @@ Built-in interruption watchers handle common popups without an LLM turn: `permis
 
 - Toggle them from the CLI: `octodroid watch --rules`, `octodroid watch --disable rate_us_prompt`, `octodroid watch --enable ad_prompt` (endpoints `GET/POST /watch/rules`).
 - The phone applies enabled rules during `wait_for`, `wait_any`, `wait_gone`, and `scroll_to` loops and logs `auto-dismissed <rule>:<button>`.
+- Rules match labels case-insensitively and ignore curly-vs-straight apostrophes (`Don’t allow` / `Don't allow`), and only click safe negative/neutral buttons (never `Allow`, `While using the app`, or `Only this time`). On Android 14+/15 the service declares `isAccessibilityTool="true"` so permission dialogs remain readable.
 - Guarded `do` plans fetch the enabled rules and auto-dismiss a matching prompt before a statement, logging it in the `dismissed` array (preserved by `--compact`).
 - `/health` reports `paused`, `needsHuman`, and `pausedReason` while a human handoff is waiting, so any agent harness can detect "paused, needs human". The Resume overlay stays available for CAPTCHA, 2FA, and login handoffs; payment, send/publish, and install actions are confirmed by the SafetyGate's Deny / Allow overlay instead.
 
@@ -249,7 +250,7 @@ octodroid learn --list-templates
 octodroid do --compact "click:img:play"
 ```
 
-`--rect x,y,w,h` is normalized 0–1000 by default (`--pixels` switches to screen pixels). Templates are stored as `<package>__<name>.tpl` grayscale crops on the phone and matched at fixed scale (similarity threshold 0.82) for `img:` nodes; they are not rotation/scale invariant and a crop should be retaught if the UI scale changes. `octodroid learn --delete-template <name> [--app <pkg>]` removes one or all apps' templates.
+`--rect x,y,w,h` is normalized 0–1000 by default (`--pixels` switches to screen pixels). Templates are stored as `<package>__<name>.tpl` grayscale crops on the phone and matched at fixed scale (similarity threshold 0.82) for `img:` nodes; they are not rotation/scale invariant, background-heavy crops can false-match, and a crop should be retaught if the UI scale changes. `octodroid learn --delete-template <name> [--app <pkg>]` removes one or all apps' templates.
 
 **Honest limits:** pixel/region/template/OCR probes rely on Android 11+ `AccessibilityService.takeScreenshot` (MediaProjection mode was removed). Matching and region diffing are coarse and CPU-bound; frame-capture rate limits on real devices have not been benchmarked or researched, and _fast action games, twitch shooters, or rapid 3D camera motion_ are not supported well because capture latency, template scale changes, and motion blur break these heuristics. Turn-based, menu-driven, puzzle/idle games and mostly-static opaque UIs are the intended targets. OCR via tier-2 depends on on-device Tesseract/ML Kit availability; the optional CNN icon detector still requires opting into the AGPL-3.0 model (see NOTICE).
 
