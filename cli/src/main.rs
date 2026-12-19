@@ -3,6 +3,7 @@ mod agent;
 mod bench;
 mod canvas;
 mod cli;
+mod codemode;
 mod compile;
 mod daemon;
 mod devices;

@@ -39,7 +39,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                         Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
   octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
-                                        LLM-driven agent loop on the paired phone (fresh indexed tree each step)
+                                        LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
   octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
                                         Inspect or control persisted agent tasks (~/.octodroid_tasks)
   octodroid mcp                         Run the MCP stdio server (run_task, get_task_status, trajectory, act)

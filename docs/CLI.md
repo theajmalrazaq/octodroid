@@ -19,7 +19,7 @@ octodroid audit [--since <seq>] [--limit <n>]
 octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown] [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                       # Fixed-task benchmark runner
 octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
-                                      # LLM-driven observe→act loop on the paired phone (fresh indexed tree each step)
+                                      # LLM Code Mode loop: each model turn runs an OctoScript program of UI actions
 octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]
                                       # Persisted tasks/trajectories under ~/.octodroid_tasks (OCTODROID_TASKS_DIR)
 octodroid mcp                        # Run the MCP stdio server (run_task, get_task_status, get_task_trajectory, stop_task, send_task_message, list_devices, get_ui_state, act)
@@ -116,9 +116,9 @@ octodroid audit --since 0 --limit 50  # recent audit entries + lastSeq
 - **Audit log:** in-memory ring buffer plus optional JSONL at `filesDir/audit.jsonl`, recording `seq`, `ts`, `tokenId`, `tokenLabel`, `method`, `path`, `action`, `selector`, `status`, `detail`. Raw tokens and secrets are never logged. The CLI `audit` command reads `GET /audit?since=<seq>&limit=<n>`.
 - **Verification note:** these components have JVM unit tests (`SecurityTest.kt`) and Rust CLI tests, but live-device verification of the Allow/Deny overlay, tunnel/local auth, rotation, rate limits, and scope enforcement has not been run in this environment; treat device-level behavior as unverified until exercised on a real phone.
 
-## LLM-driven agent loop (`task`, `tasks`, `mcp`)
+## LLM-driven Code Mode agent loop (`task`, `tasks`, `mcp`)
 
-For open-ended or unfamiliar screens, let an OpenAI-compatible chat model drive the phone from a fresh observation each step — the Mobilerun-style observe→act loop, in the same Rust binary:
+For open-ended or unfamiliar screens, let an OpenAI-compatible chat model drive the phone in **Code Mode**: each turn it writes a small JavaScript-like OctoScript program that can observe the UI, loop, branch and execute many actions in one model round trip.
 
 ```bash
 export OCTODROID_LLM_KEY=...                  # or OPENAI_API_KEY; never pass keys on the command line
@@ -133,9 +133,20 @@ octodroid tasks stop <task-id>
 octodroid tasks send <task-id> "actually search for Wi-Fi instead"
 ```
 
-- **How it works:** every step fetches `/nodes` (fresh indexed tree: `[index] Class "label" id=... [flags] center=(x,y)`), sends the goal + that tree (+ gridded screenshot when `--vision`) to the model with function tools, executes the single chosen tool via `/act`, records the result/diff and repeats until `complete`, max steps (default 50), cancellation, or error. No fuzzy selectors or spatial heuristics are used by this loop; the model picks exact node indices from the latest screen. Canvas/visual nodes (`OCR`, `VisualBox`, `Template`) are clicked by their observed center coordinates.
-- **Tools:** `click{index}`, `fill{index,text}`, `tap{x,y}`, `swipe{direction|x1,y1,x2,y2}`, `launch{app}`, `open_url{url}`, `press_key{key}`, `wait{ms}`, `ask_human{reason}`, `complete{success,message}`.
-- **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `complete`, ...). `stop` writes a cancel marker checked before each step; `send` queues a steering message injected before the next model step.
+- **How it works:** each turn fetches a fresh indexed tree and sends the goal + that tree (+ gridded screenshot when `--vision`) to the model with tool `run_code {code}` (and `complete`). The interpreter executes the returned OctoScript program against the phone:
+  ```js
+  launch("Settings");
+  let idx = find("Search settings");
+  if (idx >= 0) click(idx);
+  if (wait_for_text("About phone", 4000)) {
+    let nodes = ui().nodes;
+    complete(true, "found " + nodes.length + " nodes");
+  }
+  ```
+  Actions refresh the tree automatically before the next `ui()`/`find()`/index action. Model turns are counted in `steps`; executed device actions are counted in `actions`; the loop stops on `complete(success, message)` inside code, max steps (default 50), cancellation, action budget, or error. No fuzzy selectors or spatial heuristics are used; indices come from the latest observation, and canvas/visual nodes (`OCR`, `VisualBox`, `Template`) click by observed center coordinates.
+- **OctoScript language:** `let`/`const`, `=`, `+=`, `-=`, `++`, `--`, `if`/`else`, `for (let i = 0; i < n; i++)`, `while`, `break`/`continue`, `return`, arrays/indexing/`.length`, property access, `+ - * / %`, `== != < <= > >= && || !`, ternary `?:`, string `+`.
+- **Builtins:** `ui()`/`observe()` → `{package,width,height,count,nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}` (refreshes); `find(text)` → first matching index or `-1`; `find_all(text)`; `click(index)`, `long_click(index)`, `fill(index,text)`, `tap(x,y)`, `tap_pct(x,y)`, `drag(x1,y1,x2,y2,ms?)`, `scroll("up"|"down")`, `swipe(...)`, `launch(app)`, `open_url(url)`, `press("back"|"home"|"recents"|"enter"|"hide_keyboard")` → bool; `wait(ms)`, `wait_for_text(text, timeoutMs?)` → bool; `ask_human(reason)`; `log(value)`; `lower`, `upper`, `contains`, `len`; `complete(success,message)`. Limits per code block: ≤20 actions, ≤40 observations, bounded loop/eval ticks.
+- **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps and actions, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `code_result`, `code_action`, `complete`, ...). `stop` writes a cancel marker checked before each model turn; `send` queues a steering message injected before the next model turn.
 - **MCP server:** `octodroid mcp` speaks JSON-RPC over stdio and exposes `run_task` (spawns a background task and returns queued id), `get_task_status`, `get_task_summary`, `get_task_trajectory`, `list_tasks`, `stop_task`, `send_task_message`, `list_devices`, `get_ui_state`, `act`. Configure it as a local stdio MCP server with command `octodroid` and argument `mcp`.
 - **Deterministic tools remain:** `do` with exact indexed selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop. Legacy fuzzy/spatial helpers (`smart_*`, `find`, spatial selectors, `--recover`) are deprecated, kept only for old scripts.
 

@@ -4,6 +4,7 @@
 // OpenAI-compatible chat model to pick one tool call (click/fill/tap/swipe/...).
 // It deliberately does not rely on fuzzy selectors or spatial heuristics; exact
 // node indices come from the latest observation.
+use crate::codemode;
 use crate::devices;
 use crate::http::{http_request, http_request_raw};
 use crate::ui::{self, ScreenState, UiNode};
@@ -76,6 +77,8 @@ pub struct TaskRecord {
     pub error: Option<String>,
     #[serde(default)]
     pub steps: u32,
+    #[serde(default)]
+    pub actions: u32,
     #[serde(default)]
     pub usage: TaskUsage,
     #[serde(default)]
@@ -207,6 +210,7 @@ pub fn create_task_record(
         message: String::new(),
         error: None,
         steps: 0,
+        actions: 0,
         usage: TaskUsage::default(),
         created_at_ms: now_ms(),
         started_at_ms: None,
@@ -234,6 +238,7 @@ pub fn task_status_json(task: &TaskRecord) -> Value {
         "message": task.message,
         "error": task.error,
         "steps": task.steps,
+        "actions": task.actions,
         "usage": task.usage,
         "createdAtMs": task.created_at_ms,
         "startedAtMs": task.started_at_ms,
@@ -617,142 +622,40 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = vec![
+    vec![
         json!({
             "type": "function",
             "function": {
-                "name": "click",
-                "description": "Tap an element from the latest UI state by its [index].",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "index": { "type": "integer", "description": "Node index from the latest UI state" } },
-                    "required": ["index"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "fill",
-                "description": "Focus a text field by [index] and replace its content with text.",
+                "name": "run_code",
+                "description": "Run a Code Mode program (small JavaScript-like script) that can observe the phone UI, call device actions, loop and branch, and optionally call complete(success, message). Prefer one run_code call that does as much of the task as possible instead of one action per turn.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "index": { "type": "integer", "description": "Editable field node index from the latest UI state" },
-                        "text": { "type": "string", "description": "Text to set" }
+                        "code": {
+                            "type": "string",
+                            "description": "OctoScript program using the documented builtins: ui(), find(), click(), fill(), tap(), swipe(), launch(), wait_for_text(), log(), complete(), etc."
+                        }
                     },
-                    "required": ["index", "text"]
+                    "required": ["code"]
                 }
             }
         }),
         json!({
             "type": "function",
             "function": {
-                "name": "tap",
-                "description": "Tap raw pixel coordinates when no indexed element is suitable (canvas/games).",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "x": { "type": "number" }, "y": { "type": "number" } },
-                    "required": ["x", "y"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "swipe",
-                "description": "Drag between x1,y1 and x2,y2 (preferred; finger moves from x1,y1 to x2,y2), or scroll with direction=up/down (up reveals higher content, down reveals lower content). Coordinates win if both are provided.",
+                "name": "complete",
+                "description": "Finish the task if you are not calling complete(...) from inside run_code.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "direction": { "type": "string", "enum": ["up", "down"] },
-                        "x1": { "type": "number" },
-                        "y1": { "type": "number" },
-                        "x2": { "type": "number" },
-                        "y2": { "type": "number" },
-                        "durationMs": { "type": "integer" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "launch",
-                "description": "Open an app by display name or package name.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "app": { "type": "string" } },
-                    "required": ["app"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "open_url",
-                "description": "Open an https URL in the phone browser.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "url": { "type": "string" } },
-                    "required": ["url"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "press_key",
-                "description": "Send a system/navigation key.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "key": { "type": "string", "enum": ["back", "home", "recents", "enter", "hide_keyboard"] }
+                        "success": { "type": "boolean" },
+                        "message": { "type": "string" }
                     },
-                    "required": ["key"]
+                    "required": ["success", "message"]
                 }
             }
         }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "wait",
-                "description": "Wait briefly for the screen to settle, then observe again.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "ms": { "type": "integer", "minimum": 100, "maximum": 10000 } }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "ask_human",
-                "description": "Pause and ask the human on the phone for help (CAPTCHA, 2FA, login, approval).",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "reason": { "type": "string" } },
-                    "required": ["reason"]
-                }
-            }
-        }),
-    ];
-    tools.push(json!({
-        "type": "function",
-        "function": {
-            "name": "complete",
-            "description": "Finish the task. Report what was accomplished or why it failed.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "success": { "type": "boolean" },
-                    "message": { "type": "string" }
-                },
-                "required": ["success", "message"]
-            }
-        }
-    }));
-    tools
+    ]
 }
 
 fn arg_str(args: &Value, key: &str) -> Option<String> {
@@ -1028,15 +931,22 @@ pub fn parse_model_reply(resp: &Value) -> Result<ModelReply, String> {
     })
 }
 
-const SYSTEM_PROMPT: &str = "You control an Android phone through Octodroid's accessibility bridge.\n\
-At each step you receive the current screen's indexed UI tree. Choose exactly one tool call.\n\
+const SYSTEM_PROMPT: &str = "You control an Android phone through Octodroid.\n\
+Work in CODE MODE: on each turn call run_code with a small JavaScript-like OctoScript program that performs as much of the task as possible in one batch using observations, loops and conditionals. Do not split obvious flows into one action per turn.\n\
+\n\
+Available builtins inside run_code:\n\
+- ui() (or observe()) -> refreshes the screen and returns {package, width, height, count, nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}. Node index values are what click/fill expect.\n\
+- find(text) -> first node index whose label/desc/id contains text (case-insensitive), or -1. find_all(text) -> array of indices. lower(s), upper(s), contains(a,b), len(x).\n\
+- click(index) / long_click(index) / fill(index, text) -> bool (true on success). Actions update the screen; before the next index action, ui()/find()/actions automatically refresh the tree.\n\
+- tap(x,y), tap_pct(x,y), drag(x1,y1,x2,y2,ms?), scroll(\"up\"|\"down\") (up reveals higher content, down reveals lower), swipe(same as scroll or drag), launch(app), open_url(url), press(\"back\"|\"home\"|\"recents\"|\"enter\"|\"hide_keyboard\") -> bool.\n\
+- wait(ms), wait_for_text(text, timeoutMs?) -> bool, ask_human(reason) (blocks for on-phone Resume), log(value), complete(success, message).\n\
+\n\
+Language: let/const, =, +=, -=, ++, --, if/else, for (let i = 0; i < n; i++), while, break/continue, return, arrays, [] indexing, .length, property access, + - * / %, == != < <= > >= && || !, ternary ?:. String plus checks (e.g. i < nodes.length) work.\n\
 Rules:\n\
-- Use element indices from the latest UI state only; indices change every screen. Never invent an index.\n\
-- Prefer click/fill with [index]. Use tap with pixel coordinates only for canvas/game screens or when no indexed element fits.\n\
-- If the target is not visible, swipe to scroll or press back; observe again after acting.\n\
-- Popups and permission dialogs: choose the safe option; never confirm payments, purchases, sending messages, installs, or account changes without asking the user. Use ask_human when blocked or unsure.\n\
-- Call complete with success=true and a concise message as soon as the goal is achieved. If it cannot be achieved, call complete with success=false and explain why.\n\
-- Do not repeat an action that just failed without changing something first.";
+- Use indices from the latest ui()/find() only; never invent an index. Use lower()/contains() or find() instead of guessing.\n\
+- Popups/permission dialogs: choose the safe option; never confirm payments, purchases, sending messages, installs, or account changes without asking the user. Use ask_human when blocked or unsure.\n\
+- Call complete(true, \"concise result\") as soon as the goal is achieved, or complete(false, \"reason\") if impossible. Check booleans when an action matters and break/return early if it fails.\n\
+- Each run_code block allows a bounded number of device actions and observations; keep programs focused. A fresh UI observation is also sent at the start of every turn.";
 
 fn build_goal_message(task: &str) -> Value {
     json!({
@@ -1115,6 +1025,7 @@ pub fn run_agent(
     task.error = None;
     task.message.clear();
     task.steps = 0;
+    task.actions = 0;
     task.usage = TaskUsage::default();
     task.finished_at_ms = None;
     task.events.clear();
@@ -1250,6 +1161,144 @@ pub fn run_agent(
             }),
         );
         messages.push(reply.assistant_message.clone());
+
+        if reply.tool_name == "run_code" {
+            let code = reply
+                .tool_args
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(err) = &reply.args_error {
+                let result = json!({ "ok": false, "error": err });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": reply.tool_call_id,
+                    "content": result.to_string(),
+                }));
+                push_event(
+                    task,
+                    "tool_result",
+                    json!({ "step": task.steps, "tool": "run_code", "ok": false, "error": err }),
+                );
+                if let Some(dir) = store_dir {
+                    let _ = save_task_at(dir, task);
+                }
+                continue;
+            }
+            if code.trim().is_empty() {
+                let err = "run_code requires non-empty 'code'";
+                let result = json!({ "ok": false, "error": err });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": reply.tool_call_id,
+                    "content": result.to_string(),
+                }));
+                push_event(
+                    task,
+                    "tool_result",
+                    json!({ "step": task.steps, "tool": "run_code", "ok": false, "error": err }),
+                );
+                if let Some(dir) = store_dir {
+                    let _ = save_task_at(dir, task);
+                }
+                continue;
+            }
+            let total_cap = task.max_steps.max(1).saturating_mul(15);
+            if task.actions >= total_cap {
+                let msg = format!("Action budget reached ({total_cap})");
+                mark_failed(task, msg.clone());
+                task.message = msg;
+                task.finished_at_ms = Some(now_ms());
+                push_event(
+                    task,
+                    "task_failed",
+                    json!({ "error": task.error, "steps": task.steps, "actions": task.actions }),
+                );
+                if let Some(dir) = store_dir {
+                    let _ = save_task_at(dir, task);
+                }
+                break;
+            }
+            let remaining = total_cap - task.actions;
+            let outcome = codemode::execute_code(backend, &state, &code, remaining.min(20));
+            task.actions = task.actions.saturating_add(outcome.actions.len() as u32);
+            for rec in &outcome.actions {
+                push_event(
+                    task,
+                    "code_action",
+                    json!({
+                        "step": task.steps,
+                        "tool": rec.tool,
+                        "action": rec.action,
+                        "result": rec.result,
+                    }),
+                );
+            }
+            push_event(
+                task,
+                "code_result",
+                json!({
+                    "step": task.steps,
+                    "code": code,
+                    "ok": outcome.ok,
+                    "error": outcome.error,
+                    "logs": outcome.logs,
+                    "actions": outcome.actions.len(),
+                    "observations": outcome.observations,
+                    "completed": outcome.completed.as_ref().map(|(success, message)| json!({
+                        "success": success,
+                        "message": message,
+                    })),
+                }),
+            );
+            if let Some((success, message)) = outcome.completed.clone() {
+                task.succeeded = Some(success);
+                task.message = message.clone();
+                if success {
+                    task.status = "completed".to_string();
+                    task.error = None;
+                } else {
+                    task.status = "failed".to_string();
+                    task.error = Some(if message.is_empty() {
+                        "Task code reported failure".to_string()
+                    } else {
+                        message.clone()
+                    });
+                }
+                task.finished_at_ms = Some(now_ms());
+                push_event(
+                    task,
+                    "complete",
+                    json!({
+                        "success": success,
+                        "message": message,
+                        "steps": task.steps,
+                        "actions": task.actions,
+                    }),
+                );
+                if let Some(dir) = store_dir {
+                    let _ = save_task_at(dir, task);
+                }
+                break;
+            }
+            let result = json!({
+                "ok": outcome.ok,
+                "error": outcome.error,
+                "logs": outcome.logs,
+                "actions": outcome.actions.len(),
+                "observations": outcome.observations,
+            });
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": reply.tool_call_id,
+                "content": truncate(&result.to_string(), 4000),
+            }));
+            if let Some(dir) = store_dir {
+                let _ = save_task_at(dir, task);
+            }
+            continue;
+        }
 
         if reply.tool_name == "complete" {
             if let Some(err) = &reply.args_error {
@@ -1764,6 +1813,110 @@ mod tests {
         }
         assert!(tool_call_to_outcome("click", &json!({ "index": "bad" }), &st).is_err());
         assert!(tool_call_to_outcome("unknown", &json!({}), &st).is_err());
+    }
+
+    #[test]
+    fn code_mode_runs_multiple_actions_and_completes_in_one_model_call() {
+        let initial = screen(
+            "com.android.settings",
+            vec![
+                node(1, "android.widget.TextView", "Settings", true),
+                node(2, "android.widget.TextView", "Search settings", true),
+            ],
+        );
+        let next = screen(
+            "com.android.settings",
+            vec![
+                node(1, "android.widget.EditText", "Email", false),
+                node(2, "android.widget.EditText", "Password", false),
+            ],
+        );
+        let mut backend = FakeBackend::new(vec![initial, next]);
+        let code = r#"
+            let idx = find("search");
+            if (idx >= 0) { click(idx); }
+            let nodes = ui().nodes;
+            for (let i = 0; i < nodes.length; i++) {
+                if (contains(nodes[i].label, "pass")) {
+                    fill(nodes[i].index, "secret");
+                }
+            }
+            complete(true, "done " + nodes.length);
+        "#;
+        let mut llm = FakeLlm::new(vec![tool_reply("run_code", json!({ "code": code }), 100, 50)]);
+        let mut task = create_task_record(
+            "Fill the form".into(),
+            "emu".into(),
+            "mock-model".into(),
+            false,
+            5,
+        );
+        run_agent(&mut task, &mut backend, &mut llm, None);
+
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.succeeded, Some(true));
+        assert_eq!(task.message, "done 2");
+        assert_eq!(task.steps, 1, "one model turn");
+        assert_eq!(task.actions, 2, "two device actions executed in code");
+        assert_eq!(task.usage.requests, 1);
+        assert_eq!(task.usage.total_tokens, 150);
+        assert_eq!(backend.actions.len(), 2);
+        assert_eq!(backend.actions[0]["type"], "click");
+        assert_eq!(backend.actions[0]["selector"], "#2");
+        assert_eq!(backend.actions[1]["type"], "fill");
+        assert_eq!(backend.actions[1]["selector"], "#2");
+        assert_eq!(backend.actions[1]["text"], "secret");
+        assert!(task.events.iter().any(|e| e.kind == "code_result"));
+        assert_eq!(
+            task.events
+                .iter()
+                .filter(|e| e.kind == "code_action")
+                .count(),
+            2
+        );
+        assert!(task.events.iter().any(|e| e.kind == "complete"));
+        // Only one model call was made; the tool schema is Code Mode only.
+        assert!(llm.requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "run_code"));
+        assert!(!llm.requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "click"));
+    }
+
+    #[test]
+    fn code_mode_error_is_returned_to_model_for_retry() {
+        let st = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = FakeBackend::new(vec![st]);
+        let mut llm = FakeLlm::new(vec![
+            tool_reply("run_code", json!({ "code": "let x = ;" }), 20, 5),
+            tool_reply(
+                "run_code",
+                json!({ "code": "click(1); complete(true, \"retried\");" }),
+                25,
+                5,
+            ),
+        ]);
+        let mut task = create_task_record("x".into(), "emu".into(), "m".into(), false, 5);
+        run_agent(&mut task, &mut backend, &mut llm, None);
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.message, "retried");
+        assert_eq!(task.steps, 2);
+        assert_eq!(task.actions, 1);
+        assert_eq!(backend.actions.len(), 1);
+        let messages = llm.requests[1]["messages"].as_array().unwrap();
+        let tool_msg = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("script error tool result");
+        assert!(tool_msg["content"].as_str().unwrap().contains("Syntax error"));
     }
 
     #[test]
