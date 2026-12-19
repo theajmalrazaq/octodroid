@@ -156,6 +156,7 @@ enum Expr {
     Binary(String, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Member(Box<Expr>, String),
 }
@@ -513,7 +514,21 @@ impl Parser {
                 expr = Expr::Index(Box::new(expr), Box::new(idx));
             } else if self.eat_sym(".") {
                 let name = self.expect_ident()?;
-                expr = Expr::Member(Box::new(expr), name);
+                if self.eat_sym("(") {
+                    let mut args = Vec::new();
+                    if !self.is_sym(")") {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    expr = Expr::MethodCall(Box::new(expr), name, args);
+                } else {
+                    expr = Expr::Member(Box::new(expr), name);
+                }
             } else {
                 break;
             }
@@ -1106,7 +1121,11 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, vars: &HashMap<String, SVal>) -> Result<SVal, String> {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        vars: &mut HashMap<String, SVal>,
+    ) -> Result<SVal, String> {
         self.tick()?;
         match expr {
             Expr::Num(n) => Ok(SVal::Num(*n)),
@@ -1232,6 +1251,123 @@ impl<'a> Runtime<'a> {
                             .unwrap_or(SVal::Null))
                     }
                     _ => Ok(SVal::Null),
+                }
+            }
+            Expr::MethodCall(obj, method, args) => {
+                let mut values = Vec::with_capacity(args.len());
+                for a in args {
+                    values.push(self.eval_expr(a, vars)?);
+                }
+                let base = self.eval_expr(obj, vars)?;
+                let m = method.as_str();
+                match base {
+                    SVal::Array(mut arr) => match m {
+                        "push" => {
+                            arr.extend(values);
+                            let len = arr.len() as f64;
+                            if let Expr::Var(name) = obj.as_ref() {
+                                vars.insert(name.clone(), SVal::Array(arr));
+                            }
+                            Ok(SVal::Num(len))
+                        }
+                        "join" => {
+                            let sep = values
+                                .first()
+                                .map(|v| v.display())
+                                .unwrap_or_else(|| ",".to_string());
+                            Ok(SVal::Str(
+                                arr.iter().map(|v| v.display()).collect::<Vec<_>>().join(&sep),
+                            ))
+                        }
+                        "includes" => {
+                            let needle = values.first().cloned().unwrap_or(SVal::Null);
+                            Ok(SVal::Bool(arr.iter().any(|v| values_equal(v, &needle))))
+                        }
+                        "indexOf" => {
+                            let needle = values.first().cloned().unwrap_or(SVal::Null);
+                            let idx = arr
+                                .iter()
+                                .position(|v| values_equal(v, &needle))
+                                .map(|i| i as f64)
+                                .unwrap_or(-1.0);
+                            Ok(SVal::Num(idx))
+                        }
+                        "slice" => {
+                            let start = values
+                                .first()
+                                .and_then(|v| v.as_num().ok())
+                                .unwrap_or(0.0)
+                                .max(0.0) as usize;
+                            let end = values
+                                .get(1)
+                                .and_then(|v| v.as_num().ok())
+                                .map(|n| n.max(0.0) as usize)
+                                .unwrap_or(arr.len());
+                            let slice: Vec<SVal> =
+                                arr.iter().skip(start).take(end.saturating_sub(start)).cloned().collect();
+                            Ok(SVal::Array(slice))
+                        }
+                        "pop" => {
+                            let popped = arr.pop().unwrap_or(SVal::Null);
+                            if let Expr::Var(name) = obj.as_ref() {
+                                vars.insert(name.clone(), SVal::Array(arr));
+                            }
+                            Ok(popped)
+                        }
+                        other => Err(format!("Unsupported array method '{other}'")),
+                    },
+                    SVal::Str(s) => match m {
+                        "toLowerCase" => Ok(SVal::Str(s.to_lowercase())),
+                        "toUpperCase" => Ok(SVal::Str(s.to_uppercase())),
+                        "trim" => Ok(SVal::Str(s.trim().to_string())),
+                        "includes" | "contains" => {
+                            let needle = values
+                                .first()
+                                .map(|v| v.display())
+                                .unwrap_or_default()
+                                .to_lowercase();
+                            Ok(SVal::Bool(s.to_lowercase().contains(&needle)))
+                        }
+                        "indexOf" => {
+                            let needle = values
+                                .first()
+                                .map(|v| v.display())
+                                .unwrap_or_default();
+                            Ok(SVal::Num(s.find(&needle).map(|i| i as f64).unwrap_or(-1.0)))
+                        }
+                        "startsWith" => {
+                            let needle = values.first().map(|v| v.display()).unwrap_or_default();
+                            Ok(SVal::Bool(s.starts_with(&needle)))
+                        }
+                        "endsWith" => {
+                            let needle = values.first().map(|v| v.display()).unwrap_or_default();
+                            Ok(SVal::Bool(s.ends_with(&needle)))
+                        }
+                        "split" => {
+                            let sep = values
+                                .first()
+                                .map(|v| v.display())
+                                .unwrap_or_else(|| ",".to_string());
+                            Ok(SVal::Array(
+                                s.split(&sep).map(|p| SVal::Str(p.to_string())).collect(),
+                            ))
+                        }
+                        other => Err(format!("Unsupported string method '{other}'")),
+                    },
+                    SVal::Object(o) => match m {
+                        "hasOwnProperty" | "includes" => {
+                            let key = values.first().map(|v| v.display()).unwrap_or_default();
+                            Ok(SVal::Bool(o.contains_key(&key)))
+                        }
+                        "keys" => Ok(SVal::Array(
+                            o.keys().map(|k| SVal::Str(k.clone())).collect(),
+                        )),
+                        other => Err(format!("Unsupported object method '{other}'")),
+                    },
+                    other => Err(format!(
+                        "Cannot call method '{m}' on {}",
+                        other.display()
+                    )),
                 }
             }
             Expr::Member(obj, name) => {
@@ -1539,6 +1675,25 @@ mod tests {
         assert_eq!(out.completed, Some((true, "looped 1".into())));
         assert!(out.observations >= 1);
         assert!(out.logs.iter().any(|l| l.as_str().unwrap_or("") == "after=2 count=1"));
+    }
+
+    #[test]
+    fn supports_array_and_string_methods() {
+        let st = screen(&["Go"]);
+        let mut backend = fake(vec![st.clone()]);
+        let code = r#"
+            let out = [];
+            out.push("a");
+            out.push("b");
+            log(out.join("|") + ":" + out.includes("b") + ":" + out.indexOf("a"));
+            log("  Hi  ".trim().toLowerCase() + ":" + "abc".startsWith("a"));
+            log("a,b,c".split(",").join("-"));
+        "#;
+        let out = execute_code(&mut backend, &st, code, 5);
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.logs[0], json!("a|b:true:0"));
+        assert_eq!(out.logs[1], json!("hi:true"));
+        assert_eq!(out.logs[2], json!("a-b-c"));
     }
 
     #[test]
