@@ -118,18 +118,18 @@ octodroid bench --format markdown --compare before.json --label after
 Same fixed 3-task Settings suite, one run each, non-destructive:
 
 - **Octodroid:** local Android 15 (API 35) emulator, x86_64 KVM, 720×1280 / 320 dpi, SwiftShader software GPU; deterministic guarded scripts (`octodroid bench`, no model in the loop).
-- **Mobilerun Cloud:** Android cloud phone (Android 15), agent model `mobilerun/mobile-agent-fast`, vision off; one `run_task` per task, issued sequentially through the Mobilerun MCP. Wall-clock = `claimedAt` → `finishedAt` from task summaries; credits from `creditsUsed`.
+- **Mobilerun Cloud:** Android cloud phone (Android 15), agent model `mobilerun/mobile-agent-fast`, vision off; one `run_task` per task, issued sequentially through the Mobilerun MCP. Wall-clock = `claimedAt` → `finishedAt` from task summaries; LLM calls/tokens summed from `usage` in `GET /tasks/{id}/trajectory`; credits from `creditsUsed`.
 
-| Task | Octodroid | Octodroid steps | Octodroid wall (ms) | Octodroid LLM calls | Mobilerun | Mobilerun steps | Mobilerun wall (ms) | Mobilerun credits |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `settings_launch` | pass | 1 | 15690 | 0 | pass | 4 | 20439 | 2.05 |
-| `settings_wifi` | pass | 3 | 4495 | 0 | pass | 3 | 11643 | 1.78 |
-| `settings_search_about` | pass | 6 | 12260 | 0 | pass | 7 | 27737 | 3.28 |
-| **Total** | **3/3** | **10** | **32445** | **0** | **3/3** | **14** | **59819** | **7.11** |
+| Task | Octodroid | Steps | Wall (ms) | LLM calls | Tokens | Mobilerun | Steps | Wall (ms) | LLM calls | Tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `settings_launch` | pass | 1 | 15690 | 0 | 0 | pass | 4 | 20439 | 4 | 21320 |
+| `settings_wifi` | pass | 3 | 4495 | 0 | 0 | pass | 3 | 11643 | 3 | 19603 |
+| `settings_search_about` | pass | 6 | 12260 | 0 | 0 | pass | 7 | 27737 | 7 | 42737 |
+| **Total** | **3/3** | **10** | **32445** | **0** | **0** | **3/3** | **14** | **59819** | **14** | **83660** |
 
-Mobilerun task IDs: `3ca70023-825d-4689-b834-bf23a0f96cad` (launch), `2a350d85-0baf-48d2-917c-544bc1cff790` (Wi-Fi), `6f859d8d-43df-4d35-b15c-2baae9ad71e8` (search About phone).
+Mobilerun token totals are 82,413 prompt + 1,247 completion tokens; credits used were 2.05 / 1.78 / 3.28 (7.11 total). Mobilerun task IDs: `3ca70023-825d-4689-b834-bf23a0f96cad` (launch), `2a350d85-0baf-48d2-917c-544bc1cff790` (Wi-Fi), `6f859d8d-43df-4d35-b15c-2baae9ad71e8` (search About phone).
 
-**Caveats:** Octodroid ran on a local software-rendered emulator and Mobilerun ran on a cloud device, so wall-clock is not apples-to-apples; the Mobilerun agent uses a model in the loop while Octodroid's deterministic path does not, so 0 LLM calls proves only that no model is invoked. Mobilerun's API reports steps and credits, not exact LLM calls/token counts. This is one small run; more tasks, repeated runs, physical phones and other competitors (UI-TARS, Mobile-Agent, Maestro/Appium) are still unverified.
+**Caveats:** Octodroid ran on a local software-rendered emulator and Mobilerun ran on a cloud device, so wall-clock is not apples-to-apples; the Mobilerun agent makes one model call per action step while Octodroid's deterministic scripts make none. This is one small run; more tasks, repeated runs, physical phones and other competitors (UI-TARS, Mobile-Agent, Maestro/Appium) are still unverified.
 
 ### Games and canvas UIs
 
