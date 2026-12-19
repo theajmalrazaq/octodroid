@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.ui
+package com.octodroid.mobile.ui
 
 import android.Manifest
 import android.content.ComponentName
@@ -66,10 +66,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.agentdroid.mobile.bridge.BridgeForegroundService
-import com.agentdroid.mobile.bridge.BridgeState
-import com.agentdroid.mobile.bridge.ConnectionMode
-import com.agentdroid.mobile.kernel.AgentAccessibilityService
+import com.octodroid.mobile.bridge.BridgeForegroundService
+import com.octodroid.mobile.bridge.BridgeState
+import com.octodroid.mobile.bridge.ConnectionMode
+import com.octodroid.mobile.kernel.AgentAccessibilityService
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.sin

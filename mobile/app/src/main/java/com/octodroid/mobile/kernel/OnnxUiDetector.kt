@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.kernel
+package com.octodroid.mobile.kernel
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment

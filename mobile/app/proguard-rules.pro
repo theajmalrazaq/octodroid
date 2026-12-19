@@ -1,4 +1,4 @@
--keep class com.agentdroid.mobile.** { *; }
+-keep class com.octodroid.mobile.** { *; }
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
 -keepattributes *Annotation*

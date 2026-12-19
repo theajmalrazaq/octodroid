@@ -49,7 +49,7 @@ octodroid sdk                       # built-in cheatsheet
 - `do --compact`: short JSON result with captured values and final `diffText`.
 - `do --verbose`: keep per-action diffs for debugging.
 - `do --recover`: bounded recovery (dismiss, scroll, fuzzy-resolve) for recoverable failures.
-- Connection overrides: `AGENTDROID_URL` / `AGENTDROID_TOKEN` (else `~/.octodroid_bridge.json`).
+- Connection overrides: `OCTODROID_URL` / `OCTODROID_TOKEN` (else `~/.octodroid_bridge.json`).
 - Tuning: `OCTODROID_SMART_SCROLLS` (default 2), `OCTODROID_RECOVER_SCROLLS` (default 4), `OCTODROID_SMART_WAIT_MS` (default 5000), `OCTODROID_TIMEOUT_SECS` (default 300).
 
 ## Step DSL

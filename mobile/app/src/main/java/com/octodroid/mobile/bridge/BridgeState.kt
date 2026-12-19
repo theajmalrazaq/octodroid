@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.bridge
+package com.octodroid.mobile.bridge
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

@@ -108,7 +108,7 @@ pkg=com.android.settings screen=1080x2400 nodes=12 truncated=0
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AGENTDROID_URL` / `AGENTDROID_TOKEN` | — | Connection overrides; otherwise `~/.octodroid_bridge.json` |
+| `OCTODROID_URL` / `OCTODROID_TOKEN` | — | Connection overrides; otherwise `~/.octodroid_bridge.json` |
 | `OCTODROID_TIMEOUT_SECS` | `300` | HTTP/daemon client timeout |
 | `OCTODROID_DAEMON_SOCKET` | runtime dir | Override daemon Unix socket path |
 | `OCTODROID_SMART_SCROLLS` | `2` | Auto-scroll attempts for smart steps |

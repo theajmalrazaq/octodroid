@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.kernel
+package com.octodroid.mobile.kernel
 
 import android.graphics.Bitmap
 import com.google.mlkit.vision.common.InputImage

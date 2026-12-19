@@ -1,9 +1,9 @@
-package com.agentdroid.mobile.bridge
+package com.octodroid.mobile.bridge
 
-import com.agentdroid.mobile.kernel.ActionOutcome
-import com.agentdroid.mobile.kernel.AgentAccessibilityService
-import com.agentdroid.mobile.kernel.UiNode
-import com.agentdroid.mobile.tokens.ScreenDiffEngine
+import com.octodroid.mobile.kernel.ActionOutcome
+import com.octodroid.mobile.kernel.AgentAccessibilityService
+import com.octodroid.mobile.kernel.UiNode
+import com.octodroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -245,7 +245,7 @@ class PhoneBridgeServer(
                     writeJson(
                         output,
                         200,
-                        """{"ok":true,"service":"agentdroid-mobile","started":${st.started},"mode":"${st.mode.label}"}""",
+                        """{"ok":true,"service":"octodroid-mobile","started":${st.started},"mode":"${st.mode.label}"}""",
                         keepAlive = keepAlive,
                     )
                 }
@@ -269,7 +269,7 @@ class PhoneBridgeServer(
                         nodes = snap.nodes,
                         truncatedCount = snap.truncatedCount,
                         tier = tier,
-                        cnnStatus = if (tier == 2) com.agentdroid.mobile.kernel.OnnxUiDetector.lastStatus else "",
+                        cnnStatus = if (tier == 2) com.octodroid.mobile.kernel.OnnxUiDetector.lastStatus else "",
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }

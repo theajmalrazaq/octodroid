@@ -1,9 +1,9 @@
 use serde_json::json;
 use std::process::Command;
 
-const DEFAULT_OCTODROID_PKG: &str = "com.agentdroid";
+const DEFAULT_OCTODROID_PKG: &str = "com.octodroid.mobile";
 const DEFAULT_A11Y_SERVICE: &str =
-    "com.agentdroid/.accessibility.AgentAccessibilityService";
+    "com.octodroid/.kernel.AgentAccessibilityService";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDeviceInfo {
@@ -272,7 +272,7 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
             let service = if pkg == DEFAULT_OCTODROID_PKG {
                 DEFAULT_A11Y_SERVICE.to_string()
             } else {
-                format!("{pkg}/.accessibility.AgentAccessibilityService")
+                format!("{pkg}/.kernel.AgentAccessibilityService")
             };
             let new_services = if existing.trim().is_empty() || existing.trim() == "null" {
                 service.clone()

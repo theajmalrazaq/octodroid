@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.kernel
+package com.octodroid.mobile.kernel
 
 import kotlinx.serialization.Serializable
 

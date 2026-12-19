@@ -1,9 +1,9 @@
-package com.agentdroid.mobile
+package com.octodroid.mobile
 
-import com.agentdroid.mobile.kernel.NodeBounds
-import com.agentdroid.mobile.kernel.ScreenSnapshot
-import com.agentdroid.mobile.kernel.Tier2VisionEngine
-import com.agentdroid.mobile.kernel.UiNode
+import com.octodroid.mobile.kernel.NodeBounds
+import com.octodroid.mobile.kernel.ScreenSnapshot
+import com.octodroid.mobile.kernel.Tier2VisionEngine
+import com.octodroid.mobile.kernel.UiNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

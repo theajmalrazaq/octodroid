@@ -101,13 +101,13 @@ pub fn resolve_device_from(
     cfg: &BridgeConfig,
     device_override: Option<&str>,
 ) -> Result<ResolvedDevice, String> {
-    let env_url = env::var("AGENTDROID_URL")
-        .or_else(|_| env::var("OCTODROID_URL"))
+    let env_url = env::var("OCTODROID_URL")
+        .or_else(|_| env::var("AGENTDROID_URL"))
         .unwrap_or_default()
         .trim()
         .to_string();
-    let env_token = env::var("AGENTDROID_TOKEN")
-        .or_else(|_| env::var("OCTODROID_TOKEN"))
+    let env_token = env::var("OCTODROID_TOKEN")
+        .or_else(|_| env::var("AGENTDROID_TOKEN"))
         .unwrap_or_default()
         .trim()
         .to_string();

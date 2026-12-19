@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.kernel
+package com.octodroid.mobile.kernel
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
@@ -20,8 +20,8 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import com.agentdroid.mobile.bridge.BridgeState
-import com.agentdroid.mobile.tokens.ScreenDiffEngine
+import com.octodroid.mobile.bridge.BridgeState
+import com.octodroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -60,7 +60,7 @@ interface ScreenController {
     suspend fun dumpSnapshotWithTier2(forceTier2: Boolean = false): Pair<ScreenSnapshot, Int> =
         dumpSnapshot(interactiveOnly = false, viewportOnly = true) to 1
     suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false, som: Boolean = false): Triple<ByteArray, Int, Int>? = null
-    fun showWorkingOverlay(status: String = "AgentDroid is working…", onStop: () -> Unit = {}) {}
+    fun showWorkingOverlay(status: String = "Octodroid is working…", onStop: () -> Unit = {}) {}
     fun updateWorkingOverlay(status: String) {}
     fun finishWorkingOverlayStep() {}
     fun hideWorkingOverlay() {}

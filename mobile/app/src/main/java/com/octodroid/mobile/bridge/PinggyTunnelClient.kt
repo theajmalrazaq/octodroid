@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.bridge
+package com.octodroid.mobile.bridge
 
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch

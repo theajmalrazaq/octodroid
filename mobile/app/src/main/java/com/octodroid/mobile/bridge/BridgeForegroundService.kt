@@ -1,4 +1,4 @@
-package com.agentdroid.mobile.bridge
+package com.octodroid.mobile.bridge
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -10,8 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import com.agentdroid.mobile.kernel.AgentAccessibilityService
-import com.agentdroid.mobile.ui.MainActivity
+import com.octodroid.mobile.kernel.AgentAccessibilityService
+import com.octodroid.mobile.ui.MainActivity
 
 /**
  * Foreground Service keeping PhoneBridgeServer (and optional bore.pub tunnel)
@@ -20,10 +20,10 @@ import com.agentdroid.mobile.ui.MainActivity
 class BridgeForegroundService : Service() {
 
     companion object {
-        const val ACTION_START = "com.agentdroid.mobile.START_BRIDGE"
-        const val ACTION_STOP = "com.agentdroid.mobile.STOP_BRIDGE"
+        const val ACTION_START = "com.octodroid.mobile.START_BRIDGE"
+        const val ACTION_STOP = "com.octodroid.mobile.STOP_BRIDGE"
         const val EXTRA_MODE = "connection_mode"
-        private const val CHANNEL_ID = "agentdroid_bridge"
+        private const val CHANNEL_ID = "octodroid_bridge"
         private const val NOTIFICATION_ID = 1001
     }
 

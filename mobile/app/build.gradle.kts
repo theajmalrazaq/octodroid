@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "com.agentdroid.mobile"
+    namespace = "com.octodroid.mobile"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.agentdroid.mobile"
+        applicationId = "com.octodroid.mobile"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

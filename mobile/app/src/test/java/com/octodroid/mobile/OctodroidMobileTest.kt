@@ -1,19 +1,19 @@
-package com.agentdroid.mobile
+package com.octodroid.mobile
 
-import com.agentdroid.mobile.bridge.BridgeActRequest
-import com.agentdroid.mobile.bridge.BridgeAction
-import com.agentdroid.mobile.kernel.NodeBounds
-import com.agentdroid.mobile.kernel.ScreenSnapshot
-import com.agentdroid.mobile.kernel.SelectorResolver
-import com.agentdroid.mobile.kernel.UiNode
-import com.agentdroid.mobile.tokens.ScreenDiffEngine
+import com.octodroid.mobile.bridge.BridgeActRequest
+import com.octodroid.mobile.bridge.BridgeAction
+import com.octodroid.mobile.kernel.NodeBounds
+import com.octodroid.mobile.kernel.ScreenSnapshot
+import com.octodroid.mobile.kernel.SelectorResolver
+import com.octodroid.mobile.kernel.UiNode
+import com.octodroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class AgentDroidMobileTest {
+class OctodroidMobileTest {
 
     private fun sampleNodes(): List<UiNode> = listOf(
         UiNode(1, "android.widget.TextView", "Email", bounds = NodeBounds(40, 100, 300, 160)),

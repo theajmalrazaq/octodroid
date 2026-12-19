@@ -1251,7 +1251,7 @@ fn run() -> Result<(), String> {
             let (url, token) = resolve_connection_for(dev_opt)?;
             let mut grid = false;
             let mut som = false;
-            let mut out_path = "/tmp/agentdroid_screen.jpg";
+            let mut out_path = "/tmp/octodroid_screen.jpg";
             for arg in args.iter().skip(1) {
                 if arg == "--grid" {
                     grid = true;
@@ -1292,7 +1292,7 @@ fn run() -> Result<(), String> {
         }
         "ocr" => {
             let (url, token) = resolve_connection_for(dev_opt)?;
-            let tmp_path = "/tmp/agentdroid_screen.jpg";
+            let tmp_path = "/tmp/octodroid_screen.jpg";
             let (status, sw_opt, sh_opt, bytes) =
                 http_request_raw(&url, &token, "GET", "/screenshot", None)?;
             if status >= 400 {

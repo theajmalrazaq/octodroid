@@ -14,7 +14,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AgentDroidMobile">
+        android:theme="@style/Theme.OctodroidMobile">
 
         <activity
             android:name=".ui.MainActivity"
