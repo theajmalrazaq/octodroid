@@ -1,5 +1,6 @@
 // Command dispatch.
 use crate::adb;
+use crate::agent;
 use crate::bench;
 use crate::canvas;
 use crate::compile;
@@ -7,6 +8,7 @@ use crate::daemon::*;
 use crate::devices;
 use crate::http::*;
 use crate::learn;
+use crate::mcp;
 use crate::ocr::*;
 use crate::output::*;
 use crate::plan;
@@ -36,6 +38,11 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                         Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
+  octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
+                                        LLM-driven agent loop on the paired phone (fresh indexed tree each step)
+  octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
+                                        Inspect or control persisted agent tasks (~/.octodroid_tasks)
+  octodroid mcp                         Run the MCP stdio server (run_task, get_task_status, trajectory, act)
   octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -159,6 +166,15 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "bench" => {
             bench::cmd_bench(&args[1..], dev_opt)?;
+        }
+        "task" => {
+            agent::cmd_task(&args[1..], dev_opt)?;
+        }
+        "tasks" | "task-list" => {
+            agent::cmd_tasks(&args[1..])?;
+        }
+        "mcp" => {
+            mcp::cmd_mcp()?;
         }
         "tokens" | "token" => {
             security::cmd_tokens(&args[1..], dev_opt)?;

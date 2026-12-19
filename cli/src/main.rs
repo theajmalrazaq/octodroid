@@ -1,4 +1,5 @@
 mod adb;
+mod agent;
 mod bench;
 mod canvas;
 mod cli;
@@ -9,6 +10,7 @@ mod graph;
 mod http;
 mod interrupt;
 mod learn;
+mod mcp;
 mod ocr;
 mod output;
 mod plan;
