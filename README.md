@@ -103,11 +103,9 @@ octodroid audit --since 0 --limit 50
 
 Security logic is covered by JVM unit tests (`SecurityTest.kt`) and Rust CLI tests. Live-device verification of the Allow/Deny overlay, tunnel authentication, rotation, scope, and rate-limit behavior has not been published yet; verify it on your own phone before relying on it for untrusted agents. Details: [CLI Reference — Security and safety](docs/CLI.md#security-and-safety).
 
-### Benchmarks (unverified on real devices)
+### Benchmarks
 
-`octodroid bench` runs a fixed task suite (`benchmarks/settings_tasks.json`, or your own with `--tasks`) and prints per-task **LLM calls, prompt/completion tokens, steps, wall-clock, and success**. Deterministic Octodroid execution makes **0 LLM calls and 0 model tokens**; `--agent-cmd` measures an external LLM agent/planner on the same tasks, and `--compare baseline.json` prints before/after deltas.
-
-**No real-device or competitor benchmark has been published yet.** CI has no Android device/emulator, and competitor runs (DroidRun/Mobilerun, UI-TARS, Mobile-Agent, Maestro/Appium) require a physical device/emulator plus their own model/cloud setup. The built-in tasks target AOSP-like Settings labels and may need adaptation for OEM builds. Treat the table below as a template to fill with your own measured runs, not as results:
+`octodroid bench` runs a fixed task suite (`benchmarks/settings_tasks.json`, or your own with `--tasks`) and prints per-task **LLM calls, prompt/completion tokens, steps, wall-clock, and success**. Deterministic Octodroid execution uses **0 LLM calls and 0 model tokens** by construction; `--agent-cmd` measures an external LLM agent/planner on the same tasks, and `--compare baseline.json` prints before/after deltas.
 
 ```bash
 octodroid bench --list
@@ -115,17 +113,23 @@ octodroid bench --format markdown --label before --save before.json
 octodroid bench --format markdown --compare before.json --label after
 ```
 
-| Task (Settings fixed suite) | LLM calls | Tokens | Steps | Wall-clock (ms) | Success |
-|---|---:|---:|---:|---:|---:|
-| `settings_launch` | unverified | unverified | unverified | unverified | unverified |
-| `settings_wifi` | unverified | unverified | unverified | unverified | unverified |
-| `settings_search_about` | unverified | unverified | unverified | unverified | unverified |
+#### Measured run (2026-12-19)
 
-| Comparison (when you run it) | LLM calls | Tokens | Steps | Wall-clock | Success |
-|---|---:|---:|---:|---:|---:|
-| DroidRun / Mobilerun | not run on device | not run | not run | not run | not run |
-| UI-TARS / Mobile-Agent | not run on device | not run | not run | not run | not run |
-| Maestro / Appium | not run on device | not run | not run | not run | not run |
+Same fixed 3-task Settings suite, one run each, non-destructive:
+
+- **Octodroid:** local Android 15 (API 35) emulator, x86_64 KVM, 720×1280 / 320 dpi, SwiftShader software GPU; deterministic guarded scripts (`octodroid bench`, no model in the loop).
+- **Mobilerun Cloud:** Android cloud phone (Android 15), agent model `mobilerun/mobile-agent-fast`, vision off; one `run_task` per task, issued sequentially through the Mobilerun MCP. Wall-clock = `claimedAt` → `finishedAt` from task summaries; credits from `creditsUsed`.
+
+| Task | Octodroid | Octodroid steps | Octodroid wall (ms) | Octodroid LLM calls | Mobilerun | Mobilerun steps | Mobilerun wall (ms) | Mobilerun credits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `settings_launch` | pass | 1 | 15690 | 0 | pass | 4 | 20439 | 2.05 |
+| `settings_wifi` | pass | 3 | 4495 | 0 | pass | 3 | 11643 | 1.78 |
+| `settings_search_about` | pass | 6 | 12260 | 0 | pass | 7 | 27737 | 3.28 |
+| **Total** | **3/3** | **10** | **32445** | **0** | **3/3** | **14** | **59819** | **7.11** |
+
+Mobilerun task IDs: `3ca70023-825d-4689-b834-bf23a0f96cad` (launch), `2a350d85-0baf-48d2-917c-544bc1cff790` (Wi-Fi), `6f859d8d-43df-4d35-b15c-2baae9ad71e8` (search About phone).
+
+**Caveats:** Octodroid ran on a local software-rendered emulator and Mobilerun ran on a cloud device, so wall-clock is not apples-to-apples; the Mobilerun agent uses a model in the loop while Octodroid's deterministic path does not, so 0 LLM calls proves only that no model is invoked. Mobilerun's API reports steps and credits, not exact LLM calls/token counts. This is one small run; more tasks, repeated runs, physical phones and other competitors (UI-TARS, Mobile-Agent, Maestro/Appium) are still unverified.
 
 ### Games and canvas UIs
 
