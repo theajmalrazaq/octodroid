@@ -16,6 +16,13 @@ octodroid scope [show | set <pkg> [<pkg>...] | clear]
                                       # On-device app allowlist for automation
 octodroid audit [--since <seq>] [--limit <n>]
                                       # Read the on-device bridge audit log (JSON)
+octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown] [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
+                                      # Fixed-task benchmark runner
+octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] <goal...>
+                                      # LLM-driven observe→act loop on the paired phone (fresh indexed tree each step)
+octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]
+                                      # Persisted tasks/trajectories under ~/.octodroid_tasks (OCTODROID_TASKS_DIR)
+octodroid mcp                        # Run the MCP stdio server (run_task, get_task_status, get_task_trajectory, stop_task, send_task_message, list_devices, get_ui_state, act)
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage the local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -111,6 +118,29 @@ octodroid audit --since 0 --limit 50  # recent audit entries + lastSeq
 - **Rate limits:** per-token request limit (600/min), action limit (120 actions/min, checked for the whole batch), and failed-auth limit (20/min). Exceeding a limit returns HTTP `429` with `Retry-After`.
 - **Audit log:** in-memory ring buffer plus optional JSONL at `filesDir/audit.jsonl`, recording `seq`, `ts`, `tokenId`, `tokenLabel`, `method`, `path`, `action`, `selector`, `status`, `detail`. Raw tokens and secrets are never logged. The CLI `audit` command reads `GET /audit?since=<seq>&limit=<n>`.
 - **Verification note:** these components have JVM unit tests (`SecurityTest.kt`) and Rust CLI tests, but live-device verification of the Allow/Deny overlay, tunnel/local auth, rotation, rate limits, and scope enforcement has not been run in this environment; treat device-level behavior as unverified until exercised on a real phone.
+
+## LLM-driven agent loop (`task`, `tasks`, `mcp`)
+
+For open-ended or unfamiliar screens, let an OpenAI-compatible chat model drive the phone from a fresh observation each step — the Mobilerun-style observe→act loop, in the same Rust binary:
+
+```bash
+export OCTODROID_LLM_KEY=...                  # or OPENAI_API_KEY; never pass keys on the command line
+export OCTODROID_LLM_MODEL=gpt-4o-mini        # or pass --model
+export OCTODROID_LLM_URL=https://api.openai.com/v1   # any OpenAI-compatible chat-completions base URL
+
+octodroid task "Open Settings, search for About phone, and report the Android version"
+octodroid task --vision --max-steps 20 "Play one move in the game"
+octodroid tasks show <task-id>
+octodroid tasks trajectory <task-id>
+octodroid tasks stop <task-id>
+octodroid tasks send <task-id> "actually search for Wi-Fi instead"
+```
+
+- **How it works:** every step fetches `/nodes` (fresh indexed tree: `[index] Class "label" id=... [flags] center=(x,y)`), sends the goal + that tree (+ gridded screenshot when `--vision`) to the model with function tools, executes the single chosen tool via `/act`, records the result/diff and repeats until `complete`, max steps (default 50), cancellation, or error. No fuzzy selectors or spatial heuristics are used by this loop; the model picks exact node indices from the latest screen. Canvas/visual nodes (`OCR`, `VisualBox`, `Template`) are clicked by their observed center coordinates.
+- **Tools:** `click{index}`, `fill{index,text}`, `tap{x,y}`, `swipe{direction|x1,y1,x2,y2}`, `launch{app}`, `open_url{url}`, `press_key{key}`, `wait{ms}`, `ask_human{reason}`, `complete{success,message}`.
+- **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `complete`, ...). `stop` writes a cancel marker checked before each step; `send` queues a steering message injected before the next model step.
+- **MCP server:** `octodroid mcp` speaks JSON-RPC over stdio and exposes `run_task` (spawns a background task and returns queued id), `get_task_status`, `get_task_summary`, `get_task_trajectory`, `list_tasks`, `stop_task`, `send_task_message`, `list_devices`, `get_ui_state`, `act`. Configure it as a local stdio MCP server with command `octodroid` and argument `mcp`.
+- **Deterministic tools remain:** `do`, `smart_*`, `find`, selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop.
 
 ## Step DSL
 
@@ -342,6 +372,10 @@ octodroid bench --agent-cmd './my-agent --task-stdin' --format table
 | `OCTODROID_STATE_TABLE` | `~/.octodroid_state_table.json` | Learned UI state table path |
 | `OCTODROID_SKILLS_DIR` | `~/.octodroid_skills` | Compiled skill storage directory |
 | `OCTODROID_SCREEN_GRAPH` | `~/.octodroid_screen_graph.json` | Per-app screen-graph cache path |
+| `OCTODROID_LLM_KEY` / `OPENAI_API_KEY` | — | API key for `octodroid task` (required for the LLM loop) |
+| `OCTODROID_LLM_URL` / `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible chat-completions base URL |
+| `OCTODROID_LLM_MODEL` / `OPENAI_MODEL` | `gpt-4o-mini` | Model name for `octodroid task` (override with `--model`) |
+| `OCTODROID_TASKS_DIR` | `~/.octodroid_tasks` | Persisted task/trajectory store |
 
 ## Recipes
 
