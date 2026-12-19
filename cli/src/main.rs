@@ -6,6 +6,7 @@ mod http;
 mod ocr;
 mod output;
 mod qa;
+mod selector;
 mod smart;
 mod steps;
 mod ui;
