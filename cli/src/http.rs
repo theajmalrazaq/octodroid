@@ -188,6 +188,21 @@ pub(crate) fn direct_http_raw(
     http_request_raw_with_agent(&agent, base_url, token, method, path, body)
 }
 
+/// Direct request helper used by unit tests to avoid touching a live daemon.
+#[allow(dead_code)]
+pub(crate) fn http_request_direct(
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let agent = build_agent();
+    let (status, _sw, _sh, bytes) =
+        http_request_raw_with_agent(&agent, base_url, token, method, path, body)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
 pub(crate) fn http_request(
     base_url: &str,
     token: &str,

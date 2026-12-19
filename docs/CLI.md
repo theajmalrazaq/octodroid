@@ -21,6 +21,10 @@ octodroid screenshot [--grid] [--som] [path]
                                       # Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
 octodroid ocr                         # Screenshot + Tesseract OCR
 octodroid unlock                      # Hide working overlay / release touch lock
+octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>
+                                      # Register an on-device watcher; wait for a UI event (or return id with --background)
+octodroid watch --list [--since N]    # List watchers and recent events
+octodroid watch --cancel [id]         # Cancel one watcher (or all)
 octodroid do [--fast] [--compact] [--verbose] [--recover]
              [--on-unexpected dismiss|stop|ask] [--until-surprise]
              <step1> [<step2> ...]
@@ -130,6 +134,25 @@ pkg=com.android.settings screen=1080x2400 nodes=12 truncated=0
 `ui` adds normalized 0-1000 coordinates; `ui --json` adds exact bounds. `dump` matches the snapshot used by `do`, so its `#ids` are safe to use immediately.
 
 `--tier2` uses on-device OCR plus an optional CNN icon detector. The OmniParser `icon_detect` model is AGPL-3.0 and is not bundled; install it with `mobile/scripts/fetch-icon-detect.sh` if you want CNN icons. Without it, `ui --json` reports `cnnStatus: "not_installed"` and OCR still works.
+
+## On-device watchers
+
+Watchers live in the phone's `AccessibilityService` and match accessibility events as they arrive, so waiting does not require polling `/nodes`. Each rule has a query, kind (`text`, `selector`, or `package`), `maxEvents` (1–500), optional server-side `timeoutMs`, and a `cooldownMs` to suppress duplicate hits from the same screen.
+
+```bash
+# Wait for a text/event label to appear (default 30s timeout)
+octodroid watch "Download complete"
+
+# Register in the background, inspect/cancel later
+octodroid watch --kind selector --max-events 5 --background "btn:Save"
+octodroid watch --list --since 0
+octodroid watch --cancel w1
+
+# Wait for a package change (e.g. return from browser)
+octodroid watch --kind package --timeout-ms 10000 com.android.settings
+```
+
+Bridge endpoints: `POST /watch`, `GET /watch?since=<seq>[&id=<id>]`, `GET /watch/events?since=<seq>`, `DELETE /watch[?id=<id>]`. Events include `seq`, `watcherId`, `timestampMs`, `packageName`, `eventType`, and `matchedText`.
 
 ## Smart steps and recovery
 

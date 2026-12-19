@@ -39,6 +39,8 @@ octodroid find [--role btn|edit|any] [--limit N] <query>
 octodroid screenshot [--grid] [--som] [path]
 octodroid ocr                       # screenshot + Tesseract OCR (tesseract-ocr required)
 octodroid unlock                    # hide working overlay / release touch lock
+octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
+octodroid watch --list | --cancel [id]
 octodroid do [--fast] [--compact] [--verbose] [--recover]
              [--on-unexpected dismiss|stop|ask] [--until-surprise] <step>...
 octodroid pair <URL> <TOKEN>
@@ -99,6 +101,10 @@ octodroid do --compact --until-surprise --on-unexpected dismiss \
   "repeat click btn:Next until visible:Done max 8" \
   "click btn:Verify expect visible:Inbox"
 ```
+
+## On-device watchers
+
+For background events or toasts without polling `/nodes`, register a watcher on the phone: `octodroid watch --kind text|selector|package [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>`. Foreground mode waits for the first matching event and returns `{ok, watcherId, event}`; `--background` returns the watcher id immediately; `--list` and `--cancel [id]` manage rules. Use `--kind selector` for `btn:`/`edit:`/`#id` selectors and `--kind package` for app/package transitions.
 
 ## Recipes
 

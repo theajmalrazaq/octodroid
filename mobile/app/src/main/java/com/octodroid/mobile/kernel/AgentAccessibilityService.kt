@@ -92,6 +92,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private val settler = EventDrivenSettler()
     private val diffEngine = ScreenDiffEngine()
+    val watchRegistry = ScreenWatcherRegistry()
+    @Volatile
+    private var lastWatchSnapshotMs: Long = 0L
     private val overlay by lazy { WorkingOverlay(this) }
     private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
     @Volatile
@@ -157,6 +160,29 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             else -> "OTHER"
         }
         settler.onAccessibilityEvent(pkg, typeName)
+        runCatching {
+            val now = System.currentTimeMillis()
+            if (watchRegistry.hasActive(now)) {
+                val texts = mutableListOf<String>()
+                event.text?.forEach { t -> if (t != null) texts.add(t.toString()) }
+                event.contentDescription?.let { texts.add(it.toString()) }
+                val nodes = if (watchRegistry.needsNodes(now) && now - lastWatchSnapshotMs >= 150L) {
+                    lastWatchSnapshotMs = now
+                    dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                } else {
+                    emptyList()
+                }
+                watchRegistry.observe(
+                    WatchObservation(
+                        packageName = pkg.orEmpty(),
+                        eventType = typeName,
+                        texts = texts,
+                        nodes = nodes,
+                        timestampMs = now,
+                    )
+                )
+            }
+        }
     }
 
     private fun activePackageName(): String =

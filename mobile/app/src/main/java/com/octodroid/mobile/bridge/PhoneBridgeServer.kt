@@ -3,6 +3,10 @@ package com.octodroid.mobile.bridge
 import com.octodroid.mobile.kernel.ActionOutcome
 import com.octodroid.mobile.kernel.AgentAccessibilityService
 import com.octodroid.mobile.kernel.UiNode
+import com.octodroid.mobile.kernel.WatchCancelResponse
+import com.octodroid.mobile.kernel.WatchListResponse
+import com.octodroid.mobile.kernel.WatchRegisterResponse
+import com.octodroid.mobile.kernel.WatchRequest
 import com.octodroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -252,6 +256,62 @@ class PhoneBridgeServer(
                 !BridgeState.state.value.started && path != "/unlock" -> {
                     writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
                 }
+                method == "POST" && path == "/watch" -> {
+                    val req = runCatching { json.decodeFromString<WatchRequest>(body) }.getOrNull()
+                    if (req == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Invalid watch request"}""", keepAlive = keepAlive)
+                    } else {
+                        val rule = svc.watchRegistry.register(req, System.currentTimeMillis())
+                        if (rule == null) {
+                            writeJson(output, 400, """{"ok":false,"error":"Invalid watcher query/kind or watcher limit reached"}""", keepAlive = keepAlive)
+                        } else {
+                            writeJson(output, 200, json.encodeToString(WatchRegisterResponse(ok = true, watcher = rule)), keepAlive = keepAlive)
+                        }
+                    }
+                }
+                method == "GET" && (path == "/watch" || path == "/watch/events") -> {
+                    val now = System.currentTimeMillis()
+                    val watcherId = queryParam(rawTarget, "id")
+                    if (path == "/watch/events" && watcherId == null) {
+                        val since = queryParam(rawTarget, "since")?.toLongOrNull() ?: 0L
+                        val events = svc.watchRegistry.eventsSince(since)
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(
+                                WatchListResponse(
+                                    ok = true,
+                                    watchers = emptyList(),
+                                    events = events,
+                                    lastSeq = svc.watchRegistry.lastSeq(),
+                                )
+                            ),
+                            keepAlive = keepAlive,
+                        )
+                    } else {
+                        val watchers = svc.watchRegistry.list(now)
+                        val since = queryParam(rawTarget, "since")?.toLongOrNull() ?: 0L
+                        val events = svc.watchRegistry.eventsSince(since, watcherId)
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(
+                                WatchListResponse(
+                                    ok = true,
+                                    watchers = watchers,
+                                    events = events,
+                                    lastSeq = svc.watchRegistry.lastSeq(),
+                                )
+                            ),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
+                method == "DELETE" && path == "/watch" -> {
+                    val id = queryParam(rawTarget, "id")
+                    val removed = svc.watchRegistry.cancel(id)
+                    writeJson(output, 200, json.encodeToString(WatchCancelResponse(ok = true, removed = removed)), keepAlive = keepAlive)
+                }
                 method == "GET" && path == "/apps" -> {
                     val refresh = rawTarget.contains("refresh=1")
                     val apps = svc.listInstalledApps(forceRefresh = refresh)
@@ -365,6 +425,19 @@ class PhoneBridgeServer(
             if (!keepAlive) break
             }
         }
+    }
+
+    private fun queryParam(rawTarget: String, name: String): String? {
+        val query = rawTarget.substringAfter('?', "")
+        if (query.isEmpty()) return null
+        for (part in query.split('&')) {
+            val idx = part.indexOf('=')
+            val key = if (idx >= 0) part.substring(0, idx) else part
+            if (key == name) {
+                return if (idx >= 0) part.substring(idx + 1) else ""
+            }
+        }
+        return null
     }
 
     private fun readUntilHeadersEnd(input: BufferedInputStream): ByteArray? {

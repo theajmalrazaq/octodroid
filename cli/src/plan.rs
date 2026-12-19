@@ -1375,14 +1375,6 @@ fn run_plan<B: PlanBackend>(
     Ok((ok, response))
 }
 
-pub fn execute_parsed<B: PlanBackend>(
-    backend: &mut B,
-    steps: &[PlanStep],
-    opts: &PlanOptions,
-) -> Result<(bool, Value), String> {
-    run_plan(backend, steps, opts)
-}
-
 pub fn execute_statements<B: PlanBackend>(
     backend: &mut B,
     statements: &[String],

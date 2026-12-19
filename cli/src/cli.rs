@@ -10,6 +10,7 @@ use crate::qa;
 use crate::smart;
 use crate::steps::*;
 use crate::ui;
+use crate::watch;
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -32,6 +33,11 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
   octodroid unlock                      Dismiss working overlay & unlock phone screen
+  octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
+                  [--cooldown-ms N] [--background] <query>
+                                        Register on-device watcher & wait for a UI event
+  octodroid watch --list [--since N]    List active watchers and recent events
+  octodroid watch --cancel [id]         Cancel one watcher (or all)
   octodroid do [--fast] [--compact] [--verbose] [--recover]
                [--on-unexpected dismiss|stop|ask] [--until-surprise]
                <step1> [<step2> ...]
@@ -313,6 +319,9 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "daemon" => {
             run_daemon(args.get(1).map(|s| s.as_str()))?;
+        }
+        "watch" => {
+            watch::cmd_watch(&args[1..], dev_opt)?;
         }
         "do" => {
             let mut fast_batch = false;

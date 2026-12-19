@@ -11,6 +11,7 @@ mod selector;
 mod smart;
 mod steps;
 mod ui;
+mod watch;
 
 #[cfg(test)]
 mod tests;
