@@ -34,7 +34,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid audit [--since <seq>] [--limit <n>]
                                         Read the on-device bridge audit log
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
-  octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
+  octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                         Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
@@ -48,8 +48,6 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid apps                        List all installed apps on phone
   octodroid dump                        Get compact interactive/viewport screen diff
   octodroid ui [--json] [--tier2]        A11y tree (--tier2 forces on-device OCR + CNN icons)
-  octodroid find [--role btn|edit] [--limit N] <text>
-                                        Rank fuzzy element candidates (no exact selector needed)
   octodroid screenshot [--grid] [--som] [path]
                                         Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
   octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
@@ -87,7 +85,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Register on-device watcher & wait for a UI event
   octodroid watch --list [--since N]    List active watchers and recent events
   octodroid watch --cancel [id]         Cancel one watcher (or all)
-  octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
+  octodroid do [--fast] [--compact] [--verbose] [--learn]
                [--on-unexpected dismiss|stop|ask] [--until-surprise]
                <step1> [<step2> ...]
     Statements: <step> [expect <condition>]
@@ -99,13 +97,10 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     Variables:  $name or ${name} in steps/conditions (set with extract)
     launch:<app_or_pkg>                  Open app by name or package
     open_url:<https://...>               Open URL directly in browser
-    click:<selector>                     Click #idx, #res_id, text, spatial (btn:below:Label), img:<name>, ocr:"text"
+    click:<selector>                     Click #idx, id:res_id, btn:/edit:/exact: label, img:<name>, ocr:"text"
     long_click:<selector>                Long-press element
     fill:<selector>=<text>               Focus + set text
     press_enter                          Submit focused input (IME Enter / Search)
-    smart_click:<text>                   Fuzzy-resolve intent against UI tree, auto-scroll, click
-    smart_fill:<text>=<value>            Fuzzy-resolve input field (edit-first) & fill
-    smart_wait:<text>                    Wait until a fuzzy-matched element appears
     wait_for:<selector>                  Event-driven on-device wait until visible
     wait_any:<a|b|c>                     Wait until any '|' option appears
     wait_gone:<selector>                 Wait until selector disappears
@@ -117,9 +112,9 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
     drag:<x1>,<y1>;<x2>,<y2>[;@ms]       Multi-point pixel drag gesture
     drag_pct:<x1>,<y1>;<x2>,<y2>[;@ms]   Multi-point percentage (0-100) drag
     back | home | dismiss | hide_keyboard
-  --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
   --learn                               Record observed screen states and transitions in ~/.octodroid_state_table.json
-  Fast-path: batch 2-5 steps in `octodroid do --compact --recover` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
+  Fast-path: use `octodroid task "<goal>"` for LLM-driven control, or batch 2-5 exact steps in `octodroid do --compact` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
+  Deprecated legacy helpers: smart_* steps, find, spatial selectors (below:/near:), --recover.
 "#;
 
 pub(crate) fn run() -> Result<(), String> {
@@ -453,7 +448,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
             if raw_tokens.is_empty() {
                 return Err(
-                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn] [--on-unexpected dismiss|stop|ask] [--until-surprise] <step1> [<step2> ...]"
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--learn] [--on-unexpected dismiss|stop|ask] [--until-surprise] <step1> [<step2> ...]"
                         .to_string(),
                 );
             }

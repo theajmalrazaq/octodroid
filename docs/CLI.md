@@ -28,8 +28,6 @@ octodroid daemon [status|stop]        # Manage the local keep-alive connection d
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
 octodroid dump                        # Compact current-viewport screen tree
 octodroid ui [--json] [--tier2]       # Full A11y tree (--tier2: on-device OCR + optional CNN model)
-octodroid find [--role btn|edit|any] [--limit N] <text>
-                                      # Rank fuzzy element candidates
 octodroid screenshot [--grid] [--som] [path]
                                       # Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
 octodroid ocr                         # Screenshot + Tesseract OCR
@@ -61,16 +59,16 @@ octodroid watch --cancel [id]         # Cancel one watcher (or all)
 octodroid watch --rules               # List built-in interruption rules (permission/crash/rate-us/update/ad)
 octodroid watch --enable <rule>       # Enable an interruption rule
 octodroid watch --disable <rule>      # Disable an interruption rule
-octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
+octodroid do [--fast] [--compact] [--verbose] [--learn]
              [--on-unexpected dismiss|stop|ask] [--until-surprise]
              <step1> [<step2> ...]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers (APK install, pm grant/clear, setup)
-octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
                                       # Run QA suite with assertions & reports
 octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                 [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>]
-                [--fast] [--recover] [--until-surprise] [--on-unexpected stop|dismiss|ask] [--list]
+                [--fast] [--until-surprise] [--on-unexpected stop|dismiss|ask] [--list]
                                       # Fixed-task benchmarks: LLM calls, tokens, steps, wall-clock, success + before/after diff
 octodroid sdk                         # Print the built-in CLI cheatsheet
 ```
@@ -80,7 +78,6 @@ octodroid sdk                         # Print the built-in CLI cheatsheet
 - `--fast` — skip intermediate diffs and settles inside the batch; the final action still gets a full diff. Best for keypads, forms, and deterministic sequences.
 - `--compact` — return only `{"ok", "captured", "error", "diffText"}` plus diagnostics/recoveries when relevant.
 - `--verbose` — keep per-action diffs in the outcome list.
-- `--recover` — on a failed `click`/`fill`/`wait_for`/`smart_*`, re-observe, dismiss common system dialogs, scroll, fuzzy-resolve the selector, and retry once.
 - `--on-unexpected dismiss|stop|ask` — what to do when a guarded plan hits an unexpected dialog, failed action, or failed postcondition. `stop` (default) ends immediately with the diff; `dismiss` clicks a safe system-dialog button and retries (bounded); `ask` triggers `hitl:` and waits for the user, then retries. Re-checking a failed postcondition never replays the preceding action.
 - `--until-surprise` — check for unexpected system/permission dialogs before each statement and stop (or apply `--on-unexpected`) on the first surprise instead of running the next step blindly.
 - `--learn` — best-effort recording of observed screen states and action transitions into `~/.octodroid_state_table.json` (override with `OCTODROID_STATE_TABLE`). Simple batched steps are executed one at a time so each step gets its own before/after transition.
@@ -140,7 +137,7 @@ octodroid tasks send <task-id> "actually search for Wi-Fi instead"
 - **Tools:** `click{index}`, `fill{index,text}`, `tap{x,y}`, `swipe{direction|x1,y1,x2,y2}`, `launch{app}`, `open_url{url}`, `press_key{key}`, `wait{ms}`, `ask_human{reason}`, `complete{success,message}`.
 - **Persistence:** `~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) holds config, status (`queued|running|completed|failed|cancelled`), message/error, steps, usage (`requests`, `promptTokens`, `completionTokens`, `totalTokens`) and trajectory events (`observation`, `model_response`, `tool_result`, `complete`, ...). `stop` writes a cancel marker checked before each step; `send` queues a steering message injected before the next model step.
 - **MCP server:** `octodroid mcp` speaks JSON-RPC over stdio and exposes `run_task` (spawns a background task and returns queued id), `get_task_status`, `get_task_summary`, `get_task_trajectory`, `list_tasks`, `stop_task`, `send_task_message`, `list_devices`, `get_ui_state`, `act`. Configure it as a local stdio MCP server with command `octodroid` and argument `mcp`.
-- **Deterministic tools remain:** `do`, `smart_*`, `find`, selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop.
+- **Deterministic tools remain:** `do` with exact indexed selectors, `compile`/`replay`, canvas templates/state table and `bench` still exist for scripted/repeatable/QA flows and are not used by the LLM task loop. Legacy fuzzy/spatial helpers (`smart_*`, `find`, spatial selectors, `--recover`) are deprecated, kept only for old scripts.
 
 ## Step DSL
 
@@ -158,15 +155,12 @@ octodroid tasks send <task-id> "actually search for Wi-Fi instead"
 | `scroll:down|up` | Scroll screen |
 | `scroll_to:<selector>` | Scroll until selector appears |
 | `capture:<regex>` / `capture:<selector>=<regex>` | Extract first regex match from screen/node text |
-| `smart_click:<text>` | Fuzzy-resolve element, auto-scroll, click |
-| `smart_fill:<field>=<text>` | Fuzzy-resolve input (edit-first), auto-scroll, fill |
-| `smart_wait:<text>` | Wait until a fuzzy-matched element appears |
 | `tap:<x>,<y>` / `tap_pct:<x>,<y>` | Coordinate tap (pixels or percent) |
 | `drag:<x1>,<y1>;<x2>,<y2>[@ms]` / `drag_pct:...` | Multi-point drag gesture |
 | `back`, `home`, `recents`, `dismiss`, `hide_keyboard` | System/overlay actions |
 | `hitl:<reason>` / `wait_human:<reason>` | Release touch and wait for user input; overlay shows reason + **Resume** |
 
-Bare strings passed to `octodroid do` default to `click:<string>`. Space-separated action syntax (`click btn:Login`, `fill edit:below:Email value`) is also accepted.
+Bare strings passed to `octodroid do` default to `click:<string>`. Space-separated action syntax (`click:#3`, `fill:#4 hello`) is also accepted.
 
 ### Guarded scripts
 
@@ -175,12 +169,12 @@ Statements can carry postconditions, control flow, and extracted variables in on
 ```bash
 octodroid do --compact --until-surprise \
   "launch com.mail" \
-  "click btn:Login expect visible:Email" \
+  "click #3 expect visible:Email" \
   "extract:mail=([a-z]+@example\.com)" \
-  "fill edit:below:Email=$mail" \
-  "if visible:Allow then click btn:Allow" \
-  "repeat click btn:Next until visible:Done max 8" \
-  "click btn:Send expect visible:Sent"
+  "fill #4=$mail" \
+  "if visible:btn:Skip then click:#5" \
+  "repeat click:#6 until visible:Done max 8" \
+  "click:#7 expect visible:Sent"
 ```
 
 - `expect <condition>` after any step: checks the live `/nodes` tree and stops with the current diff if the condition is false.
@@ -200,14 +194,14 @@ Example guarded mismatch output:
 
 Selectors resolve against the current snapshot (`ui`/`dump` node ids are 1-based):
 
-- `#12` — node id from the current tree
+- `#12` — node id from the current tree (preferred for deterministic scripts; pair with a fresh `ui`/`dump` or compile/replay)
 - `#res_id` / `id:res_id` — resource-id (suffix or full)
 - `exact:Text` — exact label or content-description, case-insensitive
 - `btn:Text` / `button:Text` — clickable/button nodes only
 - `edit:Text` / `input:Text` — editable/input nodes only
 - `text:Text` — any node
-- `below:Label`, `above:Label`, `left-of:Label`, `right-of:Label`, `near:Label` — nearest matching node spatially; combine with a role prefix, e.g. `edit:below:Email`, `btn:right-of:Total`
-- Bare `Text` — exact label/desc match first, then interactive substring, then any substring
+
+For unfamiliar or ambiguous screens use `octodroid task` instead of guessing selectors; the LLM loop picks an exact index from the fresh indexed tree.
 
 `ui`/`dump` output is intentionally compact:
 
@@ -323,7 +317,7 @@ octodroid goto "Settings > Wi-Fi" --app com.android.settings
 octodroid graph --app com.android.settings
 ```
 
-- **Compile:** linear action and `extract:` statements only (rejects `if`/`repeat`; expand control flow first). Skills are saved under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed per app when `--app` is passed. Each step records an optional state fingerprint and weighted locators: resource ID `100` > canvas template/OCR `55` > text `60` > spatial `30` > index `10`. Locators are enriched from the learned state table when action/state transitions were recorded; otherwise from `--observe` for the first step.
+- **Compile:** linear action and `extract:` statements only (rejects `if`/`repeat`; expand control flow first). Skills are saved under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed per app when `--app` is passed. Each step records an optional state fingerprint and weighted locators: resource ID `100` > text `60` > canvas template/OCR `55` > index `10`. Locators are enriched from the learned state table when action/state transitions were recorded; otherwise from `--observe` for the first step.
 - **Replay:** no LLM calls during normal execution. Parameters (`$name` / `${name}`) are required unless a default was saved with `--param name=default`. State fingerprints use loose matching by default (package + shared resource IDs or ≥40% shared labels) and exact-only with `--strict-state`. Before each step replay auto-dismisses matched interruption rules/system dialogs and retries safe "not found" failures once after dismissal. It rewrites the action to the highest-weight locator visible on the current screen.
 - **Fallback budget (honest):** fallback is opt-in via `--fallback-cmd <shell command>`; Octodroid does not call a model itself. The command receives a JSON failure context on stdin and may return `{"steps":[...]}` to recover or `{"handoff":true}`. Budget per run: at most **1** fallback call per failed step, **2** consecutive fallback steps, and **5** calls total. Without `--fallback-cmd` (or when the budget is hit), replay stops with `status:"handoff"`, `handoff:true`, the completed steps, the failed step, and remaining steps instead of guessing.
 - **Recovery versions:** a successful fallback trajectory is saved as a new skill version (`source:"recovery"`); at most the latest **3** versions are kept. Every replay records attempts/successes/failures; skills with failure rate **>50%** are flagged (`flagged:true`, `flagReason`).
@@ -349,15 +343,18 @@ octodroid bench --agent-cmd './my-agent --task-stdin' --format table
 - `--save report.json` writes a baseline report; `--compare baseline.json` adds `comparison.summary` and `comparison.tasks` deltas (`current - baseline`) for success, LLM calls, prompt/completion/total tokens, steps, and wall-clock, with task status `same|improved|regressed|new|removed`.
 - Formats: `json` (default, compact), `table` (tab-separated), or `markdown`/`md` (README-ready tables). Failing tasks are still reported and saved, then the command exits non-zero.
 
-**Honest status:** built-in benchmark tasks have not been run on a real Android device in this environment (CI has no device/emulator). Competitor or agent numbers are only meaningful when produced by you on a physical device/emulator with the same fixed tasks and model settings; do not publish invented numbers.
+**Honest status:** the fixed Settings suite has been measured on an API 35 emulator and against Mobilerun Cloud (see the README table); physical phones, repeated runs, and other competitors (UI-TARS, Mobile-Agent, Maestro/Appium) are still unverified.
 
-## Smart steps and recovery
+## Legacy fuzzy helpers (deprecated)
 
-- `smart_click:`, `smart_fill:`, and `smart_wait:` rank candidates by fuzzy text similarity and auto-scroll (2 screens by default).
-- Optional prefixes: `btn:`, `edit:`, `exact:`. Leading imperative verbs (`click`, `tap`, `press`, `select`) are ignored.
-- `octodroid find --role btn|edit|any [--limit N] <query>` previews ranked candidates without acting.
-- `--recover` retries recoverable failures once after dismissing common system dialogs, re-observing, scrolling, and fuzzy-matching.
-- If recovery still fails, inspect `candidates`/`diagnostics`, run `octodroid ui`, and choose a concrete selector or coordinate.
+Kept for backwards compatibility with old scripts, but not used by `octodroid task` and not recommended for new flows:
+
+- `smart_click:`, `smart_fill:`, `smart_wait:` fuzzy steps
+- `octodroid find` fuzzy candidate ranking
+- spatial selectors (`below:`, `above:`, `left-of:`, `right-of:`, `near:`)
+- `--recover` fuzzy retry recovery
+
+These rely on heuristic label matching and can miss OEM/UI changes. Prefer `octodroid task` (fresh indexed tree + LLM) or exact selectors from `ui`/`dump` with guarded postconditions.
 
 ## Environment variables
 
@@ -366,9 +363,6 @@ octodroid bench --agent-cmd './my-agent --task-stdin' --format table
 | `OCTODROID_URL` / `OCTODROID_TOKEN` | — | Connection overrides; otherwise `~/.octodroid_bridge.json` |
 | `OCTODROID_TIMEOUT_SECS` | `300` | HTTP/daemon client timeout |
 | `OCTODROID_DAEMON_SOCKET` | runtime dir | Override daemon Unix socket path |
-| `OCTODROID_SMART_SCROLLS` | `2` | Auto-scroll attempts for smart steps |
-| `OCTODROID_RECOVER_SCROLLS` | `4` | Scroll attempts during recovery |
-| `OCTODROID_SMART_WAIT_MS` | `5000` | Smart wait timeout |
 | `OCTODROID_STATE_TABLE` | `~/.octodroid_state_table.json` | Learned UI state table path |
 | `OCTODROID_SKILLS_DIR` | `~/.octodroid_skills` | Compiled skill storage directory |
 | `OCTODROID_SCREEN_GRAPH` | `~/.octodroid_screen_graph.json` | Per-app screen-graph cache path |
@@ -380,8 +374,8 @@ octodroid bench --agent-cmd './my-agent --task-stdin' --format table
 ## Recipes
 
 ```bash
-# Known flow — launch, wait, click, fill, submit
-octodroid do --compact --recover \
+# Known flow — launch, wait, click exact id, fill, submit
+octodroid do --compact \
   "launch:Settings" \
   "wait_for:Search settings" \
   "click:#search_action_bar_title" \
@@ -389,18 +383,12 @@ octodroid do --compact --recover \
   "press_enter" \
   "wait_for:Wi-Fi"
 
-# Unseen form — spatial and fuzzy selectors
-octodroid do --compact --recover \
-  "open_url:https://example.com/form" \
-  "fill:edit:below:Email=me@example.com" \
-  "fill:edit:below:Password=secret" \
-  "click:btn:Sign in" \
-  "wait_any:Dashboard|Welcome|Invalid"
+# Unseen form or open-ended goal — LLM loop on fresh indexed tree
+octodroid task "Open https://example.com/form, fill in the email and password, and submit"
 
-# Discover before acting
+# Discover before writing a deterministic script
 octodroid ui
-octodroid find --role btn --limit 5 "optimize storage"
-octodroid do --compact --recover "smart_click:optimize storage" "smart_wait:Storage"
+octodroid dump
 
 # Extract a value
 octodroid do --compact "launch:Settings" "wait_for:Battery" "click:Battery" "capture:Battery=([0-9]+%)"
@@ -408,10 +396,10 @@ octodroid do --compact "launch:Settings" "wait_for:Battery" "click:Battery" "cap
 # Guarded script with postconditions and extracted variable
 octodroid do --compact --until-surprise --on-unexpected dismiss \
   "launch com.mail" \
-  "click btn:Login expect visible:Email" \
+  "click #3 expect visible:Email" \
   "extract:code=OTP: ?([0-9]{6})" \
-  "fill edit:below:OTP=$code" \
-  "click btn:Verify expect visible:Inbox"
+  "fill #4=$code" \
+  "click #5 expect visible:Inbox"
 
 # Human-in-the-loop (blocks until the user taps Resume on the phone)
 octodroid do --compact "hitl:Complete the 2FA prompt on the phone"

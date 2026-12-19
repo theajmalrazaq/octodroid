@@ -25,7 +25,7 @@ Pairing tokens are per-device and managed from the CLI: use `octodroid tokens li
 ```bash
 octodroid apps
 octodroid dump
-octodroid do --compact --recover \
+octodroid do --compact \
   "launch:Settings" \
   "wait_for:Search settings" \
   "click:#search_action_bar_title" \
@@ -34,14 +34,14 @@ octodroid do --compact --recover \
   "wait_for:Wi-Fi"
 ```
 
-For unfamiliar screens:
+For unfamiliar screens or open-ended goals, let the LLM loop drive:
 
 ```bash
-octodroid ui
-octodroid ui --json
-octodroid find --role btn "optimize storage"
-octodroid do --compact --recover "smart_click:optimize storage" "smart_wait:Storage"
+octodroid task "Open Settings, search for About phone, and report the Android version"
+octodroid tasks trajectory <task-id>
 ```
+
+Use `octodroid ui` / `octodroid ui --json` for inspection, or `octodroid mcp` to expose `run_task` and direct controls to an MCP host.
 
 ## 4. Use with an AI agent
 
@@ -68,7 +68,7 @@ cd mobile && gradle testDebugUnitTest assembleDebug
 
 ```text
 mobile/     Android app: accessibility kernel, bridge server, overlay, tests
-cli/        Native Rust CLI: commands, selector resolver, smart steps, recovery
+cli/        Native Rust CLI: commands, selector resolver, LLM agent loop, benchmark
 skills/     Agent skill for using Octodroid well
 docs/       Quick start and CLI reference
 ```

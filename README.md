@@ -45,9 +45,9 @@ Octodroid focuses on a narrow, agent-friendly toolchain:
 </p>
 
 1. **Observe** — The Android app reads the active window's accessibility tree. The CLI fetches either a compact viewport tree (`dump`) or the full annotated tree (`ui`).
-2. **Resolve** — Selectors match by text, resource ID, node ID, or spatial relationships (`edit:below:Email`). Fuzzy `smart_*` steps and `find` handle unfamiliar screens, and failed lookups return ranked candidates.
+2. **Resolve** — `octodroid task` observes the fresh indexed tree each step and lets the model pick an exact node index; deterministic scripts use exact selectors (`#id`, resource ID, exact label), and failed lookups return ranked diagnostics.
 3. **Act** — Actions execute on-device through `AccessibilityService`. Event-driven settling waits for the UI to stop changing instead of relying only on fixed `sleep` delays.
-4. **Verify** — The app returns a structural diff of what changed (`+added ~changed -removed`). The CLI can wait on labels, extract values with regex, or retry with bounded recovery (`--recover`).
+4. **Verify** — The app returns a structural diff of what changed (`+added ~changed -removed`). The CLI can wait on labels, extract values with regex, or stop with a precise diff so the caller can recover.
 5. **Hand off** — When a flow hits a CAPTCHA, 2FA prompt, or login screen, the phone displays a **Resume** overlay and pauses for the human before the agent continues. Payment, send/publish, and install actions are intercepted by the on-device SafetyGate and require an explicit **Allow** (or **Deny** / timeout) on the phone first.
 
 **Key design choice:** Octodroid reads the **accessibility tree**, not screenshots, in its normal loop. That avoids screenshot encoding, upload, and vision-model inference on ordinary UI steps. When an app has a poor accessibility tree (games, canvas, some WebViews), it can fall back to coordinates, screenshots (`--grid` / `--som`), host Tesseract OCR, or on-device OCR/CNN (`--tier2`).
@@ -86,7 +86,7 @@ Octodroid includes named multi-device profiles (`--device`), parallel suite exec
 
 ### Determinism and privacy
 
-Resource IDs, structural diffs, and spatial selectors (`edit:below:Email`) are repeatable and testable. `octodroid compile` saves repeatable flows with parameters, state fingerprints, and weighted locators; `octodroid replay` runs them without an LLM, auto-dismisses dialogs, and stops with a machine-readable handoff when a step fails (optional fallback is budgeted, and recovered trajectories become skill versions). A learned per-app screen graph supports `octodroid goto "Settings > Wi-Fi"`, and compiled flows export to Maestro-style YAML. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
+Resource IDs, structural diffs, and exact selectors are repeatable and testable. `octodroid compile` saves repeatable flows with parameters, state fingerprints, and weighted locators; `octodroid replay` runs them without an LLM, auto-dismisses dialogs, and stops with a machine-readable handoff when a step fails (optional fallback is budgeted, and recovered trajectories become skill versions). A learned per-app screen graph supports `octodroid goto "Settings > Wi-Fi"`, and compiled flows export to Maestro-style YAML. In Wi-Fi mode, the UI tree stays on your local network unless you explicitly invoke `screenshot` or send data to a remote model.
 
 ### Security and safety
 
