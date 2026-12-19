@@ -661,7 +661,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "swipe",
-                "description": "Scroll up/down with direction, or drag between x1,y1 and x2,y2.",
+                "description": "Drag between x1,y1 and x2,y2 (preferred; finger moves from x1,y1 to x2,y2), or scroll with direction=up/down (up reveals higher content, down reveals lower content). Coordinates win if both are provided.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -838,23 +838,27 @@ pub fn tool_call_to_outcome(
             json!({ "type": "tap", "x": x, "y": y })
         }
         "swipe" => {
-            if let Some(dir) = arg_str(args, "direction") {
-                let d = dir.to_lowercase();
-                if d != "up" && d != "down" {
-                    return Err("swipe direction must be 'up' or 'down', or provide x1,y1,x2,y2".into());
-                }
-                json!({ "type": "scroll", "direction": d })
-            } else {
-                let x1 = arg_f64(args, "x1").ok_or_else(|| "swipe requires direction or x1,y1,x2,y2".to_string())?;
-                let y1 = arg_f64(args, "y1").ok_or_else(|| "swipe requires x1,y1,x2,y2".to_string())?;
-                let x2 = arg_f64(args, "x2").ok_or_else(|| "swipe requires x1,y1,x2,y2".to_string())?;
-                let y2 = arg_f64(args, "y2").ok_or_else(|| "swipe requires x1,y1,x2,y2".to_string())?;
+            let coords = (
+                arg_f64(args, "x1"),
+                arg_f64(args, "y1"),
+                arg_f64(args, "x2"),
+                arg_f64(args, "y2"),
+            );
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) = coords {
                 let duration = arg_u64(args, "durationMs").unwrap_or(300).clamp(50, 10_000);
                 json!({
                     "type": "drag",
                     "path": format!("{x1},{y1};{x2},{y2}"),
                     "durationMs": duration
                 })
+            } else if let Some(dir) = arg_str(args, "direction") {
+                let d = dir.to_lowercase();
+                if d != "up" && d != "down" {
+                    return Err("swipe direction must be 'up' or 'down', or provide x1,y1,x2,y2".into());
+                }
+                json!({ "type": "scroll", "direction": d })
+            } else {
+                return Err("swipe requires direction or x1,y1,x2,y2".to_string());
             }
         }
         "launch" => {
@@ -1731,6 +1735,21 @@ mod tests {
             ToolOutcome::Action(a) => {
                 assert_eq!(a["type"], "scroll");
                 assert_eq!(a["direction"], "up");
+            }
+            _ => panic!("expected action"),
+        }
+        // Explicit coordinates win even when the model also sent a direction.
+        match tool_call_to_outcome(
+            "swipe",
+            &json!({ "direction": "up", "x1": 100, "y1": 2000, "x2": 100, "y2": 800, "durationMs": 500 }),
+            &st,
+        )
+        .unwrap()
+        {
+            ToolOutcome::Action(a) => {
+                assert_eq!(a["type"], "drag");
+                assert_eq!(a["path"], "100,2000;100,800");
+                assert_eq!(a["durationMs"], 500);
             }
             _ => panic!("expected action"),
         }
