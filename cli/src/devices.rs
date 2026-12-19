@@ -94,7 +94,24 @@ pub fn save_config_to(path: &Path, cfg: &BridgeConfig) -> Result<(), String> {
         clean.default = clean.devices.keys().next().cloned();
     }
     let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn resolve_device_from(
@@ -376,5 +393,31 @@ mod tests {
         let explicit = resolve_device_from(&cfg, Some("galaxy")).unwrap();
         assert_eq!(explicit.name, "galaxy");
         assert_eq!(explicit.url, "http://10.0.0.3:18999");
+    }
+
+    #[test]
+    fn saves_pairing_config_round_trip_with_private_permissions() {
+        let dir = env::temp_dir().join(format!("octodroid_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("cfg.json");
+        let mut cfg = BridgeConfig::default();
+        cfg.devices.insert(
+            "phone".into(),
+            DeviceProfile {
+                url: "http://10.0.0.2:18999".into(),
+                token: "secret-token".into(),
+                adb_serial: None,
+            },
+        );
+        save_config_to(&file, &cfg).unwrap();
+        let loaded = load_config_from(&file);
+        assert_eq!(loaded.devices["phone"].token, "secret-token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config containing pairing tokens must be 0600");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

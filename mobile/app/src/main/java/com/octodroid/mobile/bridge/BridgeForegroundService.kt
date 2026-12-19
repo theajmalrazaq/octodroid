@@ -28,6 +28,7 @@ class BridgeForegroundService : Service() {
     }
 
     private var bridgeServer: PhoneBridgeServer? = null
+    private var security: BridgeSecurity? = null
     private var pinggyTunnel: PinggyTunnelClient? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -73,11 +74,13 @@ class BridgeForegroundService : Service() {
                 pinggyTunnel?.stop()
                 pinggyTunnel = null
 
-                val server = bridgeServer ?: PhoneBridgeServer().also { bridgeServer = it }
+                val sec = security ?: BridgeSecurity.load(applicationContext).also { security = it }
+                sec.ensurePrimaryToken()
+                val server = bridgeServer ?: PhoneBridgeServer(security = sec).also { bridgeServer = it }
                 if (BridgeState.state.value.running && server.boundPort > 0) {
                     configureMode(server, mode)
                 } else {
-                    server.start(authToken = persistedBridgeToken()) { ok, err ->
+                    server.start { ok, err ->
                         if (ok) {
                             configureMode(server, mode)
                         } else {
@@ -91,15 +94,6 @@ class BridgeForegroundService : Service() {
                 return START_STICKY
             }
         }
-    }
-
-    private fun persistedBridgeToken(): String {
-        val prefs = getSharedPreferences("octodroid_bridge", Context.MODE_PRIVATE)
-        val saved = prefs.getString("token", null)
-        if (!saved.isNullOrBlank()) return saved
-        val fresh = PhoneBridgeServer.generateToken()
-        prefs.edit().putString("token", fresh).apply()
-        return fresh
     }
 
     private fun configureMode(server: PhoneBridgeServer, mode: ConnectionMode) {
@@ -179,6 +173,7 @@ class BridgeForegroundService : Service() {
         bridgeServer = null
         BridgeState.setStarted(false)
         BridgeState.setRunning(false)
+        // Keep `security` loaded so tokens/scope/audit survive service stop without reloading.
     }
 
     override fun onDestroy() {

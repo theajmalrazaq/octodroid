@@ -13,6 +13,7 @@ mod ocr;
 mod output;
 mod plan;
 mod qa;
+mod security;
 mod selector;
 mod smart;
 mod steps;

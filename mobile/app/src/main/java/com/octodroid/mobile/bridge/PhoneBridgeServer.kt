@@ -1,11 +1,13 @@
 package com.octodroid.mobile.bridge
 
 import com.octodroid.mobile.kernel.ActionOutcome
+import com.octodroid.mobile.kernel.ActionTimings
 import com.octodroid.mobile.kernel.AgentAccessibilityService
 import com.octodroid.mobile.kernel.InterruptionRuleToggle
 import com.octodroid.mobile.kernel.InterruptionRulesResponse
 import com.octodroid.mobile.kernel.PixelResponse
 import com.octodroid.mobile.kernel.RegionResponse
+import com.octodroid.mobile.kernel.SafetyAction
 import com.octodroid.mobile.kernel.TemplateCropRequest
 import com.octodroid.mobile.kernel.TemplateCropResponse
 import com.octodroid.mobile.kernel.TemplateDeleteResponse
@@ -32,7 +34,6 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.SecureRandom
 
 @Serializable
 data class BridgeAction(
@@ -107,15 +108,12 @@ data class BridgeActResponse(
  */
 class PhoneBridgeServer(
     private val preferredPort: Int = DEFAULT_PORT,
+    val security: BridgeSecurity = BridgeSecurity.memory(),
 ) {
     companion object {
         const val DEFAULT_PORT = 18999
 
-        fun generateToken(): String {
-            val bytes = ByteArray(16)
-            SecureRandom().nextBytes(bytes)
-            return bytes.joinToString("") { "%02x".format(it) }
-        }
+        fun generateToken(): String = PairingTokenStore.generateToken()
 
         fun getLocalWifiIp(): String {
             return runCatching {
@@ -137,9 +135,8 @@ class PhoneBridgeServer(
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
 
-    @Volatile
-    var token: String = generateToken()
-        private set
+    val token: String
+        get() = security.tokens.primaryToken().orEmpty()
 
     @Volatile
     var boundPort: Int = preferredPort
@@ -149,12 +146,12 @@ class PhoneBridgeServer(
     var isRunning: Boolean = false
         private set
 
-    fun start(authToken: String = token, onReady: ((Boolean, String?) -> Unit)? = null) {
+    fun start(onReady: ((Boolean, String?) -> Unit)? = null) {
         if (isRunning) {
             onReady?.invoke(true, null)
             return
         }
-        token = authToken
+        security.ensurePrimaryToken()
         diffEngine.reset()
         val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = s
@@ -238,10 +235,39 @@ class PhoneBridgeServer(
                 }
                 val body = bodyBytes.decodeToString()
 
-                val auth = headers["authorization"].orEmpty()
-                if (auth != "Bearer $token") {
-                    writeJson(output, 401, """{"ok":false,"error":"Unauthorized"}""", keepAlive = false)
+                val providedToken = bearerToken(headers["authorization"].orEmpty())
+                val tokenRecord = providedToken?.let { security.tokens.authenticate(it) }
+                if (tokenRecord == null) {
+                    val failure = security.authFailureLimiter.check("auth_fail")
+                    if (!failure.allowed) {
+                        val retrySec = ((failure.retryAfterMs + 999L) / 1000L).coerceAtLeast(1L)
+                        security.audit.record("", "", method, path, status = "rate_limited", detail = "too many failed auth attempts")
+                        writeJson(
+                            output,
+                            429,
+                            """{"ok":false,"error":"Too many failed auth attempts"}""",
+                            keepAlive = false,
+                            extraHeaders = mapOf("Retry-After" to retrySec.toString()),
+                        )
+                    } else {
+                        security.audit.record("", "", method, path, status = "unauthorized", detail = "invalid or missing bearer token")
+                        writeJson(output, 401, """{"ok":false,"error":"Unauthorized"}""", keepAlive = false)
+                    }
                     break
+                }
+                val requestLimit = security.requestLimiter.check("req:${tokenRecord.id}")
+                if (!requestLimit.allowed) {
+                    val retrySec = ((requestLimit.retryAfterMs + 999L) / 1000L).coerceAtLeast(1L)
+                    security.audit.record(tokenRecord.id, tokenRecord.label, method, path, status = "rate_limited", detail = "request rate limit exceeded")
+                    writeJson(
+                        output,
+                        429,
+                        """{"ok":false,"error":"Rate limit exceeded (requests)"}""",
+                        keepAlive = keepAlive,
+                        extraHeaders = mapOf("Retry-After" to retrySec.toString()),
+                    )
+                    if (!keepAlive) break
+                    continue
                 }
 
                 val svc = AgentAccessibilityService.instance
@@ -249,6 +275,32 @@ class PhoneBridgeServer(
                     writeJson(output, 503, """{"ok":false,"error":"Accessibility service not enabled"}""", keepAlive = keepAlive)
                     if (!keepAlive) break
                     continue
+                }
+
+                val restrictedScreenRead = method == "GET" &&
+                    (path == "/nodes" || path == "/dump" || path == "/screenshot" || path == "/pixel" || path == "/region") &&
+                    security.scope.isRestricted(tokenRecord.allowedPackages)
+                if (restrictedScreenRead) {
+                    val activePkg = svc.currentPackageName()
+                    if (!security.scope.allows(activePkg, tokenRecord.allowedPackages)) {
+                        val err = "Blocked by app scope: '${activePkg.ifBlank { "unknown" }}' is not in ${security.scope.describe(tokenRecord.allowedPackages)}"
+                        security.audit.record(
+                            tokenRecord.id,
+                            tokenRecord.label,
+                            method,
+                            path,
+                            status = "scope_blocked",
+                            detail = err,
+                        )
+                        writeJson(
+                            output,
+                            403,
+                            """{"ok":false,"error":${json.encodeToString(err)}}""",
+                            keepAlive = keepAlive,
+                        )
+                        if (!keepAlive) break
+                        continue
+                    }
                 }
 
             when {
@@ -266,7 +318,7 @@ class PhoneBridgeServer(
                         keepAlive = keepAlive,
                     )
                 }
-                !BridgeState.state.value.started && path != "/unlock" -> {
+                !BridgeState.state.value.started && path != "/unlock" && !isAdminPath(path) -> {
                     writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
                 }
                 method == "GET" && path == "/watch/rules" -> {
@@ -456,14 +508,175 @@ class PhoneBridgeServer(
                         )
                     }
                 }
+                !tokenRecord.primary && (path == "/tokens" || path.startsWith("/tokens/") || path == "/scope" || path == "/audit") &&
+                    !(method == "POST" && path == "/tokens/rotate") -> {
+                    security.audit.record(
+                        tokenRecord.id,
+                        tokenRecord.label,
+                        method,
+                        path,
+                        status = "forbidden",
+                        detail = "primary token required for security administration",
+                    )
+                    writeJson(
+                        output,
+                        403,
+                        """{"ok":false,"error":"Primary pairing token required"}""",
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "GET" && path == "/tokens" -> {
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(TokenListResponse(ok = true, tokens = security.tokens.listPublic())),
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "POST" && path == "/tokens" -> {
+                    val req = runCatching { json.decodeFromString<TokenCreateRequest>(body) }.getOrNull()
+                    if (req == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected {label, allowedPackages}"}""", keepAlive = keepAlive)
+                    } else {
+                        val created = security.createToken(req.label, req.allowedPackages)
+                        if (created == null) {
+                            writeJson(
+                                output,
+                                400,
+                                """{"ok":false,"error":"Token limit reached (${PairingTokenStore.MAX_ACTIVE_TOKENS} active tokens)"}""",
+                                keepAlive = keepAlive,
+                            )
+                        } else {
+                            security.audit.record(
+                                tokenRecord.id,
+                                tokenRecord.label,
+                                method,
+                                path,
+                                status = "ok",
+                                detail = "created token ${created.id} (${created.label}) scope=${created.allowedPackages.joinToString(",")}",
+                            )
+                            writeJson(
+                                output,
+                                200,
+                                json.encodeToString(TokenCreatedResponse(ok = true, token = created.toPublicInfo(), secret = created.token)),
+                                keepAlive = keepAlive,
+                            )
+                        }
+                    }
+                }
+                method == "DELETE" && path == "/tokens" -> {
+                    val id = queryParam(rawTarget, "id")?.trim().orEmpty()
+                    if (id.isEmpty()) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected ?id=<tokenId>"}""", keepAlive = keepAlive)
+                    } else if (security.tokens.primary()?.id == id) {
+                        writeJson(output, 400, """{"ok":false,"error":"Cannot revoke the primary token; rotate it instead"}""", keepAlive = keepAlive)
+                    } else if (!security.revokeToken(id)) {
+                        writeJson(output, 404, """{"ok":false,"error":"Token not found or already revoked"}""", keepAlive = keepAlive)
+                    } else {
+                        security.audit.record(tokenRecord.id, tokenRecord.label, method, path, status = "ok", detail = "revoked token $id")
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(TokenRevokeResponse(ok = true, revoked = true)),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
+                method == "POST" && path == "/tokens/rotate" -> {
+                    val rotated = security.rotateToken(tokenRecord.id)
+                    if (rotated == null) {
+                        writeJson(output, 404, """{"ok":false,"error":"Active token not found"}""", keepAlive = keepAlive)
+                    } else {
+                        if (rotated.primary) BridgeState.updateToken(rotated.token)
+                        security.audit.record(
+                            tokenRecord.id,
+                            tokenRecord.label,
+                            method,
+                            path,
+                            status = "ok",
+                            detail = "rotated ${tokenRecord.id} -> ${rotated.id}",
+                        )
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(TokenRotateResponse(ok = true, token = rotated.toPublicInfo(), secret = rotated.token)),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
+                method == "GET" && path == "/scope" -> {
+                    val packages = security.scope.packages().sorted()
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(ScopeResponse(ok = true, allowedPackages = packages, unrestricted = packages.isEmpty())),
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "POST" && path == "/scope" -> {
+                    val req = runCatching { json.decodeFromString<ScopeUpdateRequest>(body) }.getOrNull()
+                    if (req == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected {allowedPackages:[...]}"}""", keepAlive = keepAlive)
+                    } else {
+                        val updated = security.setScope(req.allowedPackages).sorted()
+                        security.audit.record(
+                            tokenRecord.id,
+                            tokenRecord.label,
+                            method,
+                            path,
+                            status = "ok",
+                            detail = "scope=${if (updated.isEmpty()) "unrestricted" else updated.joinToString(",")}",
+                        )
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(ScopeResponse(ok = true, allowedPackages = updated, unrestricted = updated.isEmpty())),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
+                method == "GET" && path == "/audit" -> {
+                    val since = queryParam(rawTarget, "since")?.toLongOrNull() ?: 0L
+                    val limit = queryParam(rawTarget, "limit")?.toIntOrNull() ?: 100
+                    val entries = security.audit.since(since, limit)
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(AuditResponse(ok = true, entries = entries, lastSeq = security.audit.lastSeq())),
+                        keepAlive = keepAlive,
+                    )
+                }
                 method == "POST" && path == "/unlock" -> {
                     svc.hideWorkingOverlay()
+                    security.audit.record(tokenRecord.id, tokenRecord.label, method, path, status = "ok", detail = "unlocked overlay")
                     writeJson(output, 200, """{"ok":true}""", keepAlive = keepAlive)
                 }
                 method == "POST" && path == "/act" -> {
                     val req = runCatching { json.decodeFromString<BridgeActRequest>(body) }.getOrNull()
                     if (req == null || req.actions.isEmpty()) {
                         writeJson(output, 400, """{"ok":false,"error":"Missing actions[]"}""", keepAlive = keepAlive)
+                        if (!keepAlive) break
+                        continue
+                    }
+                    val actionLimit = security.actionLimiter.check("act:${tokenRecord.id}", req.actions.size)
+                    if (!actionLimit.allowed) {
+                        val retrySec = ((actionLimit.retryAfterMs + 999L) / 1000L).coerceAtLeast(1L)
+                        security.audit.record(
+                            tokenRecord.id,
+                            tokenRecord.label,
+                            method,
+                            path,
+                            action = "batch",
+                            status = "rate_limited",
+                            detail = "action rate limit exceeded (${req.actions.size} requested)",
+                        )
+                        writeJson(
+                            output,
+                            429,
+                            """{"ok":false,"error":"Rate limit exceeded (actions)"}""",
+                            keepAlive = keepAlive,
+                            extraHeaders = mapOf("Retry-After" to retrySec.toString()),
+                        )
                         if (!keepAlive) break
                         continue
                     }
@@ -482,6 +695,67 @@ class PhoneBridgeServer(
                             val skipDiff = isFast && !isLast && !req.verbose
                             if (!req.fastBatch || idx == 0 || isLast) {
                                 svc.updateWorkingOverlay(formatHumanStatus(act))
+                            }
+                            val lowerType = act.type.lowercase()
+                            val currentPkg = svc.currentPackageName()
+                            val targetPkg: String? = when (lowerType) {
+                                "launch" -> svc.resolveLaunchTargetPackage(act.selector.ifBlank { act.text })
+                                "open_url" -> svc.resolveBrowserPackage()
+                                else -> currentPkg
+                            }
+                            if (security.scope.isRestricted(tokenRecord.allowedPackages)) {
+                                val allowed = targetPkg != null && security.scope.allows(targetPkg, tokenRecord.allowedPackages)
+                                if (!allowed) {
+                                    val blockedTarget = targetPkg?.takeIf { it.isNotBlank() } ?: "unknown target"
+                                    val err = "Blocked by app scope: '$blockedTarget' is not in ${security.scope.describe(tokenRecord.allowedPackages)}"
+                                    val out = blockedOutcome(act.type, err)
+                                    outcomes += out
+                                    security.audit.record(
+                                        tokenRecord.id,
+                                        tokenRecord.label,
+                                        method,
+                                        path,
+                                        action = act.type,
+                                        selector = actionSelector(act),
+                                        status = "scope_blocked",
+                                        detail = err,
+                                    )
+                                    BridgeState.appendLog("scope blocked ${act.type}(${act.selector})")
+                                    break
+                                }
+                            }
+                            val verdict = security.safetyGate.evaluate(
+                                SafetyAction(
+                                    type = act.type,
+                                    selector = act.selector,
+                                    text = act.text,
+                                    currentPackage = currentPkg,
+                                    targetPackage = targetPkg,
+                                )
+                            )
+                            var confirmedRisk: String? = null
+                            if (verdict.requiresConfirmation) {
+                                val prompt = security.safetyGate.promptFor(verdict)
+                                svc.updateWorkingOverlay(prompt)
+                                val approved = svc.confirmRisk(prompt)
+                                if (!approved) {
+                                    val err = "Safety confirmation not granted: ${verdict.reason}"
+                                    val out = blockedOutcome(act.type, err)
+                                    outcomes += out
+                                    security.audit.record(
+                                        tokenRecord.id,
+                                        tokenRecord.label,
+                                        method,
+                                        path,
+                                        action = act.type,
+                                        selector = actionSelector(act),
+                                        status = "safety_denied",
+                                        detail = "${verdict.category}: ${verdict.reason}",
+                                    )
+                                    BridgeState.appendLog("safety denied ${act.type}(${act.selector})")
+                                    break
+                                }
+                                confirmedRisk = verdict.category
                             }
                             val out = svc.execute(
                                 type = act.type,
@@ -502,6 +776,20 @@ class PhoneBridgeServer(
                                 durationMs = act.durationMs ?: 0L,
                             )
                             outcomes += out
+                            security.audit.record(
+                                tokenRecord.id,
+                                tokenRecord.label,
+                                method,
+                                path,
+                                action = act.type,
+                                selector = actionSelector(act),
+                                status = if (out.ok) "ok" else "failed",
+                                detail = if (out.ok) {
+                                    if (confirmedRisk != null) "safetyConfirmed=$confirmedRisk" else out.capturedValue.orEmpty()
+                                } else {
+                                    out.error.orEmpty()
+                                },
+                            )
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
                             if (!out.ok) break
                         }
@@ -518,6 +806,27 @@ class PhoneBridgeServer(
             }
         }
     }
+
+    private fun bearerToken(header: String): String? {
+        val trimmed = header.trim()
+        if (trimmed.length <= 7) return null
+        if (!trimmed.substring(0, 7).equals("Bearer ", ignoreCase = true)) return null
+        return trimmed.substring(7).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun isAdminPath(path: String): Boolean =
+        path == "/tokens" || path.startsWith("/tokens/") || path == "/scope" || path == "/audit"
+
+    private fun actionSelector(act: BridgeAction): String =
+        act.selector.ifBlank { act.text }.take(100)
+
+    private fun blockedOutcome(type: String, error: String): ActionOutcome = ActionOutcome(
+        ok = false,
+        action = type,
+        error = error,
+        settledBy = "security_blocked",
+        timings = ActionTimings(0, 0, 0, 0, 0),
+    )
 
     private fun queryParam(rawTarget: String, name: String): String? {
         val query = rawTarget.substringAfter('?', "")
@@ -551,8 +860,14 @@ class PhoneBridgeServer(
         return null
     }
 
-    private fun writeJson(output: OutputStream, status: Int, payload: String, keepAlive: Boolean = true) {
-        writeBytes(output, status, "application/json; charset=utf-8", payload.toByteArray(Charsets.UTF_8), keepAlive = keepAlive)
+    private fun writeJson(
+        output: OutputStream,
+        status: Int,
+        payload: String,
+        keepAlive: Boolean = true,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) {
+        writeBytes(output, status, "application/json; charset=utf-8", payload.toByteArray(Charsets.UTF_8), extraHeaders = extraHeaders, keepAlive = keepAlive)
     }
 
     private fun writeBytes(
@@ -567,7 +882,9 @@ class PhoneBridgeServer(
             200 -> "OK"
             400 -> "Bad Request"
             401 -> "Unauthorized"
+            403 -> "Forbidden"
             404 -> "Not Found"
+            429 -> "Too Many Requests"
             else -> "Service Unavailable"
         }
         val extra = extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" }

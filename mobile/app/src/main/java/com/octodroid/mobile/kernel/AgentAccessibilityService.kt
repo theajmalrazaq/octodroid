@@ -67,6 +67,7 @@ interface ScreenController {
     fun updateWorkingOverlay(status: String) {}
     fun finishWorkingOverlayStep() {}
     fun hideWorkingOverlay() {}
+    suspend fun confirmRisk(prompt: String): Boolean = false
 }
 
 class AgentAccessibilityService : AccessibilityService(), ScreenController {
@@ -148,6 +149,35 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
         BridgeState.setStarted(false)
         overlay.hide()
+    }
+
+    override suspend fun confirmRisk(prompt: String): Boolean {
+        pausedReason = "Safety confirmation: ${prompt.take(80)}"
+        return try {
+            overlay.awaitSafetyConfirmation(prompt)
+        } finally {
+            pausedReason = null
+        }
+    }
+
+    fun currentPackageName(): String = activePackageName()
+
+    fun resolveLaunchTargetPackage(query: String): String? = resolveLaunchPackage(query)
+
+    fun resolveBrowserPackage(): String? {
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.resolveActivity(intent, 0)
+            }
+            resolved?.activityInfo?.packageName
+        }.getOrNull()
     }
 
     fun setSkipEdgeGlow(skip: Boolean) {

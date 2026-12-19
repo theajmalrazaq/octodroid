@@ -11,6 +11,7 @@ use crate::ocr::*;
 use crate::output::*;
 use crate::plan;
 use crate::qa;
+use crate::security;
 use crate::smart;
 use crate::steps::*;
 use crate::ui;
@@ -24,6 +25,12 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid [--device <name>] <command>
   octodroid pair <URL> <TOKEN> [--name <name>] [--adb <serial>] [--default]
   octodroid devices [list|use <name>|remove <name>|status]
+  octodroid tokens [list | create <label> [--app <pkg>]... [--scope pkg1,pkg2] | revoke <id> | rotate]
+                                        Per-device pairing tokens: create scoped, revoke, rotate
+  octodroid scope [show | set <pkg> [<pkg>...] | clear]
+                                        On-device app allowlist for automation
+  octodroid audit [--since <seq>] [--limit <n>]
+                                        Read the on-device bridge audit log
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
   octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
@@ -152,6 +159,15 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "bench" => {
             bench::cmd_bench(&args[1..], dev_opt)?;
+        }
+        "tokens" | "token" => {
+            security::cmd_tokens(&args[1..], dev_opt)?;
+        }
+        "scope" | "scopes" => {
+            security::cmd_scope(&args[1..], dev_opt)?;
+        }
+        "audit" | "audit-log" => {
+            security::cmd_audit(&args[1..], dev_opt)?;
         }
         "status" | "health" => {
             let (url, token) = resolve_connection_for(dev_opt)?;

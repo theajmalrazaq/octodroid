@@ -52,6 +52,10 @@ object BridgeState {
         }
     }
 
+    fun updateToken(token: String) {
+        _state.update { it.copy(token = token) }
+    }
+
     fun appendLog(line: String) {
         _state.update {
             val next = (it.logs + line).takeLast(40)
