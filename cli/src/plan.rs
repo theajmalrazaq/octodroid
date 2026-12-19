@@ -1,6 +1,7 @@
 // Guarded step plans: postconditions (`expect`), control flow (`if`/`repeat`),
 // variable extraction (`extract`), unexpected-state policy, and checkpoints.
 use crate::http::http_request;
+use crate::interrupt::{self, InterruptionRule};
 use crate::selector;
 use crate::smart;
 use crate::steps::step_to_action_json;
@@ -610,6 +611,9 @@ pub trait PlanBackend {
     ) -> Result<BatchResult, String>;
     fn state(&mut self) -> Result<ScreenState, String>;
     fn dump(&mut self) -> Result<String, String>;
+    fn interruption_rules(&mut self) -> Vec<InterruptionRule> {
+        Vec::new()
+    }
 }
 
 struct LiveBackend<'a> {
@@ -706,6 +710,20 @@ impl<'a> PlanBackend for LiveBackend<'a> {
         }
         Ok(raw)
     }
+
+    fn interruption_rules(&mut self) -> Vec<InterruptionRule> {
+        match http_request(self.url, self.token, "GET", "/watch/rules", None) {
+            Ok((200, body)) => {
+                let parsed = interrupt::rules_from_json(&body);
+                if parsed.is_empty() {
+                    interrupt::default_rules()
+                } else {
+                    parsed
+                }
+            }
+            _ => interrupt::default_rules(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,6 +745,8 @@ struct Runner<'a, B: PlanBackend> {
     outcomes: Vec<Value>,
     checkpoints: Vec<Value>,
     surprises: Vec<Value>,
+    rules: Vec<InterruptionRule>,
+    dismissed: Vec<Value>,
     last_diff: String,
     error: Option<String>,
     failed: bool,
@@ -813,13 +833,33 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
 
     fn try_dismiss(&mut self, step: &str) -> Result<bool, String> {
         let state = self.backend.state()?;
-        if !smart::dialog_context_present(&state) {
+        let (dismiss_step, rule_info) = if let Some(m) = interrupt::find_match(&self.rules, &state)
+        {
+            (
+                format!("click:#{}", m.button.id),
+                Some((m.rule_id, m.label)),
+            )
+        } else if smart::dialog_context_present(&state) {
+            let dialog_node = smart::detect_dialog_button(&state, step);
+            let label = dialog_node
+                .as_ref()
+                .map(|n| {
+                    if n.label.is_empty() {
+                        n.desc.clone()
+                    } else {
+                        n.label.clone()
+                    }
+                })
+                .unwrap_or_else(|| "system dialog".to_string());
+            (
+                match dialog_node {
+                    Some(node) => format!("click:#{}", node.id),
+                    None => "dismiss".to_string(),
+                },
+                Some(("system_dialog".to_string(), label)),
+            )
+        } else {
             return Ok(false);
-        }
-        let dialog_node = smart::detect_dialog_button(&state, step);
-        let dismiss_step = match dialog_node {
-            Some(node) => format!("click:#{}", node.id),
-            None => "dismiss".to_string(),
         };
         let batch = self.backend.act(
             &[dismiss_step],
@@ -830,6 +870,42 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
         self.remember_diff(&batch.diff_text);
         if batch.ok && batch.outcomes.iter().all(outcome_ok) {
             self.outcomes.extend(batch.outcomes);
+            if let Some((rule, label)) = rule_info {
+                self.dismissed.push(json!({
+                    "rule": rule,
+                    "button": label,
+                    "step": step,
+                }));
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn dismiss_known_interruption(&mut self) -> Result<bool, String> {
+        if self.rules.is_empty() {
+            return Ok(false);
+        }
+        let state = self.backend.state()?;
+        let Some(m) = interrupt::find_match(&self.rules, &state) else {
+            return Ok(false);
+        };
+        let dismiss_step = format!("click:#{}", m.button.id);
+        let batch = self.backend.act(
+            &[dismiss_step],
+            self.opts.fast_batch,
+            self.opts.verbose,
+            false,
+        )?;
+        self.remember_diff(&batch.diff_text);
+        if batch.ok && batch.outcomes.iter().all(outcome_ok) {
+            self.outcomes.extend(batch.outcomes);
+            self.dismissed.push(json!({
+                "rule": m.rule_id,
+                "button": m.label,
+                "step": "watch",
+            }));
             Ok(true)
         } else {
             Ok(false)
@@ -1285,6 +1361,13 @@ impl<'a, B: PlanBackend> Runner<'a, B> {
         if self.failed {
             return Ok(Flow::Stop);
         }
+        if !self.rules.is_empty() {
+            for _ in 0..2 {
+                if !self.dismiss_known_interruption()? {
+                    break;
+                }
+            }
+        }
         if self.opts.until_surprise {
             if let Flow::Stop = self.check_proactive_dialog()? {
                 return Ok(Flow::Stop);
@@ -1319,6 +1402,7 @@ fn run_plan<B: PlanBackend>(
     steps: &[PlanStep],
     opts: &PlanOptions,
 ) -> Result<(bool, Value), String> {
+    let rules = backend.interruption_rules();
     let mut runner = Runner {
         backend,
         opts,
@@ -1326,6 +1410,8 @@ fn run_plan<B: PlanBackend>(
         outcomes: Vec::new(),
         checkpoints: Vec::new(),
         surprises: Vec::new(),
+        rules,
+        dismissed: Vec::new(),
         last_diff: String::new(),
         error: None,
         failed: false,
@@ -1358,6 +1444,9 @@ fn run_plan<B: PlanBackend>(
     }
     if !runner.surprises.is_empty() {
         response["surprises"] = json!(runner.surprises);
+    }
+    if !runner.dismissed.is_empty() {
+        response["dismissed"] = json!(runner.dismissed);
     }
     if !ok {
         if let Some(err) = runner.error {
@@ -1400,7 +1489,7 @@ pub fn compact_plan_response(body: &Value) -> String {
         return compact;
     };
     if let Some(obj) = parsed.as_object_mut() {
-        for key in ["checkpoints", "variables", "surprises"] {
+        for key in ["checkpoints", "variables", "surprises", "dismissed"] {
             if let Some(v) = body.get(key) {
                 obj.insert(key.to_string(), v.clone());
             }
@@ -1466,6 +1555,7 @@ mod tests {
         calls: Vec<Vec<String>>,
         on_act: ActFn,
         dump_text: String,
+        rules: Vec<InterruptionRule>,
     }
 
     impl FakeBackend {
@@ -1478,6 +1568,7 @@ mod tests {
                 calls: Vec::new(),
                 on_act: Box::new(on_act),
                 dump_text: String::new(),
+                rules: Vec::new(),
             }
         }
     }
@@ -1504,6 +1595,9 @@ mod tests {
         }
         fn dump(&mut self) -> Result<String, String> {
             Ok(self.dump_text.clone())
+        }
+        fn interruption_rules(&mut self) -> Vec<InterruptionRule> {
+            self.rules.clone()
         }
     }
 
@@ -1941,6 +2035,42 @@ mod tests {
             .flatten()
             .any(|s| s.starts_with("hitl:")));
         assert_eq!(resp["surprises"][0]["policy"], "ask");
+    }
+
+    #[test]
+    fn configured_interruption_rule_is_dismissed_before_steps_and_logged() {
+        let dialog = state(
+            "com.example.app",
+            &[
+                ("android.widget.TextView", "Enjoying the app?"),
+                ("android.widget.Button", "Rate us"),
+                ("android.widget.Button", "Not now"),
+            ],
+        );
+        let after = state("com.example.app", &[("android.widget.Button", "Login")]);
+        let mut rules_rule = interrupt::default_rules();
+        rules_rule.retain(|r| r.id == "rate_us_prompt");
+        let mut backend = FakeBackend::new(dialog, move |steps, st| {
+            if steps.iter().any(|s| s == "click:#3") {
+                *st = after.clone();
+                return (true, vec![fake_outcome(true, None)], "login".into());
+            }
+            (true, vec![fake_outcome(true, None)], "diff".into())
+        });
+        backend.rules = rules_rule;
+        // First statement should trigger auto-dismiss before running click.
+        let steps = parse_statements(&["click:#1".to_string()]).unwrap();
+        let (ok, resp) = execute_statements(
+            &mut backend,
+            &["click:#1".to_string()],
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(ok, "{resp}");
+        assert_eq!(backend.calls[0], vec!["click:#3".to_string()]);
+        assert_eq!(resp["dismissed"][0]["rule"], "rate_us_prompt");
+        assert_eq!(resp["dismissed"][0]["button"], "Not now");
+        let _ = steps;
     }
 
     #[test]

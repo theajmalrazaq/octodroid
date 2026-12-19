@@ -93,6 +93,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private val settler = EventDrivenSettler()
     private val diffEngine = ScreenDiffEngine()
     val watchRegistry = ScreenWatcherRegistry()
+    val interruptionPolicy = InterruptionPolicy()
+    @Volatile
+    var pausedReason: String? = null
     @Volatile
     private var lastWatchSnapshotMs: Long = 0L
     private val overlay by lazy { WorkingOverlay(this) }
@@ -331,6 +334,16 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         )
     }
 
+    private suspend fun autoDismissInterruption(nodes: List<UiNode>): String? {
+        val match = interruptionPolicy.findMatch(activePackageName(), nodes) ?: return null
+        val rawNode = lastRawNodes.firstOrNull { it.first.id == match.button.id }?.second
+        val clicked = clickNodeOrTap(rawNode, match.button)
+        if (!clicked) return null
+        val label = "${match.rule.id}:${match.label}"
+        BridgeState.appendLog("auto-dismissed $label")
+        return label
+    }
+
     override suspend fun execute(
         type: String,
         selector: String,
@@ -356,6 +369,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         var ok = false
         var err: String? = null
         var captured: String? = null
+        var autoDismissed: String? = null
+        var autoDismissCount = 0
 
         val lowerType = type.lowercase()
         val needsPreSnapshot = ifVisible.isNotBlank() || lowerType !in setOf(
@@ -473,6 +488,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 dispatchMs = measureTimeMillis {
                     var attempts = 0
                     while (found == null && attempts < 6) {
+                        if (autoDismissCount < 2) {
+                            val dismissed = autoDismissInterruption(uiNodes)
+                            if (dismissed != null) {
+                                autoDismissed = dismissed
+                                autoDismissCount++
+                                found = SelectorResolver.resolve(targetQuery, dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes)
+                                if (found != null) break
+                            }
+                        }
                         attempts++
                         if (!performScroll(snap.screenWidth, snap.screenHeight, direction)) break
                         settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
@@ -650,6 +674,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         ok = true
                         break
                     }
+                    if (autoDismissCount < 2) {
+                        val dismissed = autoDismissInterruption(curNodes)
+                        if (dismissed != null) {
+                            autoDismissed = dismissed
+                            autoDismissCount++
+                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            continue
+                        }
+                    }
                     if (System.currentTimeMillis() >= deadline) {
                         err = "Timed out waiting for '$needle'"
                         break
@@ -669,6 +702,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         captured = hit
                         break
                     }
+                    if (autoDismissCount < 2) {
+                        val dismissed = autoDismissInterruption(curNodes)
+                        if (dismissed != null) {
+                            autoDismissed = dismissed
+                            autoDismissCount++
+                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            continue
+                        }
+                    }
                     if (System.currentTimeMillis() >= deadline) {
                         err = "Timed out waiting for any of ${rawPatterns.joinToString("|")}"
                         break
@@ -686,6 +728,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         ok = true
                         break
                     }
+                    if (autoDismissCount < 2) {
+                        val dismissed = autoDismissInterruption(curNodes)
+                        if (dismissed != null) {
+                            autoDismissed = dismissed
+                            autoDismissCount++
+                            curNodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                            continue
+                        }
+                    }
                     if (System.currentTimeMillis() >= deadline) {
                         err = "Timed out waiting for '$needle' to disappear"
                         break
@@ -696,7 +747,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             }
             "hitl", "wait_human" -> {
                 val reason = selector.ifBlank { text }.trim()
-                ok = overlay.awaitHumanInput(reason)
+                pausedReason = reason.ifBlank { "Waiting for user input" }
+                try {
+                    ok = overlay.awaitHumanInput(reason)
+                } finally {
+                    pausedReason = null
+                }
                 if (!ok) err = "Human-in-the-loop cancelled"
             }
             else -> err = "Unknown action type: $type"
@@ -739,6 +795,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             diffText = diffText,
             capturedValue = captured,
             ocrFallbackUsed = false,
+            autoDismissed = autoDismissed,
             timings = ActionTimings(
                 resolveMs = resolveMs,
                 dispatchMs = dispatchMs,

@@ -28,6 +28,9 @@ octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
                                       # Register an on-device watcher; wait for a UI event (or return id with --background)
 octodroid watch --list [--since N]    # List watchers and recent events
 octodroid watch --cancel [id]         # Cancel one watcher (or all)
+octodroid watch --rules               # List built-in interruption rules (permission/crash/rate-us/update/ad)
+octodroid watch --enable <rule>       # Enable an interruption rule
+octodroid watch --disable <rule>      # Disable an interruption rule
 octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
              [--on-unexpected dismiss|stop|ask] [--until-surprise]
              <step1> [<step2> ...]
@@ -157,6 +160,15 @@ octodroid watch --kind package --timeout-ms 10000 com.android.settings
 ```
 
 Bridge endpoints: `POST /watch`, `GET /watch?since=<seq>[&id=<id>]`, `GET /watch/events?since=<seq>`, `DELETE /watch[?id=<id>]`. Events include `seq`, `watcherId`, `timestampMs`, `packageName`, `eventType`, and `matchedText`.
+
+### Interruption rules
+
+Built-in interruption watchers handle common popups without an LLM turn: `permission_dialog`, `crash_dialog`, `rate_us_prompt`, `update_prompt`, and `ad_prompt`. Rules only click safe dismiss labels (for example `Don't allow`, `Not now`, `Close app`), never affirmative actions such as `Allow` or `Install`.
+
+- Toggle them from the CLI: `octodroid watch --rules`, `octodroid watch --disable rate_us_prompt`, `octodroid watch --enable ad_prompt` (endpoints `GET/POST /watch/rules`).
+- The phone applies enabled rules during `wait_for`, `wait_any`, `wait_gone`, and `scroll_to` loops and logs `auto-dismissed <rule>:<button>`.
+- Guarded `do` plans fetch the enabled rules and auto-dismiss a matching prompt before a statement, logging it in the `dismissed` array (preserved by `--compact`).
+- `/health` reports `paused`, `needsHuman`, and `pausedReason` while a `hitl:`/`wait_human:` step is waiting for the user, so any agent harness can detect "paused, needs human". The Resume overlay stays available for CAPTCHA, 2FA, login and payment handoffs.
 
 ## Canvas and game mode
 

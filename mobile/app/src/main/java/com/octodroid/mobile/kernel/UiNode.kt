@@ -70,5 +70,6 @@ data class ActionOutcome(
     val diffText: String = "",
     val capturedValue: String? = null,
     val ocrFallbackUsed: Boolean = false,
+    val autoDismissed: String? = null,
     val timings: ActionTimings,
 )

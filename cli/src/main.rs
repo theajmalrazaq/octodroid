@@ -4,6 +4,7 @@ mod cli;
 mod daemon;
 mod devices;
 mod http;
+mod interrupt;
 mod learn;
 mod ocr;
 mod output;

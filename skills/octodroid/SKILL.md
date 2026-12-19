@@ -43,6 +43,7 @@ octodroid canvas [--out path] [--no-screenshot]  # sparse/canvas nodes + normCen
 octodroid learn [--limit N] [--reset]            # inspect/reset learned state table
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
 octodroid watch --list | --cancel [id]
+octodroid watch --rules [--enable id | --disable id]  # toggle built-in interruption dismissal
 octodroid do [--fast] [--compact] [--verbose] [--recover] [--learn]
              [--on-unexpected dismiss|stop|ask] [--until-surprise] <step>...
 octodroid pair <URL> <TOKEN>
@@ -107,6 +108,8 @@ octodroid do --compact --until-surprise --on-unexpected dismiss \
 ## On-device watchers
 
 For background events or toasts without polling `/nodes`, register a watcher on the phone: `octodroid watch --kind text|selector|package [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>`. Foreground mode waits for the first matching event and returns `{ok, watcherId, event}`; `--background` returns the watcher id immediately; `--list` and `--cancel [id]` manage rules. Use `--kind selector` for `btn:`/`edit:`/`#id` selectors and `--kind package` for app/package transitions.
+
+Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_prompt`, `update_prompt`, `ad_prompt`) auto-dismiss common popups with safe negative buttons during waits and guarded `do` plans; toggle them with `octodroid watch --rules` / `--disable <id>` / `--enable <id>`. Guarded responses report them in `dismissed`. When a flow is waiting on a human (`hitl:`), `/health` / `octodroid status` reports `paused: true`, `needsHuman: true`, and `pausedReason`.
 
 ## Canvas / games and learned states
 

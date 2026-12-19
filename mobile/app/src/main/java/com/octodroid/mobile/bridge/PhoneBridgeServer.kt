@@ -2,6 +2,8 @@ package com.octodroid.mobile.bridge
 
 import com.octodroid.mobile.kernel.ActionOutcome
 import com.octodroid.mobile.kernel.AgentAccessibilityService
+import com.octodroid.mobile.kernel.InterruptionRuleToggle
+import com.octodroid.mobile.kernel.InterruptionRulesResponse
 import com.octodroid.mobile.kernel.UiNode
 import com.octodroid.mobile.kernel.WatchCancelResponse
 import com.octodroid.mobile.kernel.WatchListResponse
@@ -246,15 +248,43 @@ class PhoneBridgeServer(
             when {
                 method == "GET" && path == "/health" -> {
                     val st = BridgeState.state.value
+                    val paused = svc.pausedReason
+                    val safeReason = paused
+                        ?.replace("\\", "\\\\")
+                        ?.replace("\"", "\\\"")
+                        ?.replace("\n", " ")
                     writeJson(
                         output,
                         200,
-                        """{"ok":true,"service":"octodroid-mobile","started":${st.started},"mode":"${st.mode.label}"}""",
+                        """{"ok":true,"service":"octodroid-mobile","started":${st.started},"mode":"${st.mode.label}","paused":${paused != null},"needsHuman":${paused != null},"pausedReason":${if (safeReason != null) "\"$safeReason\"" else "null"}}""",
                         keepAlive = keepAlive,
                     )
                 }
                 !BridgeState.state.value.started && path != "/unlock" -> {
                     writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
+                }
+                method == "GET" && path == "/watch/rules" -> {
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(InterruptionRulesResponse(ok = true, rules = svc.interruptionPolicy.list())),
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "POST" && path == "/watch/rules" -> {
+                    val toggle = runCatching { json.decodeFromString<InterruptionRuleToggle>(body) }.getOrNull()
+                    if (toggle == null) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected {id, enabled}"}""", keepAlive = keepAlive)
+                    } else if (!svc.interruptionPolicy.setEnabled(toggle.id, toggle.enabled)) {
+                        writeJson(output, 404, """{"ok":false,"error":"Unknown interruption rule id"}""", keepAlive = keepAlive)
+                    } else {
+                        writeJson(
+                            output,
+                            200,
+                            json.encodeToString(InterruptionRulesResponse(ok = true, rules = svc.interruptionPolicy.list())),
+                            keepAlive = keepAlive,
+                        )
+                    }
                 }
                 method == "POST" && path == "/watch" -> {
                     val req = runCatching { json.decodeFromString<WatchRequest>(body) }.getOrNull()

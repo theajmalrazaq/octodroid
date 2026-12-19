@@ -33,6 +33,8 @@ struct WatchArgs {
     cancel: bool,
     id: Option<String>,
     since: u64,
+    rules: bool,
+    toggle: Option<(String, bool)>,
 }
 
 fn parse_args(args: &[String]) -> Result<WatchArgs, String> {
@@ -47,6 +49,8 @@ fn parse_args(args: &[String]) -> Result<WatchArgs, String> {
         cancel: false,
         id: None,
         since: 0,
+        rules: false,
+        toggle: None,
     };
     let mut query_parts: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -98,6 +102,23 @@ fn parse_args(args: &[String]) -> Result<WatchArgs, String> {
             "--background" => out.background = true,
             "--list" => out.list = true,
             "--cancel" => out.cancel = true,
+            "--rules" => out.rules = true,
+            "--enable" => {
+                i += 1;
+                let id = args
+                    .get(i)
+                    .ok_or_else(|| "--enable requires a rule id".to_string())?
+                    .clone();
+                out.toggle = Some((id, true));
+            }
+            "--disable" => {
+                i += 1;
+                let id = args
+                    .get(i)
+                    .ok_or_else(|| "--disable requires a rule id".to_string())?
+                    .clone();
+                out.toggle = Some((id, false));
+            }
             "--id" => {
                 i += 1;
                 out.id = Some(
@@ -145,6 +166,12 @@ fn parse_args(args: &[String]) -> Result<WatchArgs, String> {
                 out.since = other[8..]
                     .parse::<u64>()
                     .map_err(|_| "--since expects a number".to_string())?;
+            }
+            other if other.starts_with("--enable=") => {
+                out.toggle = Some((other[9..].to_string(), true));
+            }
+            other if other.starts_with("--disable=") => {
+                out.toggle = Some((other[10..].to_string(), false));
             }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown watch flag: {other}"));
@@ -241,6 +268,18 @@ fn wait_for_event(
 
 pub(crate) fn run_watch(url: &str, token: &str, args: &[String]) -> Result<(), String> {
     let parsed = parse_args(args)?;
+    if parsed.rules || parsed.toggle.is_some() {
+        let out = if let Some((id, enabled)) = parsed.toggle.as_ref() {
+            let payload = format!("{{\"id\":{},\"enabled\":{enabled}}}", json_escape(id));
+            let (status, body) = http_request(url, token, "POST", "/watch/rules", Some(&payload))?;
+            ensure_ok(status, &body)?
+        } else {
+            let (status, body) = http_request(url, token, "GET", "/watch/rules", None)?;
+            ensure_ok(status, &body)?
+        };
+        println!("{out}");
+        return Ok(());
+    }
     if parsed.list {
         let since_part = if parsed.since > 0 {
             format!("?since={}", parsed.since)
@@ -410,5 +449,14 @@ mod tests {
         assert_eq!(parsed.query, "btn:Save");
         assert!(parse_args(&["--kind".into(), "nope".into(), "x".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
+
+        let rules = parse_args(&["--rules".into()]).unwrap();
+        assert!(rules.rules);
+        assert!(rules.toggle.is_none());
+        let toggle = parse_args(&["--disable=rate_us_prompt".into()]).unwrap();
+        assert_eq!(toggle.toggle, Some(("rate_us_prompt".to_string(), false)));
+        let enable =
+            parse_args(&["--rules".into(), "--enable".into(), "ad_prompt".into()]).unwrap();
+        assert_eq!(enable.toggle, Some(("ad_prompt".to_string(), true)));
     }
 }
