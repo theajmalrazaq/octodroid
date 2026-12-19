@@ -14,7 +14,7 @@ octodroid status                      # Health, started state, and mode (alias: 
 octodroid daemon [status|stop]        # Manage the local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
 octodroid dump                        # Compact current-viewport screen tree
-octodroid ui [--json] [--tier2]       # Full A11y tree (--tier2 forces on-device OCR + CNN)
+octodroid ui [--json] [--tier2]       # Full A11y tree (--tier2: on-device OCR + optional CNN model)
 octodroid find [--role btn|edit|any] [--limit N] <text>
                                       # Rank fuzzy element candidates
 octodroid screenshot [--grid] [--som] [path]
@@ -95,6 +95,8 @@ pkg=com.android.settings screen=1080x2400 nodes=12 truncated=0
 ```
 
 `ui` adds normalized 0-1000 coordinates; `ui --json` adds exact bounds. `dump` matches the snapshot used by `do`, so its `#ids` are safe to use immediately.
+
+`--tier2` uses on-device OCR plus an optional CNN icon detector. The OmniParser `icon_detect` model is AGPL-3.0 and is not bundled; install it with `mobile/scripts/fetch-icon-detect.sh` if you want CNN icons. Without it, `ui --json` reports `cnnStatus: "not_installed"` and OCR still works.
 
 ## Smart steps and recovery
 

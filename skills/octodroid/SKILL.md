@@ -34,7 +34,7 @@ description: Control a real Android phone with the Octodroid Rust CLI (octodroid
 octodroid status                    # health + started state + mode
 octodroid apps [--refresh]          # installed apps (JSON: name, packageName)
 octodroid dump                      # compact viewport tree
-octodroid ui [--json] [--tier2]     # full annotated tree; --tier2 forces on-device OCR+CNN
+octodroid ui [--json] [--tier2]     # full annotated tree; --tier2 on-device OCR + optional CNN
 octodroid find [--role btn|edit|any] [--limit N] <query>
 octodroid screenshot [--grid] [--som] [path]
 octodroid ocr                       # screenshot + Tesseract OCR (tesseract-ocr required)
