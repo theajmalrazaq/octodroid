@@ -199,12 +199,7 @@ fn run_assertion(url: &str, token: &str, step: &str) -> Result<(), String> {
     Err(format!("Not an assertion step: {step}"))
 }
 
-fn flush_batch(
-    url: &str,
-    token: &str,
-    batch: &[String],
-    recover: bool,
-) -> Result<(), String> {
+fn flush_batch(url: &str, token: &str, batch: &[String], recover: bool) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -401,7 +396,10 @@ pub fn cmd_test(args: &[String], device_override: Option<&str>) -> Result<(), St
         fs::write(&hp, render_html_report(&report)).map_err(|e| e.to_string())?;
     }
 
-    println!("{}", serde_json::to_string_pretty(&json!(report)).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!(report)).map_err(|e| e.to_string())?
+    );
     if failed > 0 {
         return Err(format!("{failed} of {total} test case(s) failed"));
     }

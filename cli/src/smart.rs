@@ -429,7 +429,10 @@ fn execute_smart_action(
     }
 
     let mut err = if last_message.is_empty() {
-        format!("{} could not find a matching element for '{}'", action_name, query)
+        format!(
+            "{} could not find a matching element for '{}'",
+            action_name, query
+        )
     } else {
         last_message.clone()
     };
@@ -631,7 +634,14 @@ fn recovery_failure(
     tried_scrolls: &[&'static str],
     auto_dismissed: &Option<String>,
 ) -> (Value, Option<Value>) {
-    let outcome = synthetic_outcome(kind.action_name(), false, Some(error), None, "cli_fuzzy_recovery", None);
+    let outcome = synthetic_outcome(
+        kind.action_name(),
+        false,
+        Some(error),
+        None,
+        "cli_fuzzy_recovery",
+        None,
+    );
     let _ = (tried_scrolls, auto_dismissed);
     (outcome, None)
 }
@@ -870,8 +880,7 @@ pub fn execute_custom_do(
     while i < steps.len() {
         let step = &steps[i];
         if let Some(smart) = parse_smart_step(step)? {
-            let (outcome, diag) =
-                execute_smart_step(url, token, &smart, fast_batch, verbose)?;
+            let (outcome, diag) = execute_smart_step(url, token, &smart, fast_batch, verbose)?;
             if diag.is_some() {
                 diagnostics = diag;
             }
@@ -1037,7 +1046,9 @@ mod tests {
         ));
         assert!(parse_smart_step("smart_fill:missing_equals").is_err());
         assert!(parse_smart_step("click:Save").unwrap().is_none());
-        assert!(parse_smart_step("smart_click_extra:Save").unwrap().is_none());
+        assert!(parse_smart_step("smart_click_extra:Save")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

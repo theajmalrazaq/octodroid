@@ -2,8 +2,7 @@ use serde_json::json;
 use std::process::Command;
 
 const DEFAULT_OCTODROID_PKG: &str = "com.octodroid.mobile";
-const DEFAULT_A11Y_SERVICE: &str =
-    "com.octodroid/.kernel.AgentAccessibilityService";
+const DEFAULT_A11Y_SERVICE: &str = "com.octodroid/.kernel.AgentAccessibilityService";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDeviceInfo {
@@ -110,9 +109,9 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
             println!("{}", json!({"ok": true, "devices": list}));
         }
         "install" => {
-            let apk = rest
-                .get(1)
-                .ok_or_else(|| "Usage: octodroid adb install <apk_path> [--no-grant]".to_string())?;
+            let apk = rest.get(1).ok_or_else(|| {
+                "Usage: octodroid adb install <apk_path> [--no-grant]".to_string()
+            })?;
             let no_grant = rest.iter().any(|a| a == "--no-grant");
             let mut adb_args = vec!["install", "-r"];
             if !no_grant {
@@ -130,12 +129,12 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
             println!("{}", json!({"ok": true, "package": pkg, "output": out}));
         }
         "grant" => {
-            let pkg = rest
-                .get(1)
-                .ok_or_else(|| "Usage: octodroid adb grant <package> <permission|all>".to_string())?;
-            let perm = rest
-                .get(2)
-                .ok_or_else(|| "Usage: octodroid adb grant <package> <permission|all>".to_string())?;
+            let pkg = rest.get(1).ok_or_else(|| {
+                "Usage: octodroid adb grant <package> <permission|all>".to_string()
+            })?;
+            let perm = rest.get(2).ok_or_else(|| {
+                "Usage: octodroid adb grant <package> <permission|all>".to_string()
+            })?;
             if perm == "all" {
                 let dump = run_adb(ser, &["shell", "dumpsys", "package", pkg])?;
                 let perms = parse_requested_permissions(&dump);
@@ -145,7 +144,10 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
                         granted.push(p);
                     }
                 }
-                println!("{}", json!({"ok": true, "package": pkg, "granted": granted}));
+                println!(
+                    "{}",
+                    json!({"ok": true, "package": pkg, "granted": granted})
+                );
             } else {
                 let out = run_adb(ser, &["shell", "pm", "grant", pkg, perm])?;
                 println!(
@@ -169,7 +171,10 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
                 .get(2)
                 .ok_or_else(|| "Usage: octodroid adb push <local> <remote>".to_string())?;
             let out = run_adb(ser, &["push", local, remote])?;
-            println!("{}", json!({"ok": true, "local": local, "remote": remote, "output": out}));
+            println!(
+                "{}",
+                json!({"ok": true, "local": local, "remote": remote, "output": out})
+            );
         }
         "pull" => {
             let remote = rest
@@ -179,7 +184,10 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
                 .get(2)
                 .ok_or_else(|| "Usage: octodroid adb pull <remote> <local>".to_string())?;
             let out = run_adb(ser, &["pull", remote, local])?;
-            println!("{}", json!({"ok": true, "remote": remote, "local": local, "output": out}));
+            println!(
+                "{}",
+                json!({"ok": true, "remote": remote, "local": local, "output": out})
+            );
         }
         "logcat" => {
             let mut pkg: Option<String> = None;
@@ -262,11 +270,24 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
             }
             let _ = run_adb(
                 ser,
-                &["shell", "appops", "set", &pkg, "ACCESS_RESTRICTED_SETTINGS", "allow"],
+                &[
+                    "shell",
+                    "appops",
+                    "set",
+                    &pkg,
+                    "ACCESS_RESTRICTED_SETTINGS",
+                    "allow",
+                ],
             );
             let existing = run_adb(
                 ser,
-                &["shell", "settings", "get", "secure", "enabled_accessibility_services"],
+                &[
+                    "shell",
+                    "settings",
+                    "get",
+                    "secure",
+                    "enabled_accessibility_services",
+                ],
             )
             .unwrap_or_default();
             let service = if pkg == DEFAULT_OCTODROID_PKG {
@@ -294,7 +315,14 @@ pub fn cmd_adb(args: &[String], profile_serial: Option<&str>) -> Result<(), Stri
             )?;
             run_adb(
                 ser,
-                &["shell", "settings", "put", "secure", "accessibility_enabled", "1"],
+                &[
+                    "shell",
+                    "settings",
+                    "put",
+                    "secure",
+                    "accessibility_enabled",
+                    "1",
+                ],
             )?;
             let spec = format!("tcp:{port}");
             run_adb(ser, &["forward", &spec, &spec])?;

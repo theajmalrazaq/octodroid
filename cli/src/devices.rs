@@ -283,7 +283,10 @@ pub fn cmd_devices(args: &[String]) -> Result<(), String> {
                 cfg.default = cfg.devices.keys().next().cloned();
             }
             save_config_to(&path, &cfg)?;
-            println!("{}", json!({"ok": true, "removed": target, "default": cfg.default}));
+            println!(
+                "{}",
+                json!({"ok": true, "removed": target, "default": cfg.default})
+            );
         }
         "status" => {
             let mut results = Vec::new();
@@ -331,7 +334,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("octodroid_dev_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let file = dir.join("legacy.json");
-        fs::write(&file, r#"{"url":"http://192.168.1.7:18999","token":"tok1"}"#).unwrap();
+        fs::write(
+            &file,
+            r#"{"url":"http://192.168.1.7:18999","token":"tok1"}"#,
+        )
+        .unwrap();
 
         let cfg = load_config_from(&file);
         let resolved = resolve_device_from(&cfg, None).unwrap();

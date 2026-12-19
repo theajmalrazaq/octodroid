@@ -1,0 +1,378 @@
+// Command dispatch.
+use crate::adb;
+use crate::daemon::*;
+use crate::devices;
+use crate::http::*;
+use crate::ocr::*;
+use crate::output::*;
+use crate::qa;
+use crate::smart;
+use crate::steps::*;
+use crate::ui;
+use serde_json::json;
+use std::env;
+use std::fs;
+use std::process;
+
+const CHEATSHEET: &str = r#"Octodroid CLI:
+  octodroid [--device <name>] <command>
+  octodroid pair <URL> <TOKEN> [--name <name>] [--adb <serial>] [--default]
+  octodroid devices [list|use <name>|remove <name>|status]
+  octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
+  octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--recover]
+  octodroid status                      Check active phone modes (started, mode)
+  octodroid daemon [stop|status]        Manage local keep-alive connection daemon
+  octodroid apps                        List all installed apps on phone
+  octodroid dump                        Get compact interactive/viewport screen diff
+  octodroid ui [--json] [--tier2]        A11y tree (--tier2 forces on-device OCR + CNN icons)
+  octodroid find [--role btn|edit] [--limit N] <text>
+                                        Rank fuzzy element candidates (no exact selector needed)
+  octodroid screenshot [--grid] [--som] [path]
+                                        Lazy JPEG (--grid: 0-1000 coords, --som: #id boxes)
+  octodroid ocr                         Run open-source Tesseract OCR -> [OCR #i] 'text' @x,y
+  octodroid unlock                      Dismiss working overlay & unlock phone screen
+  octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]
+    launch:<app_or_pkg>                  Open app by name or package
+    open_url:<https://...>               Open URL directly in browser
+    click:<selector>                     Click #idx, #res_id, text, or spatial (btn:below:Label)
+    long_click:<selector>                Long-press element
+    fill:<selector>=<text>               Focus + set text
+    press_enter                          Submit focused input (IME Enter / Search)
+    smart_click:<text>                   Fuzzy-resolve intent against UI tree, auto-scroll, click
+    smart_fill:<text>=<value>            Fuzzy-resolve input field (edit-first) & fill
+    smart_wait:<text>                    Wait until a fuzzy-matched element appears
+    wait_for:<selector>                  Event-driven on-device wait until visible
+    wait_any:<a|b|c>                     Wait until any '|' option appears
+    wait_gone:<selector>                 Wait until selector disappears
+    scroll:<down|up>                     Scroll screen
+    scroll_to:<selector>                 Scroll until selector appears
+    capture:<regex>                      Extract regex group from screen
+    hitl:<reason>                        Unlock screen & wait for user input (Resume)
+    tap:<x>,<y> | tap_pct:<x>,<y>        Coordinate or percentage tap
+    drag:<x1>,<y1>;<x2>,<y2>[;@ms]       Multi-point pixel drag gesture
+    drag_pct:<x1>,<y1>;<x2>,<y2>[;@ms]   Multi-point percentage (0-100) drag
+    back | home | dismiss | hide_keyboard
+  --recover                             On failure, re-observe + fuzzy-resolve/dismiss/scroll + retry
+  Fast-path: batch 2-5 steps in `octodroid do --compact --recover` (add `--fast` on keypads/forms); read `diffText` instead of extra `ui` calls.
+"#;
+
+pub(crate) fn run() -> Result<(), String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut device_override: Option<String> = None;
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut idx = 0;
+    while idx < raw_args.len() {
+        if (raw_args[idx] == "--device" || raw_args[idx] == "-d") && args.is_empty() {
+            idx += 1;
+            device_override = Some(
+                raw_args
+                    .get(idx)
+                    .ok_or_else(|| "Missing value for --device".to_string())?
+                    .clone(),
+            );
+        } else {
+            args.push(raw_args[idx].clone());
+        }
+        idx += 1;
+    }
+
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "sdk" {
+        print!("{CHEATSHEET}");
+        return Ok(());
+    }
+
+    let dev_opt = device_override.as_deref();
+    match args[0].as_str() {
+        "pair" => {
+            devices::cmd_pair(&args[1..])?;
+        }
+        "devices" => {
+            devices::cmd_devices(&args[1..])?;
+        }
+        "adb" => {
+            let profile_serial = devices::resolve_device(dev_opt)
+                .ok()
+                .and_then(|d| d.adb_serial);
+            adb::cmd_adb(&args[1..], profile_serial.as_deref())?;
+        }
+        "test" => {
+            qa::cmd_test(&args[1..], dev_opt)?;
+        }
+        "status" | "health" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let (status, body) = http_request(&url, &token, "GET", "/health", None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
+        }
+        "apps" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let refresh = args.iter().any(|a| a == "--refresh");
+            let path = if refresh { "/apps?refresh=1" } else { "/apps" };
+            let (status, body) = http_request(&url, &token, "GET", path, None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
+        }
+        "dump" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let (status, body) = http_request(&url, &token, "GET", "/dump", None)?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
+        }
+        "screenshot" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let mut grid = false;
+            let mut som = false;
+            let mut out_path = "/tmp/octodroid_screen.jpg";
+            for arg in args.iter().skip(1) {
+                if arg == "--grid" {
+                    grid = true;
+                } else if arg == "--som" {
+                    som = true;
+                } else if !arg.starts_with('-') {
+                    out_path = arg.as_str();
+                }
+            }
+            let mut qp = Vec::new();
+            if grid {
+                qp.push("grid=1");
+            }
+            if som {
+                qp.push("som=1");
+            }
+            let endpoint = if qp.is_empty() {
+                "/screenshot".to_string()
+            } else {
+                format!("/screenshot?{}", qp.join("&"))
+            };
+            let (status, sw_opt, sh_opt, bytes) =
+                http_request_raw(&url, &token, "GET", &endpoint, None)?;
+            if status >= 400 {
+                return Err(format!(
+                    "Screenshot failed (HTTP {status}): {}",
+                    String::from_utf8_lossy(&bytes)
+                ));
+            }
+            fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+            let sw = sw_opt.unwrap_or(1080);
+            let sh = sh_opt.unwrap_or(2400);
+            println!(
+                "{{\"ok\":true,\"path\":{},\"screenWidth\":{sw},\"screenHeight\":{sh},\"bytes\":{}}}",
+                json_escape(out_path),
+                bytes.len()
+            );
+        }
+        "ocr" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let tmp_path = "/tmp/octodroid_screen.jpg";
+            let (status, sw_opt, sh_opt, bytes) =
+                http_request_raw(&url, &token, "GET", "/screenshot", None)?;
+            if status >= 400 {
+                return Err(format!(
+                    "Screenshot failed (HTTP {status}): {}",
+                    String::from_utf8_lossy(&bytes)
+                ));
+            }
+            fs::write(tmp_path, &bytes).map_err(|e| e.to_string())?;
+            let sw = sw_opt.unwrap_or(1080);
+            let sh = sh_opt.unwrap_or(2400);
+            let img_w = sw.min(720);
+            let img_h = ((sh as f64 / sw as f64) * img_w as f64).round() as u32;
+
+            let output = process::Command::new("tesseract")
+                .args([tmp_path, "stdout", "--psm", "11", "tsv"])
+                .output()
+                .map_err(|e| format!("Failed to run tesseract (install tesseract-ocr): {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "tesseract failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let tsv = String::from_utf8_lossy(&output.stdout);
+            let lines = parse_tesseract_tsv(&tsv, img_w, img_h, sw, sh);
+            let formatted = lines.join("\n");
+            println!(
+                "{{\"ok\":true,\"ocrCount\":{},\"formatted\":{}}}",
+                lines.len(),
+                json_escape(&formatted)
+            );
+        }
+        "ui" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let as_json = args.iter().skip(1).any(|a| a == "--json");
+            let force_tier2 = args.iter().skip(1).any(|a| a == "--tier2");
+            let state = ui::fetch_state_opts(&url, &token, force_tier2)?;
+            if as_json {
+                let mut v = serde_json::to_value(&state).map_err(|e| e.to_string())?;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                }
+                println!("{v}");
+            } else {
+                println!("{}", ui::format_ui_state(&state));
+            }
+        }
+        "find" => {
+            let mut role: Option<String> = None;
+            let mut limit = 5usize;
+            let mut query_parts: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--role requires btn|edit|any".to_string())?;
+                        let r = raw.trim().to_lowercase();
+                        role = match r.as_str() {
+                            "any" | "" => None,
+                            "btn" | "button" => Some("btn".to_string()),
+                            "edit" | "input" | "textfield" => Some("edit".to_string()),
+                            other => {
+                                return Err(format!(
+                                    "Unsupported --role '{other}'. Use: btn | edit | any"
+                                ))
+                            }
+                        };
+                    }
+                    "--limit" => {
+                        i += 1;
+                        limit = args
+                            .get(i)
+                            .ok_or_else(|| "--limit requires a number".to_string())?
+                            .parse::<usize>()
+                            .map_err(|_| "--limit expects a number".to_string())?
+                            .clamp(1, 50);
+                    }
+                    "-h" | "--help" => {
+                        println!("Usage: octodroid find [--role btn|edit|any] [--limit N] <query>");
+                        return Ok(());
+                    }
+                    other => query_parts.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ").trim().to_string();
+            if query.is_empty() {
+                return Err(
+                    "Usage: octodroid find [--role btn|edit|any] [--limit N] <query>".to_string(),
+                );
+            }
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let state = ui::fetch_state(&url, &token)?;
+            let cands = ui::resolve_ranked(
+                &query,
+                role.as_deref(),
+                &state.nodes,
+                state.screen_width,
+                state.screen_height,
+            );
+            let top_score = cands.first().map(|c| c.score).unwrap_or(0.0);
+            let top_ok = top_score >= ui::DEFAULT_MIN_SCORE;
+            let out = json!({
+                "ok": top_ok,
+                "packageName": state.package_name,
+                "query": query,
+                "role": role,
+                "screenWidth": state.screen_width,
+                "screenHeight": state.screen_height,
+                "nodeCount": state.nodes.len(),
+                "candidates": ui::candidates_json(&cands, limit),
+            });
+            println!("{out}");
+            if !top_ok {
+                return Err(format!(
+                    "No confident match for '{}' (best score {:.2})",
+                    query, top_score
+                ));
+            }
+        }
+        "unlock" => {
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            let (status, body) = http_request(&url, &token, "POST", "/unlock", Some("{}"))?;
+            println!("{body}");
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
+        }
+        "daemon" => {
+            run_daemon(args.get(1).map(|s| s.as_str()))?;
+        }
+        "do" => {
+            let mut fast_batch = false;
+            let mut compact = false;
+            let mut verbose = false;
+            let mut recover = false;
+            let mut steps = Vec::new();
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--fast" => fast_batch = true,
+                    "--compact" => compact = true,
+                    "--verbose" => verbose = true,
+                    "--recover" => recover = true,
+                    _ => steps.push(arg.clone()),
+                }
+            }
+            if steps.is_empty() {
+                return Err(
+                    "Usage: octodroid do [--fast] [--compact] [--verbose] [--recover] <step1> [<step2> ...]"
+                        .to_string(),
+                );
+            }
+            let mut has_smart = false;
+            for step in &steps {
+                if smart::parse_smart_step(step)?.is_some() {
+                    has_smart = true;
+                }
+            }
+            let (url, token) = resolve_connection_for(dev_opt)?;
+            if recover || has_smart {
+                let (ok, response) =
+                    smart::execute_custom_do(&url, &token, &steps, fast_batch, verbose, recover)?;
+                let raw_body = response.to_string();
+                let body = if compact {
+                    compact_act_response(&raw_body)
+                } else {
+                    raw_body
+                };
+                println!("{body}");
+                if !ok {
+                    return Err("Action failed".to_string());
+                }
+            } else {
+                let mut action_jsons = Vec::with_capacity(steps.len());
+                for step in &steps {
+                    action_jsons.push(step_to_action_json(step)?);
+                }
+                let payload = format!(
+                    "{{\"actions\":[{}],\"fastBatch\":{fast_batch},\"verbose\":{verbose}}}",
+                    action_jsons.join(",")
+                );
+                let (status, raw_body) =
+                    http_request(&url, &token, "POST", "/act", Some(&payload))?;
+                let body = if compact {
+                    compact_act_response(&raw_body)
+                } else {
+                    raw_body
+                };
+                println!("{body}");
+                if status >= 400 || body.contains("\"ok\":false") {
+                    return Err(format!("Action failed (HTTP {status})"));
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unknown subcommand '{other}'. Run `octodroid sdk` for help."
+            ));
+        }
+    }
+    Ok(())
+}

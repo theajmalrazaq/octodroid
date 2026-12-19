@@ -180,8 +180,8 @@ pub fn parse_query_spec(raw: &str) -> QuerySpec {
 }
 
 pub fn parse_nodes_response(body: &str) -> Result<ScreenState, String> {
-    let v: Value = serde_json::from_str(body)
-        .map_err(|e| format!("Invalid /nodes JSON from phone: {e}"))?;
+    let v: Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid /nodes JSON from phone: {e}"))?;
     if v.get("ok").and_then(Value::as_bool) == Some(false) {
         return Err(v
             .get("error")
@@ -189,9 +189,9 @@ pub fn parse_nodes_response(body: &str) -> Result<ScreenState, String> {
             .unwrap_or("phone rejected /nodes")
             .to_string());
     }
-    let nodes_val = v
-        .get("nodes")
-        .ok_or_else(|| "Phone /nodes response missing nodes[] (update the Android app)".to_string())?;
+    let nodes_val = v.get("nodes").ok_or_else(|| {
+        "Phone /nodes response missing nodes[] (update the Android app)".to_string()
+    })?;
     let nodes: Vec<UiNode> = serde_json::from_value(nodes_val.clone())
         .map_err(|e| format!("Could not decode nodes[] from phone: {e}"))?;
     Ok(ScreenState {
@@ -200,19 +200,13 @@ pub fn parse_nodes_response(body: &str) -> Result<ScreenState, String> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        screen_width: v
-            .get("screenWidth")
-            .and_then(Value::as_u64)
-            .unwrap_or(1080) as u32,
+        screen_width: v.get("screenWidth").and_then(Value::as_u64).unwrap_or(1080) as u32,
         screen_height: v
             .get("screenHeight")
             .and_then(Value::as_u64)
             .unwrap_or(2400) as u32,
         nodes,
-        truncated_count: v
-            .get("truncatedCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32,
+        truncated_count: v.get("truncatedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
     })
 }
 
@@ -232,7 +226,9 @@ pub fn parse_formatted_dump(text: &str) -> ScreenState {
         if !line.starts_with("[#") {
             continue;
         }
-        let Some(close) = line.find(']') else { continue };
+        let Some(close) = line.find(']') else {
+            continue;
+        };
         let Ok(id) = line[2..close].parse::<u32>() else {
             continue;
         };
@@ -310,8 +306,16 @@ pub fn fetch_state(base_url: &str, token: &str) -> Result<ScreenState, String> {
     fetch_state_opts(base_url, token, false)
 }
 
-pub fn fetch_state_opts(base_url: &str, token: &str, force_tier2: bool) -> Result<ScreenState, String> {
-    let endpoint = if force_tier2 { "/nodes?tier2=1" } else { "/nodes" };
+pub fn fetch_state_opts(
+    base_url: &str,
+    token: &str,
+    force_tier2: bool,
+) -> Result<ScreenState, String> {
+    let endpoint = if force_tier2 {
+        "/nodes?tier2=1"
+    } else {
+        "/nodes"
+    };
     let (status, body) = crate::http_request(base_url, token, "GET", endpoint, None)?;
     if status == 200 {
         if let Ok(state) = parse_nodes_response(&body) {
@@ -599,8 +603,12 @@ pub fn resolve_ranked(
 
         let cx = node.bounds.center_x();
         let cy = node.bounds.center_y();
-        let nx = ((cx.max(0) as f64 / sw) * 1000.0).round().clamp(0.0, 1000.0) as u32;
-        let ny = ((cy.max(0) as f64 / sh) * 1000.0).round().clamp(0.0, 1000.0) as u32;
+        let nx = ((cx.max(0) as f64 / sw) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u32;
+        let ny = ((cy.max(0) as f64 / sh) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u32;
         scored.push(Candidate {
             node_id: node.id,
             score: (score * 1000.0).round() / 1000.0,
@@ -629,8 +637,7 @@ pub fn resolve_ranked(
     let mut deduped: Vec<Candidate> = Vec::new();
     for cand in scored {
         let is_dup = deduped.iter().any(|kept| {
-            let same_text = !cand.label.is_empty()
-                && cand.label.eq_ignore_ascii_case(&kept.label)
+            let same_text = !cand.label.is_empty() && cand.label.eq_ignore_ascii_case(&kept.label)
                 || (!cand.desc.is_empty() && cand.desc.eq_ignore_ascii_case(&kept.desc));
             same_text
                 && bounds_overlap(&cand.bounds, &kept.bounds) >= 0.6
@@ -689,10 +696,7 @@ pub fn select_candidate(
             ambiguous: false,
             message: format!(
                 "No confident match for '{}' (best #{:?} '{}' score {:.2})",
-                raw_query,
-                top_cand.node_id,
-                top_cand.label,
-                top_cand.score
+                raw_query, top_cand.node_id, top_cand.label, top_cand.score
             ),
         };
     }
@@ -747,8 +751,12 @@ pub fn format_ui_state(state: &ScreenState) -> String {
     for node in &state.nodes {
         let cx = node.bounds.center_x();
         let cy = node.bounds.center_y();
-        let nx = ((cx.max(0) as f64 / sw) * 1000.0).round().clamp(0.0, 1000.0) as u32;
-        let ny = ((cy.max(0) as f64 / sh) * 1000.0).round().clamp(0.0, 1000.0) as u32;
+        let nx = ((cx.max(0) as f64 / sw) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u32;
+        let ny = ((cy.max(0) as f64 / sh) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u32;
         let mut flags = Vec::new();
         if node.clickable {
             flags.push("clickable");
@@ -791,14 +799,8 @@ pub fn format_ui_state(state: &ScreenState) -> String {
 }
 
 pub fn candidates_json(candidates: &[Candidate], limit: usize) -> Value {
-    serde_json::to_value(
-        candidates
-            .iter()
-            .take(limit)
-            .cloned()
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| Value::Array(vec![]))
+    serde_json::to_value(candidates.iter().take(limit).cloned().collect::<Vec<_>>())
+        .unwrap_or_else(|_| Value::Array(vec![]))
 }
 
 #[cfg(test)]
@@ -811,7 +813,12 @@ mod tests {
                 id: 1,
                 cls: "android.widget.TextView".into(),
                 label: "Settings".into(),
-                bounds: NodeBounds { left: 20, top: 100, right: 400, bottom: 180 },
+                bounds: NodeBounds {
+                    left: 20,
+                    top: 100,
+                    right: 400,
+                    bottom: 180,
+                },
                 ..Default::default()
             },
             UiNode {
@@ -819,7 +826,12 @@ mod tests {
                 cls: "android.widget.Button".into(),
                 label: "Save".into(),
                 res_id: "com.app:id/save_a".into(),
-                bounds: NodeBounds { left: 40, top: 400, right: 300, bottom: 480 },
+                bounds: NodeBounds {
+                    left: 40,
+                    top: 400,
+                    right: 300,
+                    bottom: 480,
+                },
                 clickable: true,
                 ..Default::default()
             },
@@ -828,7 +840,12 @@ mod tests {
                 cls: "android.widget.Button".into(),
                 label: "Save".into(),
                 res_id: "com.app:id/save_b".into(),
-                bounds: NodeBounds { left: 600, top: 400, right: 900, bottom: 480 },
+                bounds: NodeBounds {
+                    left: 600,
+                    top: 400,
+                    right: 900,
+                    bottom: 480,
+                },
                 clickable: true,
                 ..Default::default()
             },
@@ -838,7 +855,12 @@ mod tests {
                 label: "".into(),
                 desc: "Search settings".into(),
                 res_id: "com.app:id/search_omnibox_text_box".into(),
-                bounds: NodeBounds { left: 40, top: 200, right: 900, bottom: 280 },
+                bounds: NodeBounds {
+                    left: 40,
+                    top: 200,
+                    right: 900,
+                    bottom: 280,
+                },
                 editable: true,
                 clickable: true,
                 ..Default::default()
@@ -847,7 +869,12 @@ mod tests {
                 id: 5,
                 cls: "android.widget.Button".into(),
                 label: "Optimize now".into(),
-                bounds: NodeBounds { left: 100, top: 1500, right: 700, bottom: 1600 },
+                bounds: NodeBounds {
+                    left: 100,
+                    top: 1500,
+                    right: 700,
+                    bottom: 1600,
+                },
                 clickable: true,
                 ..Default::default()
             },
@@ -855,7 +882,12 @@ mod tests {
                 id: 6,
                 cls: "android.widget.Button".into(),
                 label: "Optimize storage".into(),
-                bounds: NodeBounds { left: 100, top: 1700, right: 700, bottom: 1800 },
+                bounds: NodeBounds {
+                    left: 100,
+                    top: 1700,
+                    right: 700,
+                    bottom: 1800,
+                },
                 clickable: true,
                 ..Default::default()
             },
@@ -902,7 +934,14 @@ mod tests {
         let no_exact = select_candidate("exact:setings", None, &ns, 1080, 2400, DEFAULT_MIN_SCORE);
         assert!(no_exact.candidate.is_none());
 
-        let edit = select_candidate("edit:Search settings", None, &ns, 1080, 2400, DEFAULT_MIN_SCORE);
+        let edit = select_candidate(
+            "edit:Search settings",
+            None,
+            &ns,
+            1080,
+            2400,
+            DEFAULT_MIN_SCORE,
+        );
         assert_eq!(edit.candidate.unwrap().node_id, 4);
     }
 
