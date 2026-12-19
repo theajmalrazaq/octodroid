@@ -18,7 +18,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TASK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -82,6 +82,8 @@ pub struct TaskRecord {
     pub steps: u32,
     #[serde(default)]
     pub actions: u32,
+    #[serde(default)]
+    pub llm_ms: u64,
     #[serde(default)]
     pub skill: String,
     #[serde(default)]
@@ -216,6 +218,7 @@ pub fn create_task_record(
         error: None,
         steps: 0,
         actions: 0,
+        llm_ms: 0,
         skill: String::new(),
         usage: TaskUsage::default(),
         created_at_ms: now_ms(),
@@ -231,6 +234,13 @@ pub fn terminal(status: &str) -> bool {
 }
 
 pub fn task_status_json(task: &TaskRecord) -> Value {
+    let wall_ms = match (task.started_at_ms, task.finished_at_ms) {
+        (Some(start), Some(end)) if end >= start => end - start,
+        (Some(start), None) => now_ms().saturating_sub(start),
+        _ => 0,
+    };
+    let llm_ms = task.llm_ms.min(wall_ms);
+    let device_ms = wall_ms.saturating_sub(llm_ms);
     json!({
         "taskId": task.id,
         "id": task.id,
@@ -245,6 +255,9 @@ pub fn task_status_json(task: &TaskRecord) -> Value {
         "error": task.error,
         "steps": task.steps,
         "actions": task.actions,
+        "wallMs": wall_ms,
+        "llmMs": llm_ms,
+        "deviceMs": device_ms,
         "skill": task.skill,
         "usage": task.usage,
         "createdAtMs": task.created_at_ms,
@@ -1083,6 +1096,7 @@ pub fn run_agent_with_context(
     task.message.clear();
     task.steps = 0;
     task.actions = 0;
+    task.llm_ms = 0;
     task.usage = TaskUsage::default();
     task.finished_at_ms = None;
     push_event(
@@ -1187,12 +1201,20 @@ pub fn run_agent_with_context(
             "tool_choice": "auto",
             "temperature": 0,
         });
-        let response = match llm.chat(&body) {
+        let llm_started = Instant::now();
+        let response_result = llm.chat(&body);
+        let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
+        task.llm_ms = task.llm_ms.saturating_add(llm_elapsed_ms);
+        let response = match response_result {
             Ok(r) => r,
             Err(e) => {
                 mark_failed(task, format!("LLM request failed: {e}"));
                 task.finished_at_ms = Some(now_ms());
-                push_event(task, "task_failed", json!({ "error": task.error }));
+                push_event(
+                    task,
+                    "task_failed",
+                    json!({ "error": task.error, "llmMs": llm_elapsed_ms }),
+                );
                 break;
             }
         };
@@ -1201,7 +1223,11 @@ pub fn run_agent_with_context(
             Err(e) => {
                 mark_failed(task, e);
                 task.finished_at_ms = Some(now_ms());
-                push_event(task, "task_failed", json!({ "error": task.error }));
+                push_event(
+                    task,
+                    "task_failed",
+                    json!({ "error": task.error, "llmMs": llm_elapsed_ms }),
+                );
                 break;
             }
         };
@@ -1217,6 +1243,7 @@ pub fn run_agent_with_context(
                 "arguments": reply.tool_args,
                 "argsError": reply.args_error,
                 "usage": reply.usage,
+                "llmMs": llm_elapsed_ms,
             }),
         );
         messages.push(reply.assistant_message.clone());
@@ -1280,7 +1307,9 @@ pub fn run_agent_with_context(
                 break;
             }
             let remaining = total_cap - task.actions;
+            let exec_started = Instant::now();
             let outcome = codemode::execute_code(backend, &state, &code, remaining.min(20));
+            let exec_ms = exec_started.elapsed().as_millis() as u64;
             task.actions = task.actions.saturating_add(outcome.actions.len() as u32);
             for rec in &outcome.actions {
                 push_event(
@@ -1307,6 +1336,7 @@ pub fn run_agent_with_context(
                     "logs": outcome.logs,
                     "actions": outcome.actions.len(),
                     "observations": outcome.observations,
+                    "execMs": exec_ms,
                     "completed": outcome.completed.as_ref().map(|(success, message)| json!({
                         "success": success,
                         "message": message,
@@ -2605,6 +2635,22 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /v1/chat/completions "));
         assert!(request.to_lowercase().contains("authorization: bearer test-key"));
+    }
+
+    #[test]
+    fn task_status_separates_llm_wait_from_device_time() {
+        let mut task = create_task_record("g".into(), "emu".into(), "m".into(), false, 3);
+        task.started_at_ms = Some(1_000);
+        task.finished_at_ms = Some(4_000);
+        task.llm_ms = 2_500;
+        let status = task_status_json(&task);
+        assert_eq!(status["wallMs"], 3000);
+        assert_eq!(status["llmMs"], 2500);
+        assert_eq!(status["deviceMs"], 500);
+        task.llm_ms = 99_999;
+        let clamped = task_status_json(&task);
+        assert_eq!(clamped["llmMs"], 3000);
+        assert_eq!(clamped["deviceMs"], 0);
     }
 
     #[test]

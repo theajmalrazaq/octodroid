@@ -36,7 +36,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
-                                        Fixed-task benchmark: LLM calls, tokens, steps, wall-clock, success
+                                        Fixed-task benchmark: LLM calls, tokens, steps, wall/LLM/device ms, success
   octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision]
                  [--no-replay] [--replay-only] [--no-compile] <goal...>
                                         LLM Code Mode loop; successful runs compile to replay skills (replay-first)

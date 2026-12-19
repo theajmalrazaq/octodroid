@@ -53,6 +53,9 @@ pub struct RawOutcome {
     pub completion_tokens: u64,
     #[serde(default)]
     pub steps: u64,
+    /// Time spent waiting on LLM provider responses (0 for deterministic runs).
+    #[serde(default)]
+    pub llm_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -79,6 +82,12 @@ pub struct TaskResult {
     pub steps: u64,
     #[serde(default)]
     pub wall_ms: u64,
+    /// Time spent waiting on LLM provider responses.
+    #[serde(default)]
+    pub llm_ms: u64,
+    /// Wall-clock minus LLM wait: actual device/CLI execution time.
+    #[serde(default)]
+    pub device_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -106,6 +115,10 @@ pub struct BenchSummary {
     pub steps: u64,
     #[serde(default)]
     pub wall_ms: u64,
+    #[serde(default)]
+    pub llm_ms: u64,
+    #[serde(default)]
+    pub device_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +140,10 @@ pub struct SummaryDelta {
     pub steps: i64,
     #[serde(default)]
     pub wall_ms: i64,
+    #[serde(default)]
+    pub llm_ms: i64,
+    #[serde(default)]
+    pub device_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +166,10 @@ pub struct TaskDelta {
     pub steps: Option<i64>,
     #[serde(default)]
     pub wall_ms: Option<i64>,
+    #[serde(default)]
+    pub llm_ms: Option<i64>,
+    #[serde(default)]
+    pub device_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +343,7 @@ impl<'a> BenchExecutor for LiveBenchExecutor<'a> {
             prompt_tokens: 0,
             completion_tokens: 0,
             steps,
+            llm_ms: 0,
             error,
         })
     }
@@ -331,18 +353,11 @@ pub struct AgentBenchExecutor {
     pub command: String,
 }
 
-fn metric_u64(value: &Value, camel: &str, snake: &str) -> u64 {
-    value
-        .get(camel)
-        .or_else(|| value.get(snake))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
-
 pub fn parse_agent_outcome(value: &Value) -> Result<RawOutcome, String> {
     let success = value
         .get("success")
         .or_else(|| value.get("ok"))
+        .or_else(|| value.get("succeeded"))
         .and_then(Value::as_bool)
         .ok_or_else(|| "agent command output requires boolean 'success'".to_string())?;
     let error = value
@@ -357,12 +372,40 @@ pub fn parse_agent_outcome(value: &Value) -> Result<RawOutcome, String> {
                 Some("agent reported failure".to_string())
             }
         });
+    let usage = value.get("usage");
+    let top = |camel: &str, snake: &str| -> Option<u64> {
+        value
+            .get(camel)
+            .or_else(|| value.get(snake))
+            .and_then(Value::as_u64)
+    };
+    let from_usage = |camel: &str, snake: &str| -> Option<u64> {
+        usage
+            .and_then(|u| u.get(camel).or_else(|| u.get(snake)))
+            .and_then(Value::as_u64)
+    };
+    let llm_ms = top("llmMs", "llm_ms").unwrap_or_else(|| {
+        let wall = top("wallMs", "wall_ms").unwrap_or(0);
+        let device = top("deviceMs", "device_ms").unwrap_or(0);
+        if wall > 0 && device > 0 {
+            wall.saturating_sub(device)
+        } else {
+            0
+        }
+    });
     Ok(RawOutcome {
         success,
-        llm_calls: metric_u64(value, "llmCalls", "llm_calls"),
-        prompt_tokens: metric_u64(value, "promptTokens", "prompt_tokens"),
-        completion_tokens: metric_u64(value, "completionTokens", "completion_tokens"),
-        steps: metric_u64(value, "steps", "steps"),
+        llm_calls: top("llmCalls", "llm_calls")
+            .or_else(|| from_usage("requests", "requests"))
+            .unwrap_or(0),
+        prompt_tokens: top("promptTokens", "prompt_tokens")
+            .or_else(|| from_usage("promptTokens", "prompt_tokens"))
+            .unwrap_or(0),
+        completion_tokens: top("completionTokens", "completion_tokens")
+            .or_else(|| from_usage("completionTokens", "completion_tokens"))
+            .unwrap_or(0),
+        steps: top("steps", "steps").unwrap_or(0),
+        llm_ms,
         error,
     })
 }
@@ -413,6 +456,8 @@ pub fn summarize(tasks: &[TaskResult]) -> BenchSummary {
     let tokens: u64 = tasks.iter().map(|t| t.tokens).sum();
     let steps: u64 = tasks.iter().map(|t| t.steps).sum();
     let wall_ms: u64 = tasks.iter().map(|t| t.wall_ms).sum();
+    let llm_ms: u64 = tasks.iter().map(|t| t.llm_ms).sum();
+    let device_ms: u64 = tasks.iter().map(effective_device_ms).sum();
     let success_rate = if total == 0 {
         0.0
     } else {
@@ -429,6 +474,24 @@ pub fn summarize(tasks: &[TaskResult]) -> BenchSummary {
         tokens,
         steps,
         wall_ms,
+        llm_ms,
+        device_ms,
+    }
+}
+
+fn effective_device_ms(task: &TaskResult) -> u64 {
+    if task.device_ms == 0 && task.llm_ms == 0 && task.wall_ms > 0 {
+        task.wall_ms
+    } else {
+        task.device_ms
+    }
+}
+
+fn effective_summary_device_ms(summary: &BenchSummary) -> u64 {
+    if summary.device_ms == 0 && summary.llm_ms == 0 && summary.wall_ms > 0 {
+        summary.wall_ms
+    } else {
+        summary.device_ms
     }
 }
 
@@ -444,19 +507,27 @@ pub fn run_suite(
         let outcome = executor.execute(task);
         let wall_ms = start.elapsed().as_millis() as u64;
         let result = match outcome {
-            Ok(raw) => TaskResult {
-                id: task.id.clone(),
-                name: task.name.clone(),
-                package: task.package.clone(),
-                success: raw.success,
-                llm_calls: raw.llm_calls,
-                prompt_tokens: raw.prompt_tokens,
-                completion_tokens: raw.completion_tokens,
-                tokens: raw.prompt_tokens.saturating_add(raw.completion_tokens),
-                steps: raw.steps,
-                wall_ms,
-                error: raw.error,
-            },
+            Ok(raw) => {
+                let llm_ms = raw.llm_ms.min(wall_ms);
+                let device_ms = wall_ms.saturating_sub(llm_ms);
+                TaskResult {
+                    id: task.id.clone(),
+                    name: task.name.clone(),
+                    package: task.package.clone(),
+                    success: raw.success,
+                    llm_calls: raw.llm_calls,
+                    prompt_tokens: raw.prompt_tokens,
+                    completion_tokens: raw.completion_tokens,
+                    tokens: raw
+                        .prompt_tokens
+                        .saturating_add(raw.completion_tokens),
+                    steps: raw.steps,
+                    wall_ms,
+                    llm_ms,
+                    device_ms,
+                    error: raw.error,
+                }
+            }
             Err(err) => TaskResult {
                 id: task.id.clone(),
                 name: task.name.clone(),
@@ -468,6 +539,8 @@ pub fn run_suite(
                 tokens: 0,
                 steps: 0,
                 wall_ms,
+                llm_ms: 0,
+                device_ms: wall_ms,
                 error: Some(err),
             },
         };
@@ -504,6 +577,9 @@ pub fn compare_reports(current: &BenchReport, baseline: &BenchReport) -> Compari
         tokens: cs.tokens as i64 - bs.tokens as i64,
         steps: cs.steps as i64 - bs.steps as i64,
         wall_ms: cs.wall_ms as i64 - bs.wall_ms as i64,
+        llm_ms: cs.llm_ms as i64 - bs.llm_ms as i64,
+        device_ms: effective_summary_device_ms(cs) as i64
+            - effective_summary_device_ms(bs) as i64,
     };
     let baseline_by_id: BTreeMap<&str, &TaskResult> =
         baseline.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -522,6 +598,8 @@ pub fn compare_reports(current: &BenchReport, baseline: &BenchReport) -> Compari
                 tokens: Some(c.tokens as i64 - b.tokens as i64),
                 steps: Some(c.steps as i64 - b.steps as i64),
                 wall_ms: Some(c.wall_ms as i64 - b.wall_ms as i64),
+                llm_ms: Some(c.llm_ms as i64 - b.llm_ms as i64),
+                device_ms: Some(effective_device_ms(c) as i64 - effective_device_ms(b) as i64),
             });
         } else {
             tasks.push(TaskDelta {
@@ -534,6 +612,8 @@ pub fn compare_reports(current: &BenchReport, baseline: &BenchReport) -> Compari
                 tokens: None,
                 steps: None,
                 wall_ms: None,
+                llm_ms: None,
+                device_ms: None,
             });
         }
     }
@@ -549,6 +629,8 @@ pub fn compare_reports(current: &BenchReport, baseline: &BenchReport) -> Compari
                 tokens: None,
                 steps: None,
                 wall_ms: None,
+                llm_ms: None,
+                device_ms: None,
             });
         }
     }
@@ -593,7 +675,7 @@ fn format_rate(rate: f64) -> String {
 pub fn render_table(report: &BenchReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "suite={} label={} tasks={} passed={} failed={} successRate={} llmCalls={} tokens={} steps={} wallMs={}\n",
+        "suite={} label={} tasks={} passed={} failed={} successRate={} llmCalls={} tokens={} steps={} wallMs={} llmMs={} deviceMs={}\n",
         report.suite,
         report.label,
         report.summary.total,
@@ -603,14 +685,16 @@ pub fn render_table(report: &BenchReport) -> String {
         report.summary.llm_calls,
         report.summary.tokens,
         report.summary.steps,
-        report.summary.wall_ms
+        report.summary.wall_ms,
+        report.summary.llm_ms,
+        report.summary.device_ms
     ));
     out.push_str(
-        "task\tok\tllmCalls\tpromptTokens\tcompletionTokens\ttokens\tsteps\twallMs\terror\n",
+        "task\tok\tllmCalls\tpromptTokens\tcompletionTokens\ttokens\tsteps\twallMs\tllmMs\tdeviceMs\terror\n",
     );
     for t in &report.tasks {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             t.id,
             if t.success { "yes" } else { "no" },
             t.llm_calls,
@@ -619,6 +703,8 @@ pub fn render_table(report: &BenchReport) -> String {
             t.tokens,
             t.steps,
             t.wall_ms,
+            t.llm_ms,
+            t.device_ms,
             clean_error(t.error.as_deref())
         ));
     }
@@ -627,25 +713,29 @@ pub fn render_table(report: &BenchReport) -> String {
             "\ncomparison vs {} (current - baseline)\n",
             cmp.baseline_label
         ));
-        out.push_str("task\tsuccess\tllmCalls\ttokens\tsteps\twallMs\n");
+        out.push_str("task\tsuccess\tllmCalls\ttokens\tsteps\twallMs\tllmMs\tdeviceMs\n");
         for t in &cmp.tasks {
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 t.id,
                 t.success,
                 format_opt_signed(t.llm_calls),
                 format_opt_signed(t.tokens),
                 format_opt_signed(t.steps),
-                format_opt_signed(t.wall_ms)
+                format_opt_signed(t.wall_ms),
+                format_opt_signed(t.llm_ms),
+                format_opt_signed(t.device_ms)
             ));
         }
         out.push_str(&format!(
-            "TOTAL\t{}\t{}\t{}\t{}\t{}\n",
+            "TOTAL\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             format_signed(cmp.summary.passed),
             format_signed(cmp.summary.llm_calls),
             format_signed(cmp.summary.tokens),
             format_signed(cmp.summary.steps),
-            format_signed(cmp.summary.wall_ms)
+            format_signed(cmp.summary.wall_ms),
+            format_signed(cmp.summary.llm_ms),
+            format_signed(cmp.summary.device_ms)
         ));
     }
     out
@@ -654,7 +744,7 @@ pub fn render_table(report: &BenchReport) -> String {
 pub fn render_markdown(report: &BenchReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Benchmark `{}` ({}): {}/{} passed ({:.1}%), LLM calls {}, tokens {}, steps {}, wall-clock {} ms.\n\n",
+        "Benchmark `{}` ({}): {}/{} passed ({:.1}%), LLM calls {}, tokens {}, steps {}, wall-clock {} ms (LLM wait {} ms, device {} ms).\n\n",
         report.suite,
         report.label,
         report.summary.passed,
@@ -663,55 +753,65 @@ pub fn render_markdown(report: &BenchReport) -> String {
         report.summary.llm_calls,
         report.summary.tokens,
         report.summary.steps,
-        report.summary.wall_ms
+        report.summary.wall_ms,
+        report.summary.llm_ms,
+        report.summary.device_ms
     ));
-    out.push_str("| Task | Success | LLM calls | Tokens | Steps | Wall-clock (ms) | Error |\n");
-    out.push_str("|---|---:|---:|---:|---:|---:|---|\n");
+    out.push_str("| Task | Success | LLM calls | Tokens | Steps | Wall-clock (ms) | LLM wait (ms) | Device (ms) | Error |\n");
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
     for t in &report.tasks {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             t.id,
             if t.success { "pass" } else { "fail" },
             t.llm_calls,
             t.tokens,
             t.steps,
             t.wall_ms,
+            t.llm_ms,
+            t.device_ms,
             clean_error(t.error.as_deref()).replace('|', "\\|")
         ));
     }
     out.push_str(&format!(
-        "| **Total** | **{}/{}** | **{}** | **{}** | **{}** | **{}** | |\n",
+        "| **Total** | **{}/{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** | |\n",
         report.summary.passed,
         report.summary.total,
         report.summary.llm_calls,
         report.summary.tokens,
         report.summary.steps,
-        report.summary.wall_ms
+        report.summary.wall_ms,
+        report.summary.llm_ms,
+        report.summary.device_ms
     ));
     if let Some(cmp) = &report.comparison {
         out.push_str(&format!(
             "\n### Comparison vs `{}` (current - baseline)\n\n",
             cmp.baseline_label
         ));
-        out.push_str("| Task | Success | ΔLLM calls | ΔTokens | ΔSteps | ΔWall-clock (ms) |\n");
-        out.push_str("|---|---:|---:|---:|---:|---:|\n");
+        out.push_str("| Task | Success | ΔLLM calls | ΔTokens | ΔSteps | ΔWall-clock (ms) | ΔLLM wait (ms) | ΔDevice (ms) |\n");
+        out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
         for t in &cmp.tasks {
             out.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 t.id,
                 t.success,
                 format_opt_signed(t.llm_calls),
                 format_opt_signed(t.tokens),
                 format_opt_signed(t.steps),
-                format_opt_signed(t.wall_ms)
+                format_opt_signed(t.wall_ms),
+                format_opt_signed(t.llm_ms),
+                format_opt_signed(t.device_ms)
             ));
         }
         out.push_str(&format!(
-            "| **Total** | | **{}** | **{}** | **{}** | **{}** |\n",
+            "| **Total** | | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |\n",
             format_signed(cmp.summary.llm_calls),
             format_signed(cmp.summary.tokens),
             format_signed(cmp.summary.steps),
-            format_signed(cmp.summary.wall_ms)
+            format_signed(cmp.summary.wall_ms),
+            format_signed(cmp.summary.llm_ms),
+            format_signed(cmp.summary.device_ms)
         ));
     }
     out
@@ -724,9 +824,11 @@ fn usage() -> String {
      \x20                  [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>]\n\
      \x20                  [--fast] [--recover] [--until-surprise] [--on-unexpected stop|dismiss|ask]\n\
      \x20                  [--list]\n\
-     Runs fixed tasks and reports per-task LLM calls, tokens, steps, wall-clock and success.\n\
+     Runs fixed tasks and reports per-task LLM calls, tokens, steps, wall-clock,\n\
+     LLM response wait, device time (wall-clock minus LLM wait) and success.\n\
      Without --agent-cmd, tasks run through the deterministic CLI stack (0 LLM calls/tokens).\n\
-     --agent-cmd receives each task JSON on stdin and must print JSON: {success, llmCalls, promptTokens, completionTokens, steps, error?}."
+     --agent-cmd receives each task JSON on stdin and must print JSON: {success, llmCalls, promptTokens, completionTokens, steps, llmMs?, error?}.\n\
+     Compare reports with deviceMs to compare execution time without AI response wait."
         .to_string()
 }
 
@@ -1003,6 +1105,7 @@ mod tests {
                     prompt_tokens: 0,
                     completion_tokens: 0,
                     steps: 2,
+                    llm_ms: 0,
                     error: None,
                 }),
                 Ok(RawOutcome {
@@ -1011,6 +1114,7 @@ mod tests {
                     prompt_tokens: 100,
                     completion_tokens: 40,
                     steps: 3,
+                    llm_ms: 0,
                     error: Some("boom".into()),
                 }),
             ]),
@@ -1028,6 +1132,11 @@ mod tests {
         assert_eq!(current.tasks[0].tokens, 0);
         assert_eq!(current.tasks[1].tokens, 140);
         assert_eq!(current.tasks[1].error.as_deref(), Some("boom"));
+        for t in &current.tasks {
+            assert_eq!(t.llm_ms, 0);
+            assert_eq!(t.device_ms, t.wall_ms);
+        }
+        assert_eq!(current.summary.device_ms, current.summary.wall_ms);
 
         let baseline = BenchReport {
             suite: "sample".into(),
@@ -1045,6 +1154,8 @@ mod tests {
                     tokens: 70,
                     steps: 4,
                     wall_ms: 500,
+                    llm_ms: 200,
+                    device_ms: 300,
                     error: None,
                 },
                 TaskResult {
@@ -1058,6 +1169,8 @@ mod tests {
                     tokens: 140,
                     steps: 3,
                     wall_ms: 600,
+                    llm_ms: 100,
+                    device_ms: 500,
                     error: None,
                 },
             ],
@@ -1072,6 +1185,8 @@ mod tests {
                 tokens: 210,
                 steps: 7,
                 wall_ms: 1100,
+                llm_ms: 300,
+                device_ms: 800,
             },
             comparison: None,
         };
@@ -1080,27 +1195,80 @@ mod tests {
         assert_eq!(cmp.summary.llm_calls, -1);
         assert_eq!(cmp.summary.tokens, -70);
         assert_eq!(cmp.summary.steps, -2);
+        assert_eq!(cmp.summary.llm_ms, -300);
+        assert_eq!(
+            cmp.summary.device_ms,
+            current.summary.device_ms as i64 - 800
+        );
         assert_eq!(cmp.tasks[0].success, "improved");
         assert_eq!(cmp.tasks[1].success, "regressed");
         assert_eq!(cmp.tasks[0].steps, Some(-2));
         assert_eq!(cmp.tasks[0].tokens, Some(-70));
+        assert_eq!(cmp.tasks[0].llm_ms, Some(-200));
+        assert_eq!(
+            cmp.tasks[0].device_ms,
+            Some(current.tasks[0].device_ms as i64 - 300)
+        );
 
         let table = render_table(&current);
         assert!(table.contains("task\tok\tllmCalls\tpromptTokens"));
+        assert!(table.contains("\tsteps\twallMs\tllmMs\tdeviceMs\terror"));
         assert!(table.contains("t1\tyes\t0\t0\t0\t0\t2\t"));
         assert!(table.contains("t2\tno\t2\t100\t40\t140\t3\t"));
+        assert!(table.contains("wallMs="));
+        assert!(table.contains("llmMs=0 deviceMs="));
         let md = render_markdown(&current);
         assert!(
             md.contains(
-                "| Task | Success | LLM calls | Tokens | Steps | Wall-clock (ms) | Error |"
+                "| Task | Success | LLM calls | Tokens | Steps | Wall-clock (ms) | LLM wait (ms) | Device (ms) | Error |"
             ),
             "{md}"
         );
         assert!(md.contains("| t2 | fail | 2 | 140 | 3 |"));
+        assert!(md.contains("LLM wait 0 ms, device"));
         let mut with_cmp = current.clone();
         with_cmp.comparison = Some(cmp);
-        assert!(render_markdown(&with_cmp).contains("### Comparison vs `before`"));
-        assert!(render_table(&with_cmp).contains("comparison vs before"));
+        let md_cmp = render_markdown(&with_cmp);
+        assert!(md_cmp.contains("### Comparison vs `before`"));
+        assert!(md_cmp.contains("ΔLLM wait (ms)"));
+        assert!(md_cmp.contains("ΔDevice (ms)"));
+        let table_cmp = render_table(&with_cmp);
+        assert!(table_cmp.contains("comparison vs before"));
+        assert!(table_cmp.contains("task\tsuccess\tllmCalls\ttokens\tsteps\twallMs\tllmMs\tdeviceMs"));
+    }
+
+    #[test]
+    fn run_suite_separates_llm_wait_from_device_time() {
+        let suite = BenchSuite {
+            name: "timing".into(),
+            description: String::new(),
+            tasks: vec![BenchTask {
+                id: "t".into(),
+                name: "T".into(),
+                package: None,
+                steps: vec!["back".into()],
+                expect: None,
+            }],
+        };
+        let mut executor = FakeExecutor {
+            outcomes: std::collections::VecDeque::from([Ok(RawOutcome {
+                success: true,
+                llm_calls: 1,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                steps: 1,
+                llm_ms: 1000,
+                error: None,
+            })]),
+        };
+        let report = run_suite(&mut executor, &suite, "llm", 1);
+        let task = &report.tasks[0];
+        // LLM wait cannot exceed measured wall-clock; device time is the remainder.
+        assert_eq!(task.llm_ms, task.wall_ms);
+        assert_eq!(task.device_ms, 0);
+        assert_eq!(task.wall_ms, task.llm_ms + task.device_ms);
+        assert_eq!(report.summary.llm_ms, task.llm_ms);
+        assert_eq!(report.summary.device_ms, 0);
     }
 
     #[test]
@@ -1110,7 +1278,8 @@ mod tests {
             "llmCalls": 3,
             "prompt_tokens": 120,
             "completionTokens": 45,
-            "steps": 4
+            "steps": 4,
+            "llmMs": 900
         }))
         .unwrap();
         assert!(outcome.success);
@@ -1118,9 +1287,30 @@ mod tests {
         assert_eq!(outcome.prompt_tokens, 120);
         assert_eq!(outcome.completion_tokens, 45);
         assert_eq!(outcome.steps, 4);
+        assert_eq!(outcome.llm_ms, 900);
         assert!(parse_agent_outcome(&json!({"steps": 1})).is_err());
         let failed = parse_agent_outcome(&json!({"success": false})).unwrap();
         assert_eq!(failed.error.as_deref(), Some("agent reported failure"));
+
+        // `octodroid task` output shape: succeeded + usage + wallMs/deviceMs.
+        let task_shape = parse_agent_outcome(&json!({
+            "succeeded": true,
+            "steps": 4,
+            "wallMs": 106381,
+            "deviceMs": 4550,
+            "usage": {
+                "requests": 4,
+                "promptTokens": 16209,
+                "completionTokens": 763,
+                "totalTokens": 16972
+            }
+        }))
+        .unwrap();
+        assert!(task_shape.success);
+        assert_eq!(task_shape.llm_calls, 4);
+        assert_eq!(task_shape.prompt_tokens, 16209);
+        assert_eq!(task_shape.completion_tokens, 763);
+        assert_eq!(task_shape.llm_ms, 101831);
 
         let response = json!({
             "ok": true,
@@ -1137,7 +1327,7 @@ mod tests {
     #[test]
     fn agent_command_executor_reads_json_stdout() {
         let mut executor = AgentBenchExecutor {
-            command: "cat >/dev/null; printf '%s' '{\"success\":true,\"llmCalls\":1,\"promptTokens\":10,\"completionTokens\":5,\"steps\":2}'".into(),
+            command: "cat >/dev/null; printf '%s' '{\"success\":true,\"llmCalls\":1,\"promptTokens\":10,\"completionTokens\":5,\"steps\":2,\"llmMs\":5000}'".into(),
         };
         let task = BenchTask {
             id: "t".into(),
@@ -1151,5 +1341,6 @@ mod tests {
         assert_eq!(outcome.llm_calls, 1);
         assert_eq!(outcome.prompt_tokens + outcome.completion_tokens, 15);
         assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.llm_ms, 5000);
     }
 }

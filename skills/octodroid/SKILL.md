@@ -52,7 +52,7 @@ octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [-
 octodroid goto "<A > B>" [--app <pkg>] [--dry-run]  # breadcrumb path-find through screen graph
 octodroid graph [--app <pkg>]       # inspect cached screen graph
 octodroid bench [--tasks file.json] [--format json|table|markdown] [--compare baseline.json] [--save report.json] [--agent-cmd <cmd>] [--list]
-                                    # fixed-task benchmark: LLM calls, tokens, steps, wallMs, success
+                                    # fixed-task benchmark: LLM calls, tokens, steps, wallMs, llmMs, deviceMs, success
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
 octodroid watch --list | --cancel [id]
 octodroid watch --rules [--enable id | --disable id]  # toggle built-in interruption dismissal
