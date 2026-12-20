@@ -1,29 +1,39 @@
 # Octodroid
 
-Octodroid controls a real Android phone from the shell through a native Rust CLI (`octodroid`) and an on-device Android app using `AccessibilityService`. Its agent loop is live LLM-driven Code Mode with SSE streaming: the model reads the current phone screen and decides every step. There is no replay, no compiled skill system, no Maestro/flow runner, and no deterministic step scripting.
+Octodroid gives any AI agent (**Claude Code**, **Codex**, **Antigravity**, **Cursor**) a single fast shell command (`octodroid do`) to control a real Android phone through a native Rust CLI and an on-device Android app using `AccessibilityService`. No built-in LLM API keys, no custom streaming loops, no MCP tool bloat, and no hardcoded replay scripts.
 
 ## What is this project?
 
-- **Native Rust CLI (`octodroid`)** — no Python runtime, Node server, or MCP server required.
+- **One high-leverage command (`octodroid do`)** — runs 1–5 complete OctoScript steps on the phone, resolves labels (`click("Display")`, `fill("Search", "wifi")`, `scroll_to("About", "down")`) at runtime, and returns `{ok, error, failedStatement, logs, actions, screen}` in **one** call.
+- **Native Rust CLI (`octodroid`)** — no Python runtime, Node server, or MCP server required; routes through a local keep-alive daemon.
 - **On-device Android bridge** — reads the accessibility hierarchy and dispatches taps, text input, scrolling, and gestures directly through `AccessibilityService`.
-- **Live streaming LLM agent (`octodroid task`)** — every turn requests SSE `stream: true` from an OpenAI-compatible model, parses streamed OctoScript, runs side-effect-free statements early, buffers device actions until the block is complete, and returns compact screen diffs + logs + errors to the model.
-- **Compact context** — 60-node observation cap, 60-char labels, no coordinates in the model text, modal subtree filtering, repeated-node collapse, compact diffs with a large-change fallback, bounded history pruning, and `chars / 4` prompt-token estimates in `--timing`.
-- **Device speed controls** — `--batch` groups consecutive actions into one `/act` request; short event-driven settle defaults; per-request settle overrides; frame-hash cache for tier-2 vision.
+- **Compact context & error hints** — compact screen after `launch`/`open_url` or failure, compact diff after normal in-app actions, and structured scroll failure reasons (`no_scrollable_node`, `end_of_list`, `no_change`, `gesture_failed`) with up to 20 visible labels and a hint line.
+- **OctoScript (no closures)** — `let`/`const`, `if`/`else`, `for`, `for...of`, `for...in`, `while`, `break`/`continue`, template strings `` `${expr}` ``, arrays/strings (`.length`, `.push`, `.includes`, `.indexOf`, `.slice`, `.join`, `.toLowerCase`, `.trim`), `MAX_LOOP_ITERS = 200`, and clear unsupported-syntax errors with examples.
 - **Vision fallback** — on-device ML Kit OCR and optional ONNX detector/visual boxes are merged into `/nodes?tier2=1`, tagged with `source` and `confidence`, with IoU > 0.5 duplicate filtering.
 - **Security controls** — pairing tokens, constant-time auth, app allowlists (global + per-token), rate limits, audit log, and on-phone **Deny / Allow** SafetyGate confirmations for payment, send/publish, install, and other risky actions.
-- **Works with physical phones, emulators, or hosted Android instances** over Wi-Fi, USB port forwarding, or an optional public HTTPS tunnel.
-- **Free and open source (Apache 2.0)** — no per-action fee or hosted service.
+- **Free and open source (Apache 2.0)** — works with physical phones, emulators, or hosted Android instances over Wi-Fi, USB port forwarding, or an optional HTTPS tunnel.
 
 ## How it works
 
-1. **Observe** — the Android app reads the active accessibility tree (with tier-2 OCR/detector fallback for sparse/canvas screens). The CLI fetches a compact indexed tree via `/nodes`.
-2. **Stream** — `octodroid task` sends the compact history + task goal to the model with `stream: true`.
-3. **Execute** — `StatementSplitter` finds complete OctoScript statements as SSE code arrives. Safe statements (`ui`, `find`, `wait`, `wait_for_text`, `scroll`, `log`) run immediately; actions are buffered until the full block is parsed, then executed through `/act` with SafetyGate, scope, rate limits, and audit checks.
-4. **Return compact result** — the CLI observes the updated screen once, sends a compact diff, `log()` output, action/observation counts, and any failure statement/error back to the model.
-5. **Repeat** — loop until `complete(...)`, max steps, cancellation, action budget, or error.
-6. **Hand off** — `ask_human` pauses inside OctoScript for manual steps; risky actions wait for on-phone confirmation.
+1. **Agent invokes `octodroid do`** — Claude Code, Codex, or Antigravity sends 1–5 complete OctoScript steps using the tiny [SKILL.md](skills/octodroid/SKILL.md).
+2. **Runtime target resolution** — `click("Display")` and `scroll_to("About", "down")` resolve against the live screen on the phone, avoiding extra `dump` → `find` → `click` explore turns.
+3. **On-device execution** — `/act` runs with `SafetyGate`, app scope, rate limits, and audit logging. `--batch` groups consecutive standalone actions into one `/act` request.
+4. **Compact screen response** — returns `{ok, error, failedStatement, logs, actions, screen}` in the same call (no separate `dump` required).
+5. **Hand off** — `ask_human(reason)` pauses for manual steps; risky actions wait for on-phone confirmation.
 
-**Key design choice:** normal UI steps use the accessibility tree rather than screenshots. When the tree is sparse or empty (games, canvas, some WebViews), tier-2 OCR/detector nodes are merged and tagged so the model knows they are less reliable.
+## Skills & open-source datasets
+
+Octodroid uses the portable `SKILL.md` progressive-disclosure pattern — skills provide lightweight context for the LLM to reason with, **never** deterministic replay scripts or hardcoded per-app flows. Our minimal always-loaded skill lives at [skills/octodroid/SKILL.md](skills/octodroid/SKILL.md).
+
+Open-source projects and datasets that inform Octodroid's skill format and mobile-agent evaluation:
+
+- **[droidrun/skills](https://github.com/droidrun/skills)** — portable `SKILL.md` format for AI agents controlling Android/iOS devices.
+- **[AndroidWorld](https://github.com/google-research/android_world)** (Google Research) — 116 parameterized tasks across 20 real Android apps with state-based verification.
+- **[DroidTask / AutoDroid](https://github.com/MobileLLM/AutoDroid)** — 158 tasks across 13 popular apps with UI hierarchies and action sequences.
+- **AndroidControl** — long-horizon Android trajectories with accessibility trees.
+- **[Android in the Wild (AITW)](https://huggingface.co/datasets/leosltl/Android-in-the-Wild)** (Hugging Face) — ~715k human-demonstrated episodes across ~30k unique instructions (Android 10–13).
+
+Architecture guided by mobile/GUI agent research: **AutoDroid-V2** and **CodeAct** (short code-as-action over chatty atomic tool calls), **Step-GUI / GUI-MCP** and **CoAct-1** (single high-leverage boundary over fragmented MCP tools), **BlinkAgent** (compact accessibility-tree observations to avoid prefill bloat), **MobileExplorer** (local runtime resolution with fast failure hints), and **V-Droid** (minimizing round-trips beats token streaming).
 
 ## Commands
 
@@ -34,28 +44,19 @@ octodroid tokens [list | create <label> [--app <pkg>]... | revoke <id> | rotate]
 octodroid scope [show | set <pkg>... | clear]
 octodroid audit [--since <seq>] [--limit <n>]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
-octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] [--timing] [--batch] <goal...>
-octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
+octodroid do [--batch] [--max-actions N] <code | ->
 octodroid status | apps | dump | ui [--json] [--tier2] | screenshot [--grid] [--som] [path]
 octodroid ocr | unlock | canvas | canvas pixel | canvas region | watch | daemon
 octodroid sdk
 ```
 
-Task flags: `--keep-observations N`, `--keep-exchanges N`, `--actions-per-block N`, `--observations-per-block N`. See [CLI Reference](docs/CLI.md) for details.
+See [CLI Reference](docs/CLI.md) for details.
 
 ## Security and safety
 
 Every bridge request requires a per-device pairing token (`Authorization: Bearer ...`). `octodroid tokens` manages scoped tokens, rotation, and revocation; `octodroid scope` sets the device-wide app allowlist (intersected with per-token allowlists); `octodroid audit` reads the on-device audit log. Requests and action batches are rate-limited, and auth failures are logged.
 
 Risky actions are never silently executed: the on-device `SafetyGate` asks the human on the phone with a **Deny / Allow** overlay before clicking payment/purchase/checkout, send/post/publish/submit, or install/update/uninstall controls; before clicks in payment/banking apps; before coordinate taps or Enter in messaging apps; before `.apk`, `mailto:`, or `sms:` URLs; and before launching an app store/installer. Confirmation times out to deny after ~120 seconds. Ordinary navigation, search, and typing are not gated.
-
-```bash
-octodroid tokens list
-octodroid tokens create laptop --app com.android.settings --app com.android.chrome
-octodroid tokens rotate
-octodroid scope set com.android.settings com.android.chrome
-octodroid audit --since 0 --limit 50
-```
 
 ## Vision fallback and games
 

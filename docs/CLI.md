@@ -1,6 +1,6 @@
 # Octodroid CLI Reference
 
-Reference for the `octodroid` Rust CLI. Octodroid drives a real Android phone through the Octodroid Android app's `AccessibilityService` bridge. The task loop is live and LLM-driven only: no replay, no compiled skills, no Maestro/flow runner, no deterministic step scripts.
+Reference for the `octodroid` Rust CLI. Octodroid gives any AI agent (Claude Code, Codex, Antigravity, Cursor) a single fast shell tool (`octodroid do`) to drive a real Android phone through the Octodroid Android app's `AccessibilityService` bridge. There are no built-in LLM keys, no SSE streaming loops, no MCP tool bloat, and no hardcoded app recipes.
 
 ## Commands
 
@@ -18,12 +18,8 @@ octodroid audit [--since <seq>] [--limit <n>]
                                       # Read the on-device bridge audit log (JSON)
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers for setup/debugging
-octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] [--timing] [--batch]
-               [--keep-observations N] [--keep-exchanges N]
-               [--actions-per-block N] [--observations-per-block N] <goal...>
-                                      # Live LLM Code Mode loop; always SSE streaming
-octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]
-                                      # Persisted tasks/trajectories under ~/.octodroid_tasks
+octodroid do [--batch] [--max-actions N] <code | ->
+                                      # Run short OctoScript/actions and return compact screen in one call
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -49,40 +45,18 @@ octodroid watch --disable <rule>      # Disable an interruption rule
 octodroid sdk                         # Print the built-in CLI cheatsheet
 ```
 
-## Task loop (`octodroid task`)
-
-The task loop is always live LLM execution:
+## Executing actions (`octodroid do`)
 
 ```text
-observe phone → stream SSE Code Mode program → run safe statements early → run buffered actions → compact screen diff result → repeat
+octodroid do [--batch] [--max-actions N] <code | ->
 ```
 
-- Every turn requests `stream: true` from the OpenAI-compatible endpoint and parses SSE `data:` events with `serde_json`.
-- Streamed OctoScript is split into complete top-level statements with lookahead for `}` / `else`.
-- Side-effect-free statements (`ui`/`observe`, `find`/`find_all`, `wait`, `wait_for_text`, `scroll`, `log`) execute as they arrive.
-- Device actions (`click`, `long_click`, `fill`, `tap`, `tap_pct`, `drag`, `swipe`, `launch`, `open_url`, `press`, `ask_human`, etc.) are buffered until the full block arrives, then executed in order.
-- A script error or failed check stops reading the stream, closes the request, and returns partial code plus the error to the model.
-- There is no saved-skill lookup, no skill compilation, and no deterministic replay.
-
-### Flags
-
-- `--model <name>` / `--llm-url <url>` — override LLM settings from environment.
-- `--max-steps N` — maximum model turns (default 50).
-- `--vision` — attach a JPEG screenshot to each observation.
-- `--timing` — print per-step phase timings and a summary table (stderr), including `observe_ms`, `act_http_ms`, `settle_ms`, `diff_ms`, `llm_ms`, `total_ms`, `tokens_in`, `tokens_out`, `est_prompt_tokens`, `actions`, `act_requests`.
-- `--batch` — group consecutive standalone actions into one `/act` request; the phone stops on the first failure and returns `failedIndex`.
-- `--keep-observations N` — recent full observations kept in history (default 2).
-- `--keep-exchanges N` — recent assistant/tool exchanges kept in history (default 4).
-- `--actions-per-block N` — actions allowed in one `run_code` block (default 20).
-- `--observations-per-block N` — observations allowed in one `run_code` block (default 40).
-
-### Observations and context
-
-- First observation: compact indexed tree (60-node cap, 60-char labels, no coordinates, empty non-interactive nodes skipped, repeated identical siblings collapsed as `... x N`, modal/dialog screens reduced to that subtree).
-- Later observations: compact `format_diff` output (`added/removed/changed/unchanged`, `+`/`-`/`~` lines, package + count); falls back to the full compact tree when more than 60% of nodes changed.
-- History pruning replaces older observations with `[older screen omitted]` and keeps a one-line `Earlier steps:` log of dropped tool exchanges.
-- Synthetic vision nodes are tagged with source and confidence, e.g. `[ocr 0.85]` or `[detector 0.85]`.
-- `est_prompt_tokens` is estimated as request characters / 4 and printed per turn with `--timing`.
+- Runs 1–5 complete OctoScript steps against the phone in one call (pass `-` to read from stdin).
+- Resolves string targets (`click("Display")`, `long_click("...")`, `fill("Search", "wifi")`, `scroll_to("About", "down")`) at runtime against the live screen so agents skip unnecessary `dump` → `find` → `click` turns.
+- Returns `{ok, error, failedStatement, logs, actions, screen}` in the same response.
+- After `launch` / `open_url` or on failure, returns the full compact screen; after normal in-app actions, returns the compact diff.
+- On scroll failure, returns `scroll_failed reason=<no_scrollable_node|end_of_list|no_change|gesture_failed> hint="..." visible=[...]` with up to 20 visible labels.
+- `--batch` groups consecutive standalone actions into one `/act` request.
 
 ### OctoScript
 
@@ -90,19 +64,13 @@ Builtins:
 
 - `ui()` / `observe()` → `{package, width, height, count, nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}`
 - `find(text)` / `find_all(text)`
-- `click(index)`, `long_click(index)`, `fill(index, text)`
-- `tap(x,y)`, `tap_pct(x,y)`, `drag(x1,y1,x2,y2,ms?)`, `scroll("up"|"down")`, `swipe(...)`
+- `click(label_or_index)`, `long_click(label_or_index)`, `fill(label_or_index, text)`
+- `scroll("up"|"down")`, `scroll_to(label, "up"|"down"?)`, `tap(x,y)`, `tap_pct(x,y)`, `drag(x1,y1,x2,y2,ms?)`, `swipe(...)`
 - `launch(app)`, `open_url(url)`, `press("back"|"home"|"recents"|"enter"|"hide_keyboard")`
 - `wait(ms)`, `wait_for_text(text, timeoutMs?)`, `ask_human(reason)`, `log(value)`, `complete(success, message)`
 - `lower`, `upper`, `contains`, `len`
 
-Language: `let`/`const`, assignments, `++`/`--`, `if`/`else`, `for`, `while`, `break`/`continue`, `return`, arrays/indexing/`.length`, arithmetic/comparison/logical operators, ternary.
-
-### Persistence
-
-`~/.octodroid_tasks/<task-id>.json` (override `OCTODROID_TASKS_DIR`) stores config, status, message/error, steps/actions, timing, usage, and trajectory events (`task_started`, `observation`, `model_response`, `code_action`, `code_result`, `complete`, ...).
-
-`tasks stop <id>` writes a cancel marker checked before each turn. `tasks send <id> "message"` queues steering text injected before the next turn.
+Language: `let`/`const`, assignments, `++`/`--`, `if`/`else`, `for`, `for...of`, `for...in`, `while`, `break`/`continue`, `return`, template strings `` `${expr}` ``, arrays/indexing, `.length`/`.push`/`.includes`/`.indexOf`/`.slice`/`.join`/`.toLowerCase`/`.trim`, arithmetic/comparison/logical operators, ternary. No closures/arrow functions. Loops are capped at `MAX_LOOP_ITERS = 200`.
 
 ## Security and safety
 
@@ -130,9 +98,7 @@ When the accessibility tree is sparse or empty, `/nodes?tier2=1` merges:
 2. OCR text blocks from ML Kit (`source: "ocr"`, `confidence: 0.85`).
 3. Detector boxes from the optional ONNX icon detector, gradient visual boxes, or templates (`source: "detector"` with confidence).
 
-Synthetic nodes overlapping a real tree node above IoU 0.5 are dropped. OCR and detection run concurrently, and results are cached by frame hash to skip unchanged frames. The ONNX `icon_detect` model is AGPL-3.0 and stays opt-in via `mobile/scripts/fetch-icon-detect.sh`; it is not bundled.
-
-`octodroid canvas` and `octodroid ui --tier2` inspect the merged view; `octodroid screenshot --grid --som` produces annotated captures.
+Synthetic nodes overlapping a real tree node above IoU 0.5 are dropped. `octodroid canvas` and `octodroid ui --tier2` inspect the merged view; `octodroid screenshot --grid --som` produces annotated captures.
 
 ## On-device watchers
 
@@ -152,30 +118,4 @@ octodroid watch --rules
 | `OCTODROID_URL` / `OCTODROID_TOKEN` | Connection override without a saved profile |
 | `OCTODROID_CONFIG` | Override bridge config path |
 | `OCTODROID_DEVICE` | Default named device profile |
-| `OCTODROID_TASKS_DIR` | Task JSON/trajectory directory |
-| `OCTODROID_LLM_KEY` / `OPENAI_API_KEY` | LLM API key for `task` |
-| `OCTODROID_LLM_URL` / `OPENAI_BASE_URL` | OpenAI-compatible base URL |
-| `OCTODROID_LLM_MODEL` / `OPENAI_MODEL` | Model name |
 | `OCTODROID_TIMEOUT_SECS` | CLI HTTP timeout (default 300) |
-
-## Recipes
-
-```bash
-# Open-ended live LLM task
-octodroid task "Open Settings, search for About phone, and report the Android version"
-
-# Inspect a running/finished task
-octodroid tasks list
-octodroid tasks show <task-id>
-octodroid tasks trajectory <task-id>
-
-# Pure screen inspection
-octodroid ui --json
-octodroid ui --tier2
-octodroid dump
-octodroid screenshot --grid --som /tmp/screen.jpg
-
-# Canvas/game style screen
-octodroid canvas --out /tmp/canvas.jpg
-octodroid canvas pixel 500,500
-```

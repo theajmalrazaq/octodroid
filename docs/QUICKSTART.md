@@ -1,6 +1,6 @@
 # Octodroid Quick Start
 
-Get the Android app running, pair the Rust CLI, and run live LLM-driven phone tasks. For all commands and flags, see [CLI Reference](CLI.md).
+Get the Android app running, pair the Rust CLI, and give any AI agent (Claude Code, Codex, Antigravity, Cursor) one fast command to drive the phone. Zero LLM API keys, zero MCP tool bloat, zero hardcoded app recipes. For all commands and flags, see [CLI Reference](CLI.md).
 
 ## 1. Install the Android app
 
@@ -23,22 +23,12 @@ Pairing tokens are per-device and managed from the CLI: `octodroid tokens list`,
 ## 3. Drive the phone
 
 ```bash
-octodroid apps
+octodroid do 'launch("Settings"); scroll_to("Display", "down"); click("Display");'
 octodroid dump
 octodroid ui --json
 ```
 
-Run live LLM agent tasks (always SSE streaming; no replay/skills):
-
-```bash
-export OCTODROID_LLM_KEY=...
-export OCTODROID_LLM_URL=https://api.openai.com/v1
-export OCTODROID_LLM_MODEL=gpt-4o-mini
-octodroid task --timing --batch "Open Settings, search for About phone, and report the Android version"
-octodroid tasks trajectory <task-id>
-```
-
-The model reads the phone screen, streams OctoScript, executes safe statements early, runs buffered device actions, and receives compact UI diffs back after each block.
+Each `octodroid do` call executes 1–5 complete OctoScript steps on the phone, resolves labels like `"Display"` or `"Search"` at runtime, and returns `{ok, error, failedStatement, logs, actions, screen}` in **one** response (compact screen after `launch`/`open_url` or failure, compact diff otherwise).
 
 For canvas/game screens use `octodroid ui --tier2` or `octodroid canvas`; for sparse screens the app merges OCR/detector nodes tagged with source and confidence.
 
@@ -51,7 +41,7 @@ mkdir -p ~/.agents/skills/octodroid
 cp skills/octodroid/SKILL.md ~/.agents/skills/octodroid/SKILL.md
 ```
 
-Use `~/.agents/skills` for OpenCode, `~/.claude/skills` for Claude Code, or `~/.codex/skills` for Codex.
+Use `~/.agents/skills` for OpenCode/Antigravity, `~/.claude/skills` for Claude Code, or `~/.codex/skills` for Codex.
 
 ## Build & test from source
 
@@ -67,7 +57,7 @@ cd mobile && gradle testDebugUnitTest assembleDebug
 
 ```text
 mobile/     Android app: accessibility kernel, bridge server, overlay, tier-2 vision, tests
-cli/        Native Rust CLI: live streaming LLM agent loop, bridge HTTP client, UI/task commands
-skills/     Agent skill for using Octodroid
+cli/        Native Rust CLI: `octodroid do` runner, OctoScript interpreter, bridge HTTP client, UI commands
+skills/     Minimal generic agent skill (`skills/octodroid/SKILL.md`)
 docs/       Quick start and CLI reference
 ```

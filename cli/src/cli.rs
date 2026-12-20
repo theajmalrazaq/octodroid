@@ -1,11 +1,11 @@
 // Command dispatch.
 use crate::adb;
-use crate::agent;
 use crate::canvas;
 use crate::daemon::*;
 use crate::devices;
 use crate::http::*;
 use crate::ocr::*;
+use crate::runner;
 use crate::security;
 use crate::ui;
 use crate::watch;
@@ -25,16 +25,8 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid audit [--since <seq>] [--limit <n>]
                                         Read the on-device bridge audit log
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
-  octodroid task [--model name] [--llm-url url] [--max-steps N] [--vision] [--timing] [--batch]
-                 [--keep-observations N] [--keep-exchanges N]
-                 [--actions-per-block N] [--observations-per-block N] <goal...>
-                                        Live LLM Code Mode loop; always streams SSE, no replay/skill compile
-                                        --timing prints per-step/summary phase timings, act requests, token estimates
-                                        --batch batches consecutive actions into one /act request
-                                        --keep-observations/--keep-exchanges control history pruning
-                                        --actions-per-block/--observations-per-block cap one run_code block
-  octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <msg...>]
-                                        Inspect or control persisted agent tasks (~/.octodroid_tasks)
+  octodroid do [--batch] [--max-actions N] <code | ->
+                                        Run short OctoScript/actions and return compact screen in one call
   octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -95,11 +87,8 @@ pub(crate) fn run() -> Result<(), String> {
                 .and_then(|d| d.adb_serial);
             adb::cmd_adb(&args[1..], profile_serial.as_deref())?;
         }
-        "task" => {
-            agent::cmd_task(&args[1..], dev_opt)?;
-        }
-        "tasks" | "task-list" => {
-            agent::cmd_tasks(&args[1..])?;
+        "do" | "run" => {
+            runner::cmd_do(&args[1..], dev_opt)?;
         }
         "tokens" | "token" => {
             security::cmd_tokens(&args[1..], dev_opt)?;

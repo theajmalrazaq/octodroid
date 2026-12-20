@@ -544,36 +544,72 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 }
             }
             "scroll" -> {
-                dispatchMs = measureTimeMillis { ok = performScroll(snap.screenWidth, snap.screenHeight, direction) }
-                if (!ok) err = "Scroll gesture failed"
+                val hasScrollable = uiNodes.any { it.scrollable }
+                if (!hasScrollable) {
+                    ok = false
+                    err = formatScrollFailure("no_scrollable_node", uiNodes)
+                } else {
+                    val beforeSig = screenSignature()
+                    val gestured: Boolean
+                    dispatchMs = measureTimeMillis { gestured = performScroll(snap.screenWidth, snap.screenHeight, direction) }
+                    if (!gestured) {
+                        ok = false
+                        err = formatScrollFailure("gesture_failed", uiNodes)
+                    } else {
+                        settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 400L)
+                        val afterSig = screenSignature()
+                        if (beforeSig.isNotEmpty() && afterSig == beforeSig) {
+                            ok = false
+                            err = formatScrollFailure("no_change", dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes)
+                        } else {
+                            ok = true
+                        }
+                    }
+                }
             }
             "scroll_to" -> {
                 val targetQuery = selector.ifBlank { text }
                 var found: UiNode? = SelectorResolver.resolve(targetQuery, uiNodes)
-                dispatchMs = measureTimeMillis {
-                    var attempts = 0
-                    while (found == null && attempts < 6) {
-                        if (autoDismissCount < 2) {
-                            val dismissed = autoDismissInterruption(uiNodes)
-                            if (dismissed != null) {
-                                autoDismissed = dismissed
-                                autoDismissCount++
-                                found = SelectorResolver.resolve(targetQuery, snapshotForSelector(targetQuery).nodes)
-                                if (found != null) break
+                var failReason = "no_change"
+                var lastNodes = uiNodes
+                if (found == null && uiNodes.none { it.scrollable }) {
+                    failReason = "no_scrollable_node"
+                } else {
+                    dispatchMs = measureTimeMillis {
+                        var attempts = 0
+                        while (found == null && attempts < 6) {
+                            if (autoDismissCount < 2) {
+                                val dismissed = autoDismissInterruption(lastNodes)
+                                if (dismissed != null) {
+                                    autoDismissed = dismissed
+                                    autoDismissCount++
+                                    lastNodes = snapshotForSelector(targetQuery).nodes
+                                    found = SelectorResolver.resolve(targetQuery, lastNodes)
+                                    if (found != null) break
+                                }
+                            }
+                            attempts++
+                            val beforeSig = screenSignature()
+                            if (!performScroll(snap.screenWidth, snap.screenHeight, direction)) {
+                                failReason = "gesture_failed"
+                                break
+                            }
+                            settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
+                            val nextSnap = snapshotForSelector(targetQuery)
+                            lastNodes = nextSnap.nodes
+                            found = SelectorResolver.resolve(targetQuery, nextSnap.nodes)
+                            if (found == null && beforeSig.isNotEmpty() && screenSignature() == beforeSig) {
+                                failReason = "end_of_list"
+                                break
                             }
                         }
-                        attempts++
-                        if (!performScroll(snap.screenWidth, snap.screenHeight, direction)) break
-                        settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
-                        val nextSnap = snapshotForSelector(targetQuery)
-                        found = SelectorResolver.resolve(targetQuery, nextSnap.nodes)
                     }
                 }
                 if (found != null) {
                     ok = true
                     matchedId = found!!.id
                 } else {
-                    err = "scroll_to('$targetQuery') not found after scrolling"
+                    err = formatScrollFailure(failReason, lastNodes)
                 }
             }
             "capture" -> {
@@ -650,9 +686,14 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         } else {
                             curPkg.isNotBlank() && !curPkg.contains("launcher")
                         }
+                        val reason = when {
+                            pkgReady && root != null -> "ready"
+                            pkgReady -> "waiting_for_root"
+                            else -> "waiting_for_package"
+                        }
                         Log.d(
                             "OctodroidLaunch",
-                            "iter=$checks elapsedMs=${now - launchStart} target=${targetPkg ?: query} pkg=$curPkg root=${root != null} pkgReady=$pkgReady",
+                            "iter=$checks elapsedMs=${now - launchStart} target=${targetPkg ?: query} pkg=$curPkg root=${root != null} pkgReady=$pkgReady waiting=$reason",
                         )
                         if (pkgReady && root != null) {
                             ready = true
@@ -700,18 +741,30 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     err = "Could not open URL '$url'"
                 } else {
                     var ready = false
+                    var checks = 0
                     var lastSignalAt = 0L
                     val deadline = dispatchStart + maxOf(settleMs, 2500L)
                     while (System.currentTimeMillis() < deadline) {
+                        checks++
                         val now = System.currentTimeMillis()
                         val curPkg = activePackageName()
                         val root = rootInActiveWindow
                         val changedApp = curPkg.isNotBlank() && !curPkg.equals(prevPkg, ignoreCase = true)
+                        val curInBrowser = isBrowserPackage(curPkg)
+                        val waitReason = when {
+                            changedApp && root != null -> "ready_changed_app"
+                            root == null -> "waiting_for_root"
+                            prevInBrowser || curInBrowser -> "waiting_for_browser_nav"
+                            else -> "waiting_for_app_change"
+                        }
+                        Log.d(
+                            "OctodroidOpenUrl",
+                            "iter=$checks elapsedMs=${now - dispatchStart} prevPkg=$prevPkg pkg=$curPkg root=${root != null} changedApp=$changedApp waiting=$waitReason",
+                        )
                         if (changedApp && root != null) {
                             ready = true
                             break
                         }
-                        val curInBrowser = isBrowserPackage(curPkg)
                         if ((prevInBrowser || curInBrowser) && root != null) {
                             val windowChanged = prevWindowId != 0 && root.windowId != prevWindowId
                             val sawEvent = settler.lastEventAt() > prevEventAt
@@ -738,6 +791,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         }
                         delay(50L)
                     }
+                    BridgeState.appendLog(
+                        "open_url '$url' ready=$ready checks=$checks waitMs=${System.currentTimeMillis() - dispatchStart}",
+                    )
                     if (!ready) {
                         if (prevInBrowser && rootInActiveWindow != null) {
                             ready = true
@@ -864,6 +920,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             0L
         } else {
             measureTimeMillis {
+                if (lowerType == "launch" || lowerType == "open_url") {
+                    diffEngine.reset()
+                }
                 val after = dumpSnapshot(interactiveOnly = true, viewportOnly = true)
                 diffText = diffEngine.formatObservation(after)
                 if (ok && expect.isNotBlank() && !diffText.contains(expect, ignoreCase = true)) {
@@ -1286,6 +1345,25 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             else -> screenH * 0.75f to screenH * 0.35f
         }
         return dispatchSwipe(cx, sy, cx, ey, 200L)
+    }
+
+    private fun formatScrollFailure(reason: String, nodes: List<UiNode>): String {
+        val hint = when (reason) {
+            "no_scrollable_node" -> "no scrollable view on screen; try tapping a tab or going back"
+            "end_of_list" -> "already at the end; try another target or scroll the other way"
+            "gesture_failed" -> "scroll gesture was rejected; try drag or wait"
+            else -> "screen did not move; already at the end or scroll area missed"
+        }
+        val labels = ArrayList<String>(20)
+        for (node in nodes) {
+            val text = node.label.ifBlank { node.desc }.trim()
+            if (text.isNotEmpty() && !labels.contains(text)) {
+                labels.add(text)
+                if (labels.size >= 20) break
+            }
+        }
+        val labelLine = if (labels.isEmpty()) "(none)" else labels.joinToString(", ")
+        return "scroll_failed reason=$reason hint=\"$hint\" visible=[$labelLine]"
     }
 
     private suspend fun clickNodeOrTap(raw: AccessibilityNodeInfo?, node: UiNode): Boolean {

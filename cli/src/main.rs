@@ -1,5 +1,5 @@
 mod adb;
-mod agent;
+mod backend;
 mod canvas;
 mod cli;
 mod codemode;
@@ -7,8 +7,8 @@ mod daemon;
 mod devices;
 mod http;
 mod ocr;
+mod runner;
 mod security;
-mod timing;
 mod ui;
 mod watch;
 

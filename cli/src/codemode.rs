@@ -3,7 +3,7 @@
 // The model emits a small JavaScript-like program per turn. Programs can call
 // device tools directly, inspect the fresh indexed UI tree, loop, branch and
 // complete the task without returning to the model for every action.
-use crate::agent::AgentBackend;
+use crate::backend::AgentBackend;
 use crate::ui::ScreenState;
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap};
@@ -14,6 +14,7 @@ enum Tok {
     Ident(String),
     Num(f64),
     Str(String),
+    Template(String),
     Sym(String),
     Eof,
 }
@@ -79,7 +80,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             if !closed {
                 return Err("Unterminated string literal".to_string());
             }
-            out.push(Tok::Str(s));
+            if quote == '`' {
+                out.push(Tok::Template(s));
+            } else {
+                out.push(Tok::Str(s));
+            }
             continue;
         }
         if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
@@ -124,8 +129,14 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
+        if two == "=>" {
+            return Err(
+                "Unsupported syntax: arrow function (=>). Example: for (const x of list) { log(x); }"
+                    .to_string(),
+            );
+        }
         if [
-            "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "++", "--", "=>",
+            "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "++", "--",
         ]
         .contains(&two.as_str())
         {
@@ -145,9 +156,16 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 }
 
 #[derive(Debug, Clone)]
+enum TemplatePart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 enum Expr {
     Num(f64),
     Str(String),
+    Template(Vec<TemplatePart>),
     Bool(bool),
     Null,
     Var(String),
@@ -170,6 +188,8 @@ enum Stmt {
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
     For(Option<Box<Stmt>>, Option<Expr>, Option<Box<Stmt>>, Vec<Stmt>),
+    ForOf(String, Expr, Vec<Stmt>),
+    ForIn(String, Expr, Vec<Stmt>),
     Break,
     Continue,
     Return(Option<Expr>),
@@ -181,6 +201,7 @@ fn expr_source(expr: &Expr) -> String {
     match expr {
         Expr::Num(n) => format!("{n}"),
         Expr::Str(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+        Expr::Template(_) => "`...`".to_string(),
         Expr::Bool(v) => v.to_string(),
         Expr::Null => "null".to_string(),
         Expr::Var(name) => name.clone(),
@@ -220,6 +241,50 @@ fn expr_source(expr: &Expr) -> String {
     }
 }
 
+fn parse_template(raw: &str) -> Result<Vec<TemplatePart>, String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            if !text.is_empty() {
+                parts.push(TemplatePart::Text(std::mem::take(&mut text)));
+            }
+            i += 2;
+            let start = i;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '{' {
+                    depth += 1;
+                } else if chars[i] == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return Err("Unterminated template expression ${...}".to_string());
+            }
+            let expr_src: String = chars[start..i].iter().collect();
+            let toks = tokenize(&expr_src)?;
+            let mut parser = Parser::new(toks);
+            let expr = parser.parse_expr()?;
+            parts.push(TemplatePart::Expr(expr));
+            i += 1;
+            continue;
+        }
+        text.push(chars[i]);
+        i += 1;
+    }
+    if !text.is_empty() {
+        parts.push(TemplatePart::Text(text));
+    }
+    Ok(parts)
+}
+
 fn stmt_source(stmt: &Stmt) -> String {
     let text = match stmt {
         Stmt::Let(name, expr) => format!("let {name} = {};", expr_source(expr)),
@@ -238,6 +303,8 @@ fn stmt_source(stmt: &Stmt) -> String {
             Some(cond) => format!("for (...; {}; ...) {{ ... }}", expr_source(cond)),
             None => "for (...) { ... }".to_string(),
         },
+        Stmt::ForOf(name, iter, _) => format!("for (const {name} of {}) {{ ... }}", expr_source(iter)),
+        Stmt::ForIn(name, obj, _) => format!("for (const {name} in {}) {{ ... }}", expr_source(obj)),
         Stmt::Break => "break;".to_string(),
         Stmt::Continue => "continue;".to_string(),
         Stmt::Return(expr) => match expr {
@@ -248,224 +315,6 @@ fn stmt_source(stmt: &Stmt) -> String {
         Stmt::Empty => ";".to_string(),
     };
     text.chars().take(140).collect()
-}
-
-pub fn is_side_effect_free_statement(source: &str) -> bool {
-    let Ok(tokens) = tokenize(source) else {
-        return true;
-    };
-    for token in tokens {
-        if let Tok::Ident(name) = token {
-            match name.as_str() {
-                "click" | "long_click" | "fill" | "tap" | "tap_pct" | "drag" | "swipe"
-                | "launch" | "open_url" | "press" | "press_key" | "ask_human" | "complete" => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-    }
-    true
-}
-
-fn is_ident_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
-}
-
-fn lookahead_after_brace(src: &str, from: usize) -> Option<bool> {
-    let bytes = src.as_bytes();
-    let mut index = from;
-    let mut in_line = false;
-    let mut in_block = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_line {
-            if byte == b'\n' {
-                in_line = false;
-            }
-            index += 1;
-            continue;
-        }
-        if in_block {
-            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
-                in_block = false;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if byte.is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
-            in_line = true;
-            index += 2;
-            continue;
-        }
-        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
-            in_block = true;
-            index += 2;
-            continue;
-        }
-        if byte == b';' {
-            return Some(false);
-        }
-        if is_ident_char(byte) {
-            let start = index;
-            while index < bytes.len() && is_ident_char(bytes[index]) {
-                index += 1;
-            }
-            let token = &src[start..index];
-            if token == "else" {
-                return Some(true);
-            }
-            if "else".starts_with(token) && index == bytes.len() {
-                return None;
-            }
-            return Some(false);
-        }
-        return Some(false);
-    }
-    None
-}
-
-fn next_statement_end(src: &str, final_chunk: bool) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let mut index = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut escape = false;
-    let mut line_comment = false;
-    let mut block_comment = false;
-    let mut parens = 0i32;
-    let mut brackets = 0i32;
-    let mut braces = 0i32;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if line_comment {
-            if byte == b'\n' {
-                line_comment = false;
-            }
-            index += 1;
-            continue;
-        }
-        if block_comment {
-            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
-                block_comment = false;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if let Some(active) = quote {
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                escape = true;
-            } else if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
-            line_comment = true;
-            index += 2;
-            continue;
-        }
-        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
-            block_comment = true;
-            index += 2;
-            continue;
-        }
-        if byte == b'"' || byte == b'\'' || byte == b'`' {
-            quote = Some(byte);
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'(' => parens += 1,
-            b')' => parens -= 1,
-            b'[' => brackets += 1,
-            b']' => brackets -= 1,
-            b'{' => braces += 1,
-            b'}' => {
-                braces -= 1;
-                if parens <= 0 && brackets <= 0 && braces <= 0 {
-                    parens = 0;
-                    brackets = 0;
-                    braces = 0;
-                    match lookahead_after_brace(src, index + 1) {
-                        Some(true) => {}
-                        Some(false) => return Some(index + 1),
-                        None => {
-                            if final_chunk {
-                                return Some(index + 1);
-                            }
-                            return None;
-                        }
-                    }
-                }
-            }
-            b';' => {
-                if parens <= 0 && brackets <= 0 && braces <= 0 {
-                    return Some(index + 1);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    if final_chunk && !src.trim().is_empty() {
-        return Some(src.len());
-    }
-    None
-}
-
-#[derive(Default)]
-pub struct StatementSplitter {
-    buffer: String,
-}
-
-impl StatementSplitter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn drain(&mut self, final_chunk: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        loop {
-            let trimmed = self.buffer.trim_start();
-            if trimmed.len() != self.buffer.len() {
-                self.buffer = trimmed.to_string();
-            }
-            if self.buffer.trim().is_empty() {
-                self.buffer.clear();
-                break;
-            }
-            let Some(end) = next_statement_end(&self.buffer, final_chunk) else {
-                break;
-            };
-            let statement = self.buffer[..end].trim().to_string();
-            let rest = self.buffer[end..].trim_start().to_string();
-            self.buffer = rest;
-            if !statement.is_empty() && statement != ";" {
-                out.push(statement);
-            }
-        }
-        out
-    }
-
-    pub fn push(&mut self, chunk: &str) -> Vec<String> {
-        self.buffer.push_str(chunk);
-        self.drain(false)
-    }
-
-    pub fn finish(&mut self) -> Vec<String> {
-        self.drain(true)
-    }
 }
 
 struct Parser {
@@ -577,6 +426,30 @@ impl Parser {
             self.pos += 1;
             return Ok(Stmt::Empty);
         }
+        if self.is_kw("function") {
+            return Err(
+                "Unsupported syntax: function declarations. Example: for (const x of list) { click(x); }"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("class") {
+            return Err(
+                "Unsupported syntax: class declarations. Example: let x = find(\"Settings\");"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("try") || self.is_kw("catch") {
+            return Err(
+                "Unsupported syntax: try/catch. Example: let x = find(\"Settings\"); if (x) { click(x); }"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("switch") {
+            return Err(
+                "Unsupported syntax: switch statements. Example: if (x == 1) { log(\"one\"); } else { log(\"other\"); }"
+                    .to_string(),
+            );
+        }
         if self.eat_kw("let") {
             return self.parse_let();
         }
@@ -605,6 +478,22 @@ impl Parser {
         }
         if self.eat_kw("for") {
             self.expect_sym("(")?;
+            let saved = self.pos;
+            let _ = self.eat_kw("let") || self.eat_kw("const");
+            if let Tok::Ident(var_name) = self.peek().clone() {
+                if matches!(self.peek_at(1), Tok::Ident(k) if k == "of" || k == "in") {
+                    let is_of = matches!(self.peek_at(1), Tok::Ident(k) if k == "of");
+                    self.pos += 2;
+                    let iterable = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    let body = self.parse_body()?;
+                    if is_of {
+                        return Ok(Stmt::ForOf(var_name, iterable, body));
+                    }
+                    return Ok(Stmt::ForIn(var_name, iterable, body));
+                }
+            }
+            self.pos = saved;
             let init = if self.is_sym(";") {
                 None
             } else {
@@ -659,6 +548,30 @@ impl Parser {
 
     /// Simple statement/clause: assignment, ++/--, or expression.
     fn parse_for_clause(&mut self) -> Result<Stmt, String> {
+        if self.is_kw("function") {
+            return Err(
+                "Unsupported syntax: function declarations. Example: for (const x of list) { click(x); }"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("class") {
+            return Err(
+                "Unsupported syntax: class declarations. Example: let x = find(\"Settings\");"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("try") || self.is_kw("catch") {
+            return Err(
+                "Unsupported syntax: try/catch. Example: let x = find(\"Settings\"); if (x) { click(x); }"
+                    .to_string(),
+            );
+        }
+        if self.is_kw("switch") {
+            return Err(
+                "Unsupported syntax: switch statements. Example: if (x == 1) { log(\"one\"); } else { log(\"other\"); }"
+                    .to_string(),
+            );
+        }
         if self.eat_kw("let") {
             return self.parse_let();
         }
@@ -830,7 +743,12 @@ impl Parser {
         match self.bump() {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Template(raw) => Ok(Expr::Template(parse_template(&raw)?)),
             Tok::Ident(name) => match name.as_str() {
+                "function" => Err(
+                    "Unsupported syntax: function expression. Example: for (const x of list) { log(x); }"
+                        .to_string(),
+                ),
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
                 "null" | "undefined" => Ok(Expr::Null),
@@ -1025,6 +943,7 @@ pub struct CodeOutcome {
     pub actions: Vec<ActionRecord>,
     pub completed: Option<(bool, String)>,
     pub observations: u32,
+    pub skip_diff: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1092,6 +1011,7 @@ struct Runtime<'a> {
 }
 
 const MAX_TICKS: u64 = 50_000;
+const MAX_LOOP_ITERS: u64 = 200;
 pub const MAX_OBSERVATIONS: u32 = 40;
 
 impl<'a> Runtime<'a> {
@@ -1327,11 +1247,26 @@ impl<'a> Runtime<'a> {
             Err(e) => json!({ "ok": false, "error": e }),
         };
         let ok = result.get("ok").and_then(Json::as_bool).unwrap_or(false);
-        let err = result
+        let mut err = result
             .get("error")
             .and_then(Json::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if !ok && (tool == "scroll" || tool == "scroll_to") {
+            let reason = err.as_deref().unwrap_or("no_change");
+            let needs_format = !reason.contains("scroll_failed reason=");
+            if needs_format {
+                let code = match reason.to_lowercase().as_str() {
+                    r if r.contains("no_scrollable") || r.contains("no scrollable") => "no_scrollable_node",
+                    r if r.contains("end_of_list") || r.contains("end of list") => "end_of_list",
+                    r if r.contains("gesture") => "gesture_failed",
+                    _ => "no_change",
+                };
+                if let Some(st) = &self.state {
+                    err = Some(format_scroll_failure(code, st));
+                }
+            }
+        }
         let diff = result
             .get("diffText")
             .and_then(Json::as_str)
@@ -1535,17 +1470,49 @@ impl<'a> Runtime<'a> {
                 Ok(SVal::Array(ids))
             }
             "click" => {
-                let idx = num_arg(0)?;
+                let idx = match args.first() {
+                    Some(SVal::Str(label)) => self.find_index(label)?,
+                    _ => num_arg(0)?,
+                };
+                if idx <= 0.0 {
+                    let target = args.first().map(|v| v.display()).unwrap_or_default();
+                    return Err(format!("click target '{target}' not found"));
+                }
                 Ok(SVal::Bool(self.indexed_action("click", idx, None)?))
             }
             "long_click" => {
-                let idx = num_arg(0)?;
+                let idx = match args.first() {
+                    Some(SVal::Str(label)) => self.find_index(label)?,
+                    _ => num_arg(0)?,
+                };
+                if idx <= 0.0 {
+                    let target = args.first().map(|v| v.display()).unwrap_or_default();
+                    return Err(format!("long_click target '{target}' not found"));
+                }
                 Ok(SVal::Bool(self.indexed_action("long_click", idx, None)?))
             }
             "fill" => {
-                let idx = num_arg(0)?;
+                let idx = match args.first() {
+                    Some(SVal::Str(label)) => self.find_index(label)?,
+                    _ => num_arg(0)?,
+                };
+                if idx <= 0.0 {
+                    let target = args.first().map(|v| v.display()).unwrap_or_default();
+                    return Err(format!("fill target '{target}' not found"));
+                }
                 let text = str_arg(1)?;
                 Ok(SVal::Bool(self.indexed_action("fill", idx, Some(&text))?))
+            }
+            "scroll_to" => {
+                let target = str_arg(0)?;
+                let dir = args
+                    .get(1)
+                    .map(|v| v.display())
+                    .unwrap_or_else(|| "down".to_string());
+                Ok(SVal::Bool(self.action(
+                    "scroll_to",
+                    json!({ "type": "scroll_to", "selector": target, "direction": dir }),
+                )?))
             }
             "tap" => {
                 let x = num_arg(0)?;
@@ -1728,6 +1695,16 @@ impl<'a> Runtime<'a> {
         match expr {
             Expr::Num(n) => Ok(SVal::Num(*n)),
             Expr::Str(s) => Ok(SVal::Str(s.clone())),
+            Expr::Template(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        TemplatePart::Text(t) => out.push_str(t),
+                        TemplatePart::Expr(e) => out.push_str(&self.eval_expr(e, vars)?.display()),
+                    }
+                }
+                Ok(SVal::Str(out))
+            }
             Expr::Bool(b) => Ok(SVal::Bool(*b)),
             Expr::Null => Ok(SVal::Null),
             Expr::Var(name) => vars
@@ -2087,8 +2064,13 @@ impl<'a> Runtime<'a> {
                 }
             }
             Stmt::While(cond, body) => {
+                let mut iters = 0u64;
                 loop {
                     self.tick()?;
+                    iters += 1;
+                    if iters > MAX_LOOP_ITERS {
+                        return Err(format!("Loop iteration limit reached ({MAX_LOOP_ITERS})"));
+                    }
                     if self.completion.is_some() {
                         return Ok(Flow::Normal);
                     }
@@ -2107,8 +2089,13 @@ impl<'a> Runtime<'a> {
                 if let Some(init) = init {
                     let _ = self.exec_stmt(init, vars)?;
                 }
+                let mut iters = 0u64;
                 loop {
                     self.tick()?;
+                    iters += 1;
+                    if iters > MAX_LOOP_ITERS {
+                        return Err(format!("Loop iteration limit reached ({MAX_LOOP_ITERS})"));
+                    }
                     if self.completion.is_some() {
                         return Ok(Flow::Normal);
                     }
@@ -2124,6 +2111,58 @@ impl<'a> Runtime<'a> {
                     }
                     if let Some(update) = update {
                         let _ = self.exec_stmt(update, vars)?;
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::ForOf(name, iter_expr, body) => {
+                let val = self.eval_expr(iter_expr, vars)?;
+                let items: Vec<SVal> = match val {
+                    SVal::Array(arr) => arr,
+                    SVal::Str(s) => s.chars().map(|c| SVal::Str(c.to_string())).collect(),
+                    _ => return Err("for...of requires an array or string".to_string()),
+                };
+                let mut iters = 0u64;
+                for item in items {
+                    self.tick()?;
+                    iters += 1;
+                    if iters > MAX_LOOP_ITERS {
+                        return Err(format!("Loop iteration limit reached ({MAX_LOOP_ITERS})"));
+                    }
+                    if self.completion.is_some() {
+                        return Ok(Flow::Normal);
+                    }
+                    vars.insert(name.clone(), item);
+                    match self.exec_block(body, vars)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Continue | Flow::Normal => {}
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::ForIn(name, obj_expr, body) => {
+                let val = self.eval_expr(obj_expr, vars)?;
+                let keys: Vec<String> = match val {
+                    SVal::Object(map) => map.into_keys().collect(),
+                    SVal::Array(arr) => (0..arr.len()).map(|i| i.to_string()).collect(),
+                    _ => return Err("for...in requires an object or array".to_string()),
+                };
+                let mut iters = 0u64;
+                for key in keys {
+                    self.tick()?;
+                    iters += 1;
+                    if iters > MAX_LOOP_ITERS {
+                        return Err(format!("Loop iteration limit reached ({MAX_LOOP_ITERS})"));
+                    }
+                    if self.completion.is_some() {
+                        return Ok(Flow::Normal);
+                    }
+                    vars.insert(name.clone(), SVal::Str(key));
+                    match self.exec_block(body, vars)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Continue | Flow::Normal => {}
                     }
                 }
                 Ok(Flow::Normal)
@@ -2215,27 +2254,6 @@ impl<'a> CodeSession<'a> {
         }
     }
 
-    pub fn exec_stream_statement(&mut self, source: &str) -> Result<bool, String> {
-        let value = self.exec_source(source)?;
-        match value {
-            SVal::Bool(false) => Ok(false),
-            _ => Ok(true),
-        }
-    }
-
-    pub fn fail(&mut self, error: String, statement: Option<String>) {
-        if self.error.is_none() {
-            self.error = Some(error);
-        }
-        if self.rt.failed_statement.is_none() {
-            self.rt.failed_statement = statement;
-        }
-    }
-
-    pub fn is_completed(&self) -> bool {
-        self.rt.completion.is_some()
-    }
-
     pub fn finish(mut self) -> CodeOutcome {
         if self.error.is_none() {
             if let Some(value) = self.vars.get("result") {
@@ -2243,6 +2261,10 @@ impl<'a> CodeSession<'a> {
             }
         }
         self.rt.flush_batch();
+        let skip_diff = self.rt.actions.iter().any(|a| {
+            let act = a.action.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+            act == "launch" || act == "open_url"
+        });
         CodeOutcome {
             ok: self.error.is_none(),
             error: self.error,
@@ -2251,8 +2273,38 @@ impl<'a> CodeSession<'a> {
             actions: self.rt.actions,
             completed: self.rt.completion,
             observations: self.rt.observations,
+            skip_diff,
         }
     }
+}
+
+pub fn format_scroll_failure(reason: &str, screen: &ScreenState) -> String {
+    let hint = match reason {
+        "no_scrollable_node" => "no scrollable view on screen; try tapping a tab or going back",
+        "end_of_list" => "already at the end; try another target or scroll the other way",
+        "gesture_failed" => "scroll gesture was rejected; try drag or wait",
+        _ => "screen did not move; already at the end or scroll area missed",
+    };
+    let mut labels: Vec<String> = Vec::new();
+    for node in &screen.nodes {
+        let text = if !node.label.trim().is_empty() {
+            node.label.trim()
+        } else {
+            node.desc.trim()
+        };
+        if !text.is_empty() && !labels.iter().any(|existing| existing == text) {
+            labels.push(text.to_string());
+            if labels.len() >= 20 {
+                break;
+            }
+        }
+    }
+    let label_str = if labels.is_empty() {
+        "(none)".to_string()
+    } else {
+        labels.join(", ")
+    };
+    format!("scroll_failed reason={reason} hint=\"{hint}\" visible=[{label_str}]")
 }
 
 #[cfg(test)]
@@ -2556,66 +2608,6 @@ mod tests {
     }
 
     #[test]
-    fn splitter_matches_full_split_for_every_cut_position() {
-        let inputs = [
-            r#"let a = find("x"); click(a); if (wait_for_text("y", 100)) { log("ok"); } else { log("no"); } complete(true, "done");"#,
-            "for (let i = 0; i < 3; i++) { log(i); }\nlog(\"end\");",
-            "let s = \"a;b}\"; /* } ; */ log(s);",
-        ];
-        for input in inputs {
-            let mut full = StatementSplitter::new();
-            let mut expected = full.push(input);
-            expected.extend(full.finish());
-            assert!(!expected.is_empty(), "input {input}");
-            if input.contains("else") {
-                assert!(
-                    expected.iter().any(|stmt| stmt.starts_with("if") && stmt.contains("else")),
-                    "{expected:?}"
-                );
-            }
-            let mut cuts: Vec<usize> = input.char_indices().map(|(index, _)| index).collect();
-            cuts.push(input.len());
-            for cut in cuts {
-                let mut splitter = StatementSplitter::new();
-                let mut got = splitter.push(&input[..cut]);
-                got.extend(splitter.push(&input[cut..]));
-                got.extend(splitter.finish());
-                assert_eq!(got, expected, "cut={cut} input={input}");
-            }
-        }
-    }
-
-    #[test]
-    fn splitter_keeps_if_else_together_and_handles_blocks() {
-        let mut splitter = StatementSplitter::new();
-        let mut statements = splitter.push("if (ok) { log(\"a\"); } el");
-        assert!(statements.is_empty());
-        statements.extend(splitter.push("se { log(\"b\"); }"));
-        assert!(statements.is_empty(), "needs lookahead after else block");
-        statements.extend(splitter.finish());
-        assert_eq!(statements.len(), 1);
-        assert!(statements[0].starts_with("if (ok)"));
-        assert!(statements[0].contains("else"));
-    }
-
-    #[test]
-    fn safe_classifier_and_session_share_state() {
-        let st = screen(&["Go"]);
-        assert!(is_side_effect_free_statement("let idx = find(\"go\");"));
-        assert!(is_side_effect_free_statement("wait_for_text(\"go\", 100);"));
-        assert!(!is_side_effect_free_statement("click(1);"));
-        assert!(!is_side_effect_free_statement("if (ok) { fill(1, \"x\"); }"));
-        let mut backend = fake(vec![st.clone()]);
-        let mut session = CodeSession::new(&mut backend, &st, 10, 40, false);
-        session.exec_source("let idx = find(\"go\");").unwrap();
-        session.exec_source("click(idx);").unwrap();
-        let out = session.finish();
-        assert!(out.ok, "{:?}", out.error);
-        assert_eq!(out.actions.len(), 1);
-        assert_eq!(out.actions[0].action["selector"], "btn:Go");
-    }
-
-    #[test]
     fn runtime_error_reports_failed_statement_and_limits_are_configurable() {
         let st = screen(&["Go"]);
         let mut backend = fake(vec![st.clone()]);
@@ -2701,5 +2693,118 @@ mod tests {
             .unwrap_or("")
             .contains("Skipped after batch failure at index 2"));
         assert_eq!(out.completed, Some((true, "done".into())));
+    }
+
+    #[test]
+    fn octoscript_for_of_for_in_while_break_continue_and_templates() {
+        let st = screen(&["Alpha", "Beta", "Gamma"]);
+        let mut backend = BatchFake {
+            batch_calls: Vec::new(),
+            act_calls: Vec::new(),
+            fail_at: None,
+        };
+        let code = r#"
+            const items = ["a", "b", "c"];
+            let seen = [];
+            for (const x of items) {
+                if (x == "b") { continue; }
+                seen.push(x);
+            }
+            const joined = seen.join("-");
+            log(`seen=${joined} len=${seen.length} hasA=${items.includes("a")} idxB=${items.indexOf("b")} slice=${items.slice(1, 3).join(",")}`);
+            let info = observe();
+            let keys = [];
+            for (const k in info) {
+                keys.push(k);
+            }
+            log(`hasPkg=${keys.includes("package")}`);
+            let n = 0;
+            while (n < 10) {
+                n++;
+                if (n == 3) { break; }
+            }
+            log(`stopped=${n}`);
+            let s = "  Hello  ";
+            log(s.trim().toLowerCase());
+        "#;
+        let out = execute_code_opts(&mut backend, &st, code, 20, false);
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.logs[0], json!("seen=a-c len=2 hasA=true idxB=1 slice=b,c"));
+        assert_eq!(out.logs[1], json!("hasPkg=true"));
+        assert_eq!(out.logs[2], json!("stopped=3"));
+        assert_eq!(out.logs[3], json!("hello"));
+    }
+
+    #[test]
+    fn octoscript_loop_limit_and_unsupported_syntax_errors() {
+        let st = screen(&["Go"]);
+        let mut backend = BatchFake {
+            batch_calls: Vec::new(),
+            act_calls: Vec::new(),
+            fail_at: None,
+        };
+        let out_loop = execute_code_opts(&mut backend, &st, "while (true) { let x = 1; }", 20, false);
+        assert!(!out_loop.ok);
+        assert!(out_loop.error.as_deref().unwrap_or("").contains("Loop iteration limit"));
+
+        for (src, needle) in [
+            ("const f = x => x + 1;", "arrow function"),
+            ("function helper() { return 1; }", "function"),
+            ("class Foo {}", "class"),
+            ("try { log(1); } catch (e) { log(2); }", "try/catch"),
+            ("switch (x) { case 1: break; }", "switch"),
+        ] {
+            let out = execute_code_opts(&mut backend, &st, src, 20, false);
+            assert!(!out.ok, "expected error for: {src}");
+            let msg = out.error.unwrap_or_default();
+            assert!(msg.contains(needle), "expected '{needle}' in '{msg}'");
+            assert!(msg.contains("Example:"), "expected Example in '{msg}'");
+        }
+    }
+
+    #[test]
+    fn scroll_failure_formats_all_reasons_and_caps_labels_at_20() {
+        let mut labels: Vec<String> = Vec::new();
+        for i in 1..=25 {
+            labels.push(format!("Item{i}"));
+        }
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let st = screen(&refs);
+
+        for (reason, hint_part) in [
+            ("no_scrollable_node", "no scrollable view"),
+            ("end_of_list", "already at the end"),
+            ("no_change", "did not move"),
+            ("gesture_failed", "rejected"),
+        ] {
+            let msg = format_scroll_failure(reason, &st);
+            assert!(msg.contains(&format!("reason={reason}")), "got: {msg}");
+            assert!(msg.contains(hint_part), "got: {msg}");
+            assert!(msg.contains("Item1"), "got: {msg}");
+            assert!(msg.contains("Item20"), "got: {msg}");
+            assert!(!msg.contains("Item21"), "should cap at 20 labels: {msg}");
+        }
+    }
+
+    #[test]
+    fn string_selectors_and_scroll_to_resolve_at_runtime() {
+        let st = screen(&["Display", "Search"]);
+        let mut backend = fake(vec![st.clone(), st.clone(), st.clone()]);
+        let code = r#"
+            click("Display");
+            fill("Search", "wifi");
+            scroll_to("About", "down");
+        "#;
+        let out = execute_code_opts(&mut backend, &st, code, 10, false);
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.actions.len(), 3);
+        assert_eq!(out.actions[0].tool, "click");
+        assert_eq!(out.actions[1].tool, "fill");
+        assert_eq!(out.actions[2].tool, "scroll_to");
+        assert_eq!(out.actions[2].action["selector"], "About");
+
+        let miss = execute_code_opts(&mut backend, &st, r#"click("Nope");"#, 10, false);
+        assert!(!miss.ok);
+        assert!(miss.error.unwrap_or_default().contains("not found"));
     }
 }
