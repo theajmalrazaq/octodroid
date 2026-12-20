@@ -1,7 +1,12 @@
 package com.octodroid.mobile
 
 import com.octodroid.mobile.bridge.BridgeActRequest
+import com.octodroid.mobile.bridge.BridgeActResponse
 import com.octodroid.mobile.bridge.BridgeAction
+import com.octodroid.mobile.bridge.filterNodesByText
+import com.octodroid.mobile.bridge.parseQueryParam
+import com.octodroid.mobile.kernel.ActionOutcome
+import com.octodroid.mobile.kernel.ActionTimings
 import com.octodroid.mobile.kernel.NodeBounds
 import com.octodroid.mobile.kernel.ScreenSnapshot
 import com.octodroid.mobile.kernel.SelectorResolver
@@ -59,9 +64,40 @@ class OctodroidMobileTest {
                 BridgeAction(type = "launch", selector = "Google Maps"),
                 BridgeAction(type = "click", selector = "#search"),
             ),
+            fastBatch = true,
+            settleMs = 350,
+            quietWindowMs = 90,
         )
         val decoded = json.decodeFromString<BridgeActRequest>(json.encodeToString(req))
         assertEquals(2, decoded.actions.size)
         assertEquals("Google Maps", decoded.actions[0].selector)
+        assertEquals(true, decoded.fastBatch)
+        assertEquals(350L, decoded.settleMs)
+        assertEquals(90L, decoded.quietWindowMs)
+    }
+
+    @Test
+    fun bridgeNodesTextFilterAndQueryParsing() {
+        val nodes = sampleNodes()
+        assertEquals(listOf(2), filterNodesByText(nodes, "email_input").map { it.id })
+        assertEquals(listOf(3, 4), filterNodesByText(nodes, "save").map { it.id })
+        assertEquals("About phone", parseQueryParam("/nodes?text=About%20phone&tier2=1", "text"))
+        assertEquals(null, parseQueryParam("/nodes", "text"))
+    }
+
+    @Test
+    fun bridgeActResponseCarriesFailedIndex() {
+        val json = Json { ignoreUnknownKeys = true }
+        val outcome = ActionOutcome(
+            ok = false,
+            action = "click",
+            error = "Element not found",
+            timings = ActionTimings(0, 0, 0, 0, 0),
+        )
+        val response = BridgeActResponse(false, listOf(outcome), "", failedIndex = 0)
+        val decoded = json.decodeFromString<BridgeActResponse>(json.encodeToString(response))
+        assertEquals(false, decoded.ok)
+        assertEquals(0, decoded.failedIndex)
+        assertEquals("Element not found", decoded.outcomes[0].error)
     }
 }

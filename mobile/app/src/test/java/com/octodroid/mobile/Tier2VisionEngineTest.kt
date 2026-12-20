@@ -107,6 +107,77 @@ class Tier2VisionEngineTest {
         assertEquals(1, icons.size)
         assertEquals(10, icons[0].id)
         assertEquals("Icon", icons[0].cls)
+        assertEquals("detector", icons[0].source)
+        assertTrue((icons[0].confidence ?: 0f) > 0.8f)
         assertTrue(icons[0].desc.contains("85%"))
+    }
+
+    @Test
+    fun `mergeVisionNodes drops synthetic overlaps and reassigns ids`() {
+        val tree = listOf(
+            UiNode(
+                1,
+                "android.widget.Button",
+                "Real",
+                bounds = NodeBounds(0, 0, 100, 100),
+                clickable = true,
+            ),
+        )
+        val ocr = listOf(
+            UiNode(
+                5,
+                "OCR",
+                "Overlap",
+                bounds = NodeBounds(0, 0, 100, 100),
+                clickable = true,
+                source = "ocr",
+                confidence = 0.9f,
+            ),
+            UiNode(
+                6,
+                "OCR",
+                "Free text",
+                bounds = NodeBounds(200, 0, 300, 100),
+                clickable = true,
+                source = "ocr",
+                confidence = 0.8f,
+            ),
+        )
+        val detector = listOf(
+            UiNode(
+                7,
+                "Icon",
+                desc = "UI icon",
+                bounds = NodeBounds(10, 10, 100, 100),
+                clickable = true,
+                source = "detector",
+                confidence = 0.85f,
+            ),
+            UiNode(
+                8,
+                "Icon",
+                desc = "Free icon",
+                bounds = NodeBounds(300, 0, 400, 100),
+                clickable = true,
+                source = "detector",
+                confidence = 0.7f,
+            ),
+        )
+        val merged = Tier2VisionEngine.mergeVisionNodes(tree, ocr, detector)
+        assertEquals(listOf("android.widget.Button", "OCR", "Icon"), merged.map { it.cls })
+        assertEquals(listOf(1, 2, 3), merged.map { it.id })
+        assertEquals("ocr", merged[1].source)
+        assertEquals(0.8f, merged[1].confidence ?: 0f, 0.001f)
+        assertEquals("detector", merged[2].source)
+        assertEquals(0.7f, merged[2].confidence ?: 0f, 0.001f)
+    }
+
+    @Test
+    fun `hashBytes is stable and changes with frame bytes`() {
+        val a = ByteArray(64) { 10 }
+        val b = ByteArray(64) { 10 }
+        val c = ByteArray(64) { 10 }.also { it[5] = 11 }
+        assertEquals(Tier2VisionEngine.hashBytes(a), Tier2VisionEngine.hashBytes(b))
+        assertTrue(Tier2VisionEngine.hashBytes(a) != Tier2VisionEngine.hashBytes(c))
     }
 }

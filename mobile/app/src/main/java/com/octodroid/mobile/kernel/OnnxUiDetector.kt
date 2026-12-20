@@ -153,7 +153,7 @@ object OnnxUiDetector {
                             val iy = max(0, min(ex.bottom, bounds.bottom) - max(ex.top, bounds.top))
                             val inter = (ix * iy).toFloat()
                             val union = (ex.width * ex.height + bounds.width * bounds.height).toFloat() - inter
-                            union > 0f && (inter / union) > 0.40f
+                            union > 0f && (inter / union) > 0.50f
                         }
                         if (overlaps) null else n.copy(bounds = bounds)
                     }.take(maxIcons)

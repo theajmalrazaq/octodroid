@@ -1,6 +1,7 @@
 package com.octodroid.mobile.kernel
 
 import android.graphics.Bitmap
+import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -167,6 +168,8 @@ object Tier2VisionEngine {
                     resId = "",
                     bounds = b,
                     clickable = true,
+                    source = "detector",
+                    confidence = 0.5f,
                 )
             }
     }
@@ -221,16 +224,25 @@ object Tier2VisionEngine {
                                 bottom = (box.bottom * sy).toInt(),
                             ),
                             clickable = true,
+                            source = "ocr",
+                            confidence = 0.85f,
                         )
                     }
                     if (out.size >= maxNodes) break
                 }
+                Log.d("OctoOCR", "lines=${out.size} size=${bmp.width}x${bmp.height}")
                 done.complete(out)
             }
-            .addOnFailureListener {
+            .addOnFailureListener { error ->
+                Log.d("OctoOCR", "failed: ${error.message}")
                 done.complete(emptyList())
             }
-        return withTimeoutOrNull(800L) { done.await() } ?: emptyList()
+        val result = withTimeoutOrNull(10000L) { done.await() }
+        if (result == null) {
+            Log.d("OctoOCR", "timeout")
+            return emptyList()
+        }
+        return result
     }
 
     /**
@@ -312,7 +324,7 @@ object Tier2VisionEngine {
         for ((score, bounds) in nmsKeep) {
             if (out.size >= maxIcons) break
             val overlapsExisting = existingBoxes.any { ex ->
-                iou(ex, bounds) > 0.40f
+                iou(ex, bounds) > 0.50f
             }
             if (overlapsExisting) continue
             val pct = (score * 100).toInt()
@@ -324,9 +336,52 @@ object Tier2VisionEngine {
                 resId = "",
                 bounds = bounds,
                 clickable = true,
+                source = "detector",
+                confidence = score,
             )
         }
         return out
+    }
+
+    fun mergeVisionNodes(
+        tree: List<UiNode>,
+        ocr: List<UiNode>,
+        detector: List<UiNode>,
+        threshold: Float = 0.5f,
+    ): List<UiNode> {
+        val treeBoxes = tree.map { it.bounds }
+        val keptOcr = ocr.filter { node ->
+            treeBoxes.none { box -> iou(box, node.bounds) > threshold }
+        }
+        val ocrBoxes = keptOcr.map { it.bounds }
+        val keptDetector = detector.filter { node ->
+            treeBoxes.none { box -> iou(box, node.bounds) > threshold } &&
+                ocrBoxes.none { box -> iou(box, node.bounds) > threshold }
+        }
+        var nextId = (tree.maxOfOrNull { it.id } ?: 0) + 1
+        val out = mutableListOf<UiNode>()
+        out.addAll(tree)
+        for (node in keptOcr) {
+            out.add(node.copy(id = nextId++))
+        }
+        for (node in keptDetector) {
+            out.add(node.copy(id = nextId++))
+        }
+        return out
+    }
+
+    fun hashBytes(bytes: ByteArray): Long {
+        var hash = 1469598103934665603L
+        for (byte in bytes) {
+            hash = hash xor (byte.toLong() and 0xFF)
+            hash *= 1099511628211L
+        }
+        return hash
+    }
+
+    fun frameHash(bmp: Bitmap): Long {
+        val luma = downscaleLuma(bmp, 96, 96)
+        return hashBytes(luma)
     }
 
     private fun applyNms(candidates: List<Pair<Float, NodeBounds>>, iouThreshold: Float): List<Pair<Float, NodeBounds>> {
@@ -340,7 +395,7 @@ object Tier2VisionEngine {
         return kept
     }
 
-    private fun iou(a: NodeBounds, b: NodeBounds): Float {
+    fun iou(a: NodeBounds, b: NodeBounds): Float {
         val ix = max(0, min(a.right, b.right) - max(a.left, b.left))
         val iy = max(0, min(a.bottom, b.bottom) - max(a.top, b.top))
         val inter = (ix * iy).toFloat()

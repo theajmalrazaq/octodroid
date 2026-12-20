@@ -177,6 +177,297 @@ enum Stmt {
     Empty,
 }
 
+fn expr_source(expr: &Expr) -> String {
+    match expr {
+        Expr::Num(n) => format!("{n}"),
+        Expr::Str(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+        Expr::Bool(v) => v.to_string(),
+        Expr::Null => "null".to_string(),
+        Expr::Var(name) => name.clone(),
+        Expr::Array(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in items {
+                parts.push(expr_source(item));
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        Expr::Unary(op, inner) => format!("{}{}", op, expr_source(inner)),
+        Expr::Binary(op, left, right) => {
+            format!("{} {} {}", expr_source(left), op, expr_source(right))
+        }
+        Expr::Ternary(cond, yes, no) => format!(
+            "{} ? {} : {}",
+            expr_source(cond),
+            expr_source(yes),
+            expr_source(no)
+        ),
+        Expr::Call(name, args) => {
+            let mut parts: Vec<String> = Vec::new();
+            for arg in args {
+                parts.push(expr_source(arg));
+            }
+            format!("{}({})", name, parts.join(", "))
+        }
+        Expr::MethodCall(obj, name, args) => {
+            let mut parts: Vec<String> = Vec::new();
+            for arg in args {
+                parts.push(expr_source(arg));
+            }
+            format!("{}.{}({})", expr_source(obj), name, parts.join(", "))
+        }
+        Expr::Index(obj, key) => format!("{}[{}]", expr_source(obj), expr_source(key)),
+        Expr::Member(obj, name) => format!("{}.{}", expr_source(obj), name),
+    }
+}
+
+fn stmt_source(stmt: &Stmt) -> String {
+    let text = match stmt {
+        Stmt::Let(name, expr) => format!("let {name} = {};", expr_source(expr)),
+        Stmt::Assign(name, op, expr) => format!("{name} {op} {};", expr_source(expr)),
+        Stmt::Update(name, delta) => {
+            if *delta >= 0.0 {
+                format!("{name}++;")
+            } else {
+                format!("{name}--;")
+            }
+        }
+        Stmt::Expr(expr) => format!("{};", expr_source(expr)),
+        Stmt::If(cond, _, _) => format!("if {} {{ ... }}", expr_source(cond)),
+        Stmt::While(cond, _) => format!("while {} {{ ... }}", expr_source(cond)),
+        Stmt::For(_, cond, _, _) => match cond {
+            Some(cond) => format!("for (...; {}; ...) {{ ... }}", expr_source(cond)),
+            None => "for (...) { ... }".to_string(),
+        },
+        Stmt::Break => "break;".to_string(),
+        Stmt::Continue => "continue;".to_string(),
+        Stmt::Return(expr) => match expr {
+            Some(expr) => format!("return {};", expr_source(expr)),
+            None => "return;".to_string(),
+        },
+        Stmt::Block(_) => "{ ... }".to_string(),
+        Stmt::Empty => ";".to_string(),
+    };
+    text.chars().take(140).collect()
+}
+
+pub fn is_side_effect_free_statement(source: &str) -> bool {
+    let Ok(tokens) = tokenize(source) else {
+        return true;
+    };
+    for token in tokens {
+        if let Tok::Ident(name) = token {
+            match name.as_str() {
+                "click" | "long_click" | "fill" | "tap" | "tap_pct" | "drag" | "swipe"
+                | "launch" | "open_url" | "press" | "press_key" | "ask_human" | "complete" => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn is_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn lookahead_after_brace(src: &str, from: usize) -> Option<bool> {
+    let bytes = src.as_bytes();
+    let mut index = from;
+    let mut in_line = false;
+    let mut in_block = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_line {
+            if byte == b'\n' {
+                in_line = false;
+            }
+            index += 1;
+            continue;
+        }
+        if in_block {
+            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+                in_block = false;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            in_line = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            in_block = true;
+            index += 2;
+            continue;
+        }
+        if byte == b';' {
+            return Some(false);
+        }
+        if is_ident_char(byte) {
+            let start = index;
+            while index < bytes.len() && is_ident_char(bytes[index]) {
+                index += 1;
+            }
+            let token = &src[start..index];
+            if token == "else" {
+                return Some(true);
+            }
+            if "else".starts_with(token) && index == bytes.len() {
+                return None;
+            }
+            return Some(false);
+        }
+        return Some(false);
+    }
+    None
+}
+
+fn next_statement_end(src: &str, final_chunk: bool) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut index = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if line_comment {
+            if byte == b'\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+                block_comment = false;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(active) = quote {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            line_comment = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            block_comment = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' || byte == b'`' {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            b'[' => brackets += 1,
+            b']' => brackets -= 1,
+            b'{' => braces += 1,
+            b'}' => {
+                braces -= 1;
+                if parens <= 0 && brackets <= 0 && braces <= 0 {
+                    parens = 0;
+                    brackets = 0;
+                    braces = 0;
+                    match lookahead_after_brace(src, index + 1) {
+                        Some(true) => {}
+                        Some(false) => return Some(index + 1),
+                        None => {
+                            if final_chunk {
+                                return Some(index + 1);
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            b';' => {
+                if parens <= 0 && brackets <= 0 && braces <= 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if final_chunk && !src.trim().is_empty() {
+        return Some(src.len());
+    }
+    None
+}
+
+#[derive(Default)]
+pub struct StatementSplitter {
+    buffer: String,
+}
+
+impl StatementSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn drain(&mut self, final_chunk: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            let trimmed = self.buffer.trim_start();
+            if trimmed.len() != self.buffer.len() {
+                self.buffer = trimmed.to_string();
+            }
+            if self.buffer.trim().is_empty() {
+                self.buffer.clear();
+                break;
+            }
+            let Some(end) = next_statement_end(&self.buffer, final_chunk) else {
+                break;
+            };
+            let statement = self.buffer[..end].trim().to_string();
+            let rest = self.buffer[end..].trim_start().to_string();
+            self.buffer = rest;
+            if !statement.is_empty() && statement != ";" {
+                out.push(statement);
+            }
+        }
+        out
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.buffer.push_str(chunk);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        self.drain(true)
+    }
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
@@ -721,10 +1012,7 @@ pub struct ActionRecord {
     pub tool: String,
     pub action: Json,
     pub result: Json,
-    /// Semantic Octodroid step DSL recorded from the observed node when the
-    /// action was indexed, used to compile a replayable skill after a task.
     pub step: String,
-    /// Snapshot of the target node at action time (for building locators).
     pub target: Option<Json>,
 }
 
@@ -732,10 +1020,57 @@ pub struct ActionRecord {
 pub struct CodeOutcome {
     pub ok: bool,
     pub error: Option<String>,
+    pub failed_statement: Option<String>,
     pub logs: Vec<Json>,
     pub actions: Vec<ActionRecord>,
     pub completed: Option<(bool, String)>,
     pub observations: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAction {
+    tool: String,
+    action: Json,
+    step: String,
+    target: Option<Json>,
+}
+
+fn is_action_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "long_click"
+            | "fill"
+            | "tap"
+            | "tap_pct"
+            | "drag"
+            | "swipe"
+            | "scroll"
+            | "launch"
+            | "open_url"
+            | "press"
+            | "press_key"
+            | "ask_human"
+    )
+}
+
+fn is_batchable_action(action: &Json) -> bool {
+    let kind = action.get("type").and_then(Json::as_str).unwrap_or("");
+    matches!(
+        kind,
+        "click"
+            | "long_click"
+            | "fill"
+            | "tap"
+            | "tap_pct"
+            | "drag"
+            | "scroll"
+            | "back"
+            | "home"
+            | "recents"
+            | "press_enter"
+            | "hide_keyboard"
+    )
 }
 
 struct Runtime<'a> {
@@ -747,12 +1082,17 @@ struct Runtime<'a> {
     completion: Option<(bool, String)>,
     max_actions: usize,
     observations: u32,
+    max_observations: u32,
     ticks: u64,
     max_ticks: u64,
+    batch: bool,
+    pending: Vec<PendingAction>,
+    defer_action: bool,
+    failed_statement: Option<String>,
 }
 
 const MAX_TICKS: u64 = 50_000;
-const MAX_OBSERVATIONS: u32 = 40;
+pub const MAX_OBSERVATIONS: u32 = 40;
 
 impl<'a> Runtime<'a> {
     fn tick(&mut self) -> Result<(), String> {
@@ -767,16 +1107,19 @@ impl<'a> Runtime<'a> {
     }
 
     fn ensure_state(&mut self) -> Result<(), String> {
-        if self.state.is_some() && !self.dirty {
+        if self.state.is_some() && !self.dirty && self.pending.is_empty() {
             return Ok(());
         }
+        self.flush_batch();
         self.observe_fresh()
     }
 
     fn observe_fresh(&mut self) -> Result<(), String> {
-        if self.observations >= MAX_OBSERVATIONS {
+        self.flush_batch();
+        if self.observations >= self.max_observations {
             return Err(format!(
-                "Observation limit reached ({MAX_OBSERVATIONS}) in one script"
+                "Observation limit reached ({}) in one script",
+                self.max_observations
             ));
         }
         let state = self.backend.observe()?;
@@ -784,6 +1127,99 @@ impl<'a> Runtime<'a> {
         self.dirty = false;
         self.observations += 1;
         Ok(())
+    }
+
+    fn flush_batch(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut actions = Vec::with_capacity(pending.len());
+        for item in &pending {
+            actions.push(item.action.clone());
+        }
+        let response = match self.backend.act_batch(&actions, true) {
+            Ok(value) => value,
+            Err(e) => json!({ "ok": false, "error": e, "outcomes": [] }),
+        };
+        let outcomes = response
+            .get("outcomes")
+            .and_then(Json::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut failed_index = response
+            .get("failedIndex")
+            .and_then(Json::as_u64)
+            .map(|value| value as usize);
+        if failed_index.is_none() {
+            for (index, outcome) in outcomes.iter().enumerate() {
+                if outcome.get("ok").and_then(Json::as_bool) != Some(true) {
+                    failed_index = Some(index);
+                    break;
+                }
+            }
+        }
+        let top_diff = response
+            .get("diffText")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        let response_ok = response.get("ok").and_then(Json::as_bool).unwrap_or(false);
+        let response_error = response.get("error").cloned().unwrap_or(Json::Null);
+        let total = pending.len();
+        for (index, item) in pending.into_iter().enumerate() {
+            let mut result = if let Some(outcome) = outcomes.get(index) {
+                let ok = outcome.get("ok").and_then(Json::as_bool).unwrap_or(false);
+                let error = outcome.get("error").cloned().unwrap_or(Json::Null);
+                let diff = outcome.get("diffText").and_then(Json::as_str).unwrap_or("");
+                json!({ "ok": ok, "error": error, "diffText": diff })
+            } else if failed_index.map(|failed| index > failed).unwrap_or(false) {
+                let failed = failed_index.unwrap_or(0);
+                json!({
+                    "ok": false,
+                    "error": format!("Skipped after batch failure at index {failed}"),
+                    "diffText": "",
+                })
+            } else if response_ok {
+                json!({ "ok": true, "error": null, "diffText": "" })
+            } else {
+                json!({ "ok": false, "error": response_error.clone(), "diffText": "" })
+            };
+            if index + 1 == total {
+                let has_diff = result
+                    .get("diffText")
+                    .and_then(Json::as_str)
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if !has_diff && !top_diff.is_empty() {
+                    result["diffText"] = json!(top_diff.chars().take(300).collect::<String>());
+                }
+            }
+            let ok = result.get("ok").and_then(Json::as_bool).unwrap_or(false);
+            let err = result
+                .get("error")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let diff = result
+                .get("diffText")
+                .and_then(Json::as_str)
+                .map(|s| s.chars().take(300).collect::<String>());
+            self.logs.push(json!({
+                "action": item.tool,
+                "ok": ok,
+                "error": err,
+                "diffText": diff,
+            }));
+            self.actions.push(ActionRecord {
+                tool: item.tool,
+                action: item.action,
+                result,
+                step: item.step,
+                target: item.target,
+            });
+        }
+        self.dirty = true;
     }
 
     fn node_value(n: &crate::ui::UiNode) -> SVal {
@@ -832,10 +1268,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn label_matches(node: &crate::ui::UiNode, needle_lower: &str) -> bool {
-        let combined = node.combined_label().to_lowercase();
-        combined.contains(needle_lower)
-            || node.res_id.to_lowercase().contains(needle_lower)
-            || node.cls.to_lowercase().contains(needle_lower)
+        crate::ui::node_matches_text(node, needle_lower)
     }
 
     fn find_index(&mut self, needle: &str) -> Result<f64, String> {
@@ -873,12 +1306,22 @@ impl<'a> Runtime<'a> {
         step: String,
         target: Option<Json>,
     ) -> Result<bool, String> {
-        if self.actions.len() >= self.max_actions {
+        if self.actions.len() + self.pending.len() >= self.max_actions {
             return Err(format!(
                 "Action limit reached ({}) for this code block",
                 self.max_actions
             ));
         }
+        if self.batch && self.defer_action && is_batchable_action(&action) {
+            self.pending.push(PendingAction {
+                tool: tool.to_string(),
+                action,
+                step,
+                target,
+            });
+            return Ok(true);
+        }
+        self.flush_batch();
         let result = match self.backend.act(&action) {
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "error": e }),
@@ -920,7 +1363,10 @@ impl<'a> Runtime<'a> {
         if (idx as f64 - index).abs() > 0.0001 || idx == 0 {
             return Err(format!("{tool} index must be a positive integer"));
         }
-        self.ensure_state()?;
+        let reuse_state = self.batch && !self.pending.is_empty() && self.state.is_some();
+        if !reuse_state {
+            self.ensure_state()?;
+        }
         let info = self.state.as_ref().and_then(|st| {
             let n = st.nodes.iter().find(|n| u64::from(n.id) == idx)?;
             let res_count = if n.res_id.trim().is_empty() {
@@ -968,7 +1414,7 @@ impl<'a> Runtime<'a> {
             }));
             return Ok(false);
         };
-        let canvas_node = matches!(cls.as_str(), "OCR" | "VisualBox" | "Template");
+        let canvas_node = matches!(cls.as_str(), "OCR" | "VisualBox" | "Template" | "Icon");
         let label = {
             let l = label_raw.trim();
             if l.is_empty() {
@@ -1201,6 +1647,7 @@ impl<'a> Runtime<'a> {
                 )?))
             }
             "wait" => {
+                self.flush_batch();
                 let ms = args
                     .first()
                     .and_then(|v| v.as_num().ok())
@@ -1210,6 +1657,7 @@ impl<'a> Runtime<'a> {
                 Ok(SVal::Bool(true))
             }
             "wait_for_text" => {
+                self.flush_batch();
                 let needle = str_arg(0)?.to_lowercase();
                 let timeout_ms = args
                     .get(1)
@@ -1219,18 +1667,21 @@ impl<'a> Runtime<'a> {
                 let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
                 loop {
                     self.tick()?;
-                    let st = self.backend.observe()?;
-                    self.state = Some(st);
-                    self.dirty = false;
+                    if self.observations >= self.max_observations {
+                        self.dirty = true;
+                        return Err(format!(
+                            "Observation limit reached ({}) in one script",
+                            self.max_observations
+                        ));
+                    }
+                    let matched = self.backend.observe_text(&needle)?;
                     self.observations += 1;
-                    let found = self
-                        .state
-                        .as_ref()
-                        .map(|st| st.nodes.iter().any(|n| Self::label_matches(n, &needle)))
-                        .unwrap_or(false);
-                    if found {
+                    if let Some(st) = matched {
+                        self.state = Some(st);
+                        self.dirty = false;
                         return Ok(SVal::Bool(true));
                     }
+                    self.dirty = true;
                     if Instant::now() >= deadline {
                         return Ok(SVal::Bool(false));
                     }
@@ -1559,7 +2010,19 @@ impl<'a> Runtime<'a> {
             if self.completion.is_some() {
                 return Ok(Flow::Return(SVal::Null));
             }
-            let flow = self.exec_stmt(stmt, vars)?;
+            let bare_action = self.batch
+                && matches!(stmt, Stmt::Expr(Expr::Call(name, _)) if is_action_builtin(name));
+            if self.batch && !bare_action {
+                self.flush_batch();
+            }
+            let flow = if bare_action {
+                self.defer_action = true;
+                let result = self.exec_stmt(stmt, vars);
+                self.defer_action = false;
+                result?
+            } else {
+                self.exec_stmt(stmt, vars)?
+            };
             if !matches!(flow, Flow::Normal) {
                 return Ok(flow);
             }
@@ -1572,6 +2035,14 @@ impl<'a> Runtime<'a> {
 
     fn exec_stmt(&mut self, stmt: &Stmt, vars: &mut HashMap<String, SVal>) -> Result<Flow, String> {
         self.tick()?;
+        let result = self.exec_stmt_body(stmt, vars);
+        if result.is_err() && self.failed_statement.is_none() {
+            self.failed_statement = Some(stmt_source(stmt));
+        }
+        result
+    }
+
+    fn exec_stmt_body(&mut self, stmt: &Stmt, vars: &mut HashMap<String, SVal>) -> Result<Flow, String> {
         match stmt {
             Stmt::Let(name, expr) => {
                 let val = self.eval_expr(expr, vars)?;
@@ -1672,63 +2143,163 @@ impl<'a> Runtime<'a> {
     }
 }
 
+pub struct CodeSession<'a> {
+    rt: Runtime<'a>,
+    vars: HashMap<String, SVal>,
+    error: Option<String>,
+}
+
+impl<'a> CodeSession<'a> {
+    pub fn new(
+        backend: &'a mut dyn AgentBackend,
+        initial_state: &ScreenState,
+        max_actions: u32,
+        max_observations: u32,
+        batch: bool,
+    ) -> Self {
+        let rt = Runtime {
+            backend,
+            state: Some(initial_state.clone()),
+            dirty: false,
+            actions: Vec::new(),
+            logs: Vec::new(),
+            completion: None,
+            max_actions: max_actions.max(1) as usize,
+            observations: 0,
+            max_observations: max_observations.max(1),
+            ticks: 0,
+            max_ticks: MAX_TICKS,
+            batch,
+            pending: Vec::new(),
+            defer_action: false,
+            failed_statement: None,
+        };
+        Self {
+            rt,
+            vars: HashMap::new(),
+            error: None,
+        }
+    }
+
+    fn exec_source_inner(&mut self, source: &str) -> Result<SVal, String> {
+        let tokens = tokenize(source).map_err(|e| format!("Syntax error: {e}"))?;
+        let mut parser = Parser::new(tokens);
+        let program = parser
+            .parse_program()
+            .map_err(|e| format!("Syntax error: {e}"))?;
+        if program.len() == 1 {
+            if let Stmt::Expr(expr) = &program[0] {
+                self.rt.tick()?;
+                let result = self.rt.eval_expr(expr, &mut self.vars);
+                if result.is_err() && self.rt.failed_statement.is_none() {
+                    self.rt.failed_statement = Some(stmt_source(&program[0]));
+                }
+                return result;
+            }
+        }
+        match self.rt.exec_block(&program, &mut self.vars)? {
+            Flow::Return(value) => Ok(value),
+            _ => Ok(SVal::Null),
+        }
+    }
+
+    fn exec_source(&mut self, source: &str) -> Result<SVal, String> {
+        match self.exec_source_inner(source) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if self.error.is_none() {
+                    self.error = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn exec_stream_statement(&mut self, source: &str) -> Result<bool, String> {
+        let value = self.exec_source(source)?;
+        match value {
+            SVal::Bool(false) => Ok(false),
+            _ => Ok(true),
+        }
+    }
+
+    pub fn fail(&mut self, error: String, statement: Option<String>) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+        if self.rt.failed_statement.is_none() {
+            self.rt.failed_statement = statement;
+        }
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.rt.completion.is_some()
+    }
+
+    pub fn finish(mut self) -> CodeOutcome {
+        if self.error.is_none() {
+            if let Some(value) = self.vars.get("result") {
+                self.rt.logs.push(value.to_json());
+            }
+        }
+        self.rt.flush_batch();
+        CodeOutcome {
+            ok: self.error.is_none(),
+            error: self.error,
+            failed_statement: self.rt.failed_statement,
+            logs: self.rt.logs,
+            actions: self.rt.actions,
+            completed: self.rt.completion,
+            observations: self.rt.observations,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn execute_code(
     backend: &mut dyn AgentBackend,
     initial_state: &ScreenState,
     code: &str,
     max_actions: u32,
 ) -> CodeOutcome {
-    let tokens = match tokenize(code) {
-        Ok(t) => t,
-        Err(e) => {
-            return CodeOutcome {
-                ok: false,
-                error: Some(format!("Syntax error: {e}")),
-                ..Default::default()
-            }
-        }
-    };
-    let mut parser = Parser::new(tokens);
-    let program = match parser.parse_program() {
-        Ok(p) => p,
-        Err(e) => {
-            return CodeOutcome {
-                ok: false,
-                error: Some(format!("Syntax error: {e}")),
-                ..Default::default()
-            }
-        }
-    };
-    let mut rt = Runtime {
+    execute_code_opts(backend, initial_state, code, max_actions, false)
+}
+
+#[cfg(test)]
+pub fn execute_code_opts(
+    backend: &mut dyn AgentBackend,
+    initial_state: &ScreenState,
+    code: &str,
+    max_actions: u32,
+    batch: bool,
+) -> CodeOutcome {
+    execute_code_with_limits(
         backend,
-        state: Some(initial_state.clone()),
-        dirty: false,
-        actions: Vec::new(),
-        logs: Vec::new(),
-        completion: None,
-        max_actions: max_actions.max(1) as usize,
-        observations: 0,
-        ticks: 0,
-        max_ticks: MAX_TICKS,
-    };
-    let mut vars: HashMap<String, SVal> = HashMap::new();
-    let mut result = Ok(());
-    match rt.exec_block(&program, &mut vars) {
-        Ok(_) => {
-            if let Some(v) = vars.get("result") {
-                rt.logs.push(v.to_json());
-            }
-        }
-        Err(e) => result = Err(e),
-    }
-    CodeOutcome {
-        ok: result.is_ok(),
-        error: result.err(),
-        logs: rt.logs,
-        actions: rt.actions,
-        completed: rt.completion,
-        observations: rt.observations,
-    }
+        initial_state,
+        code,
+        max_actions,
+        MAX_OBSERVATIONS,
+        batch,
+    )
+}
+
+pub fn execute_code_with_limits(
+    backend: &mut dyn AgentBackend,
+    initial_state: &ScreenState,
+    code: &str,
+    max_actions: u32,
+    max_observations: u32,
+    batch: bool,
+) -> CodeOutcome {
+    let mut session = CodeSession::new(
+        backend,
+        initial_state,
+        max_actions,
+        max_observations,
+        batch,
+    );
+    let _ = session.exec_source(code);
+    session.finish()
 }
 
 #[cfg(test)]
@@ -1942,5 +2513,193 @@ mod tests {
         assert_eq!(out.actions[0].action["selector"], "btn:Continue");
         assert_eq!(out.completed, Some((true, "done".into())));
         assert!(out.logs.iter().any(|l| l.as_str() == Some("bad rejected")));
+    }
+
+    struct BatchFake {
+        batch_calls: Vec<Vec<Json>>,
+        act_calls: Vec<Json>,
+        fail_at: Option<usize>,
+    }
+
+    impl AgentBackend for BatchFake {
+        fn observe(&mut self) -> Result<ScreenState, String> {
+            Ok(screen(&["Go"]))
+        }
+
+        fn act(&mut self, action: &Json) -> Result<Json, String> {
+            self.act_calls.push(action.clone());
+            Ok(json!({ "ok": true, "error": null, "diffText": "changed" }))
+        }
+
+        fn act_batch(&mut self, actions: &[Json], _fast_batch: bool) -> Result<Json, String> {
+            self.batch_calls.push(actions.to_vec());
+            let mut outcomes = Vec::new();
+            let mut failed_index = Json::Null;
+            for (index, _) in actions.iter().enumerate() {
+                if self.fail_at == Some(index) {
+                    outcomes.push(json!({ "ok": false, "error": "Element not found", "diffText": "" }));
+                    failed_index = json!(index);
+                    break;
+                }
+                outcomes.push(json!({ "ok": true, "error": null, "diffText": "" }));
+            }
+            Ok(json!({
+                "ok": failed_index.is_null(),
+                "error": if failed_index.is_null() { Json::Null } else { json!("Element not found") },
+                "outcomes": outcomes,
+                "failedIndex": failed_index,
+                "diffText": "batch diff",
+            }))
+        }
+
+        fn sleep_ms(&mut self, _ms: u64) {}
+    }
+
+    #[test]
+    fn splitter_matches_full_split_for_every_cut_position() {
+        let inputs = [
+            r#"let a = find("x"); click(a); if (wait_for_text("y", 100)) { log("ok"); } else { log("no"); } complete(true, "done");"#,
+            "for (let i = 0; i < 3; i++) { log(i); }\nlog(\"end\");",
+            "let s = \"a;b}\"; /* } ; */ log(s);",
+        ];
+        for input in inputs {
+            let mut full = StatementSplitter::new();
+            let mut expected = full.push(input);
+            expected.extend(full.finish());
+            assert!(!expected.is_empty(), "input {input}");
+            if input.contains("else") {
+                assert!(
+                    expected.iter().any(|stmt| stmt.starts_with("if") && stmt.contains("else")),
+                    "{expected:?}"
+                );
+            }
+            let mut cuts: Vec<usize> = input.char_indices().map(|(index, _)| index).collect();
+            cuts.push(input.len());
+            for cut in cuts {
+                let mut splitter = StatementSplitter::new();
+                let mut got = splitter.push(&input[..cut]);
+                got.extend(splitter.push(&input[cut..]));
+                got.extend(splitter.finish());
+                assert_eq!(got, expected, "cut={cut} input={input}");
+            }
+        }
+    }
+
+    #[test]
+    fn splitter_keeps_if_else_together_and_handles_blocks() {
+        let mut splitter = StatementSplitter::new();
+        let mut statements = splitter.push("if (ok) { log(\"a\"); } el");
+        assert!(statements.is_empty());
+        statements.extend(splitter.push("se { log(\"b\"); }"));
+        assert!(statements.is_empty(), "needs lookahead after else block");
+        statements.extend(splitter.finish());
+        assert_eq!(statements.len(), 1);
+        assert!(statements[0].starts_with("if (ok)"));
+        assert!(statements[0].contains("else"));
+    }
+
+    #[test]
+    fn safe_classifier_and_session_share_state() {
+        let st = screen(&["Go"]);
+        assert!(is_side_effect_free_statement("let idx = find(\"go\");"));
+        assert!(is_side_effect_free_statement("wait_for_text(\"go\", 100);"));
+        assert!(!is_side_effect_free_statement("click(1);"));
+        assert!(!is_side_effect_free_statement("if (ok) { fill(1, \"x\"); }"));
+        let mut backend = fake(vec![st.clone()]);
+        let mut session = CodeSession::new(&mut backend, &st, 10, 40, false);
+        session.exec_source("let idx = find(\"go\");").unwrap();
+        session.exec_source("click(idx);").unwrap();
+        let out = session.finish();
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.actions.len(), 1);
+        assert_eq!(out.actions[0].action["selector"], "btn:Go");
+    }
+
+    #[test]
+    fn runtime_error_reports_failed_statement_and_limits_are_configurable() {
+        let st = screen(&["Go"]);
+        let mut backend = fake(vec![st.clone()]);
+        let out = execute_code(&mut backend, &st, "let x = unknown;", 5);
+        assert!(!out.ok);
+        assert!(out.error.as_deref().unwrap_or("").contains("Unknown variable"));
+        assert!(
+            out.failed_statement
+                .as_deref()
+                .unwrap_or("")
+                .contains("let x = unknown")
+        );
+
+        let mut backend = fake(vec![st.clone()]);
+        let out = execute_code_with_limits(
+            &mut backend,
+            &st,
+            "let a = ui(); let b = ui();",
+            5,
+            1,
+            false,
+        );
+        assert!(!out.ok);
+        assert!(out.error.as_deref().unwrap_or("").contains("Observation limit reached (1)"));
+        assert!(
+            out.failed_statement
+                .as_deref()
+                .unwrap_or("")
+                .contains("let b = ui()")
+        );
+    }
+
+    #[test]
+    fn batch_groups_ten_actions_into_one_request() {
+        let st = screen(&["Go"]);
+        let mut backend = BatchFake {
+            batch_calls: Vec::new(),
+            act_calls: Vec::new(),
+            fail_at: None,
+        };
+        let code = r#"
+            let s = ui();
+            for (let i = 0; i < 10; i++) {
+                tap(10 + i, 20);
+            }
+            complete(true, "done");
+        "#;
+        let out = execute_code_opts(&mut backend, &st, code, 20, true);
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(backend.batch_calls.len(), 1);
+        assert_eq!(backend.batch_calls[0].len(), 10);
+        assert!(backend.act_calls.is_empty());
+        assert_eq!(out.actions.len(), 10);
+        assert_eq!(out.actions[9].result["diffText"], "batch diff");
+        assert_eq!(out.completed, Some((true, "done".into())));
+    }
+
+    #[test]
+    fn batch_records_failed_index_and_skipped_actions() {
+        let st = screen(&["Go"]);
+        let mut backend = BatchFake {
+            batch_calls: Vec::new(),
+            act_calls: Vec::new(),
+            fail_at: Some(2),
+        };
+        let code = r#"
+            tap(1, 1);
+            tap(2, 2);
+            tap(3, 3);
+            tap(4, 4);
+            log("after");
+            complete(true, "done");
+        "#;
+        let out = execute_code_opts(&mut backend, &st, code, 20, true);
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(backend.batch_calls.len(), 1);
+        assert_eq!(out.actions.len(), 4);
+        assert_eq!(out.actions[0].result["ok"], true);
+        assert_eq!(out.actions[2].result["ok"], false);
+        assert_eq!(out.actions[2].result["error"], "Element not found");
+        assert!(out.actions[3].result["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Skipped after batch failure at index 2"));
+        assert_eq!(out.completed, Some((true, "done".into())));
     }
 }

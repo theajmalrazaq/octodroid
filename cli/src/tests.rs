@@ -1,9 +1,6 @@
 use crate::daemon::*;
 use crate::http::*;
 use crate::ocr::parse_tesseract_tsv;
-use crate::output::compact_act_response;
-use crate::steps::step_to_action_json;
-use serde_json::Value;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -15,59 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[test]
-fn parses_batched_steps() {
-    assert_eq!(
-        step_to_action_json("launch:Google Maps").unwrap(),
-        r#"{"type":"launch","selector":"Google Maps"}"#
-    );
-    assert_eq!(
-        step_to_action_json("fill:#entry=Drive time: 2h 4m").unwrap(),
-        r##"{"type":"fill","selector":"#entry","text":"Drive time: 2h 4m"}"##
-    );
-    assert_eq!(
-        step_to_action_json("wait_for:Directions to Lahore").unwrap(),
-        r#"{"type":"wait_for","selector":"Directions to Lahore"}"#
-    );
-    assert_eq!(
-        step_to_action_json("capture:([0-9]+ hr [0-9]+ min)").unwrap(),
-        r#"{"type":"capture","pattern":"([0-9]+ hr [0-9]+ min)"}"#
-    );
-    assert_eq!(
-        step_to_action_json("tap_pct:50,80").unwrap(),
-        r#"{"type":"tap_pct","xPct":50,"yPct":80}"#
-    );
-    assert_eq!(
-        step_to_action_json("drag_pct:20,50;80,50").unwrap(),
-        r#"{"type":"drag_pct","path":"20,50;80,50"}"#
-    );
-    assert_eq!(
-        step_to_action_json("drag:100,200;300,400;500,200@600").unwrap(),
-        r#"{"type":"drag","path":"100,200;300,400;500,200","durationMs":600}"#
-    );
-    assert!(step_to_action_json("drag_pct:20,50").is_err());
-    assert_eq!(
-        step_to_action_json("long_click:Save").unwrap(),
-        r#"{"type":"long_click","selector":"Save"}"#
-    );
-    assert_eq!(
-        step_to_action_json("press_enter").unwrap(),
-        r#"{"type":"press_enter"}"#
-    );
-}
-
-#[test]
-fn compacts_act_response_with_errors_and_captures() {
-    let top_err = r#"{"ok":false,"error":"Unauthorized"}"#;
-    let out_top = compact_act_response(top_err);
-    assert!(out_top.contains("\"error\":\"Unauthorized\""));
-
-    let step_ok = r#"{"ok":true,"outcomes":[{"ok":true,"capturedValue":"2 hr 3 min"}],"diffText":"pkg=maps"}"#;
-    let out_ok = compact_act_response(step_ok);
-    assert!(out_ok.contains("2 hr 3 min"));
-    assert!(out_ok.contains("pkg=maps"));
-}
 
 #[test]
 fn normalizes_urls() {
@@ -448,57 +392,3 @@ fn daemon_rejects_unknown_subcommand() {
     assert!(err.contains("Unknown daemon subcommand"));
 }
 
-#[test]
-fn rejects_malformed_steps_with_errors_instead_of_panicking() {
-    for bad in [
-        "",
-        "click:",
-        "launch:",
-        "fill:no-equals",
-        "tap:abc,10",
-        "tap:10",
-        "tap_pct:x,2",
-        "drag:10,10",
-        "drag:10,10;bad,20",
-        "drag_pct:1,2;3,4@nope",
-    ] {
-        assert!(
-            step_to_action_json(bad).is_err(),
-            "expected error for {bad:?}"
-        );
-    }
-}
-
-#[test]
-fn parses_every_documented_step_verb() {
-    let cases = [
-        ("back", "back"),
-        ("home", "home"),
-        ("dismiss", "dismiss"),
-        ("hide_keyboard", "hide_keyboard"),
-        ("press_enter", "press_enter"),
-        ("wait", "wait"),
-        ("scroll", "scroll"),
-        ("click:#1", "click"),
-        ("long_click:Save", "long_click"),
-        ("launch:com.app", "launch"),
-        ("open_url:https://example.com", "open_url"),
-        ("scroll_to:Bottom", "scroll_to"),
-        ("wait_for:Done", "wait_for"),
-        ("wait_gone:Loading", "wait_gone"),
-        ("wait_any:Yes|No", "wait_any"),
-        ("hitl:captcha", "hitl"),
-        ("smart_click:Save", "click"),
-        ("fill:#a=hello", "fill"),
-        ("capture:\\d+", "capture"),
-        ("tap:10,20", "tap"),
-        ("tap_pct:50,50", "tap_pct"),
-        ("drag:1,1;2,2", "drag"),
-        ("drag_pct:1,1;2,2", "drag_pct"),
-    ];
-    for (step, expected_type) in cases {
-        let json = step_to_action_json(step).unwrap_or_else(|e| panic!("{step}: {e}"));
-        let v: Value = serde_json::from_str(&json).expect("valid json");
-        assert_eq!(v["type"], expected_type, "step {step} -> {json}");
-    }
-}

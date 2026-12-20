@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -23,10 +24,14 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.octodroid.mobile.bridge.BridgeState
 import com.octodroid.mobile.tokens.ScreenDiffEngine
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -52,8 +57,8 @@ interface ScreenController {
         expect: String = "",
         pattern: String = "",
         ifVisible: String = "",
-        settleMs: Long = 1200L,
-        quietWindowMs: Long = 120L,
+        settleMs: Long = 400L,
+        quietWindowMs: Long = 100L,
         skipDiff: Boolean = false,
         path: String = "",
         durationMs: Long = 0L,
@@ -97,6 +102,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private val settler = EventDrivenSettler()
     private val diffEngine = ScreenDiffEngine()
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val watchRegistry = ScreenWatcherRegistry()
     val interruptionPolicy = InterruptionPolicy()
     private val templateStore by lazy { TemplateStore(File(filesDir, "templates")) }
@@ -109,13 +115,21 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
     @Volatile
     private var cachedApps: List<Pair<String, String>> = emptyList()
+    private var tier2FrameHash: Long = 0L
+    private var tier2HasCache: Boolean = false
+    private var tier2CachedOcr: List<UiNode> = emptyList()
+    private var tier2CachedDetector: List<UiNode> = emptyList()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        cacheScope.launch {
+            runCatching { listInstalledApps(forceRefresh = true) }
+        }
     }
 
     override fun onDestroy() {
+        cacheScope.cancel()
         overlay.hide()
         if (instance === this) instance = null
         super.onDestroy()
@@ -618,9 +632,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     err = "Could not launch package '$query'"
                 } else {
                     var ready = false
-                    val deadline = System.currentTimeMillis() + maxOf(settleMs, 15000L)
+                    var checks = 0
+                    var activeSince = 0L
+                    val launchStart = System.currentTimeMillis()
+                    val deadline = launchStart + maxOf(settleMs, 15000L)
                     while (System.currentTimeMillis() < deadline) {
+                        checks++
+                        val now = System.currentTimeMillis()
                         val curPkg = activePackageName()
+                        val root = rootInActiveWindow
                         val pkgReady = if (targetPkg != null) {
                             curPkg.equals(targetPkg, ignoreCase = true) ||
                                 curPkg.startsWith("$targetPkg.", ignoreCase = true) ||
@@ -630,17 +650,33 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         } else {
                             curPkg.isNotBlank() && !curPkg.contains("launcher")
                         }
-                        if (pkgReady && rootInActiveWindow != null) {
+                        Log.d(
+                            "OctodroidLaunch",
+                            "iter=$checks elapsedMs=${now - launchStart} target=${targetPkg ?: query} pkg=$curPkg root=${root != null} pkgReady=$pkgReady",
+                        )
+                        if (pkgReady && root != null) {
                             ready = true
                             break
                         }
-                        settler.awaitSettle(quietWindowMs = 80L, maxWaitMs = 300L)
+                        if (pkgReady) {
+                            if (activeSince == 0L) activeSince = now
+                            if (now - activeSince >= 500L) {
+                                ready = true
+                                break
+                            }
+                        } else {
+                            activeSince = 0L
+                        }
+                        delay(50L)
                     }
+                    BridgeState.appendLog(
+                        "launch '$query' -> ${targetPkg ?: query} ready=$ready checks=$checks waitMs=${System.currentTimeMillis() - launchStart}",
+                    )
                     if (!ready) {
                         ok = false
                         err = "Timed out waiting for '${targetPkg ?: query}' to open"
                     } else {
-                        settler.awaitSettle(quietWindowMs = 100L, maxWaitMs = 400L)
+                        settler.awaitSettle(quietWindowMs = quietWindowMs, maxWaitMs = settleMs)
                     }
                 }
             }
@@ -947,36 +983,38 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }
         val bmp = captureRawBitmap(maxWidth = 540, mutable = false) ?: return snap to 1
         return try {
-            val nextId = (snap.nodes.maxOfOrNull { it.id } ?: 0) + 1
-            val (ocrNodes, rawIcons) = coroutineScope {
-                val ocrDef = async {
-                    Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+            val frameHash = Tier2VisionEngine.frameHash(bmp)
+            val (ocrNodes, rawIcons) = if (tier2HasCache && frameHash == tier2FrameHash) {
+                tier2CachedOcr to tier2CachedDetector
+            } else {
+                val nextId = (snap.nodes.maxOfOrNull { it.id } ?: 0) + 1
+                val analyzed = coroutineScope {
+                    val ocrDef = async {
+                        Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+                    }
+                    val cnnDef = async(Dispatchers.Default) {
+                        OnnxUiDetector.detectIcons(
+                            context = this@AgentAccessibilityService,
+                            bmp = bmp,
+                            screenW = snap.screenWidth,
+                            screenH = snap.screenHeight,
+                            existingBoxes = snap.nodes.map { it.bounds },
+                            startId = nextId,
+                        )
+                    }
+                    ocrDef.await() to cnnDef.await()
                 }
-                val cnnDef = async(Dispatchers.Default) {
-                    OnnxUiDetector.detectIcons(
-                        context = this@AgentAccessibilityService,
-                        bmp = bmp,
-                        screenW = snap.screenWidth,
-                        screenH = snap.screenHeight,
-                        existingBoxes = snap.nodes.map { it.bounds },
-                        startId = nextId,
-                    )
-                }
-                ocrDef.await() to cnnDef.await()
+                tier2FrameHash = frameHash
+                tier2HasCache = true
+                tier2CachedOcr = analyzed.first
+                tier2CachedDetector = analyzed.second
+                analyzed
             }
-            val existing = snap.nodes.map { it.bounds } + ocrNodes.map { it.bounds }
-            var iconNextId = nextId + ocrNodes.size
-            val iconNodes = rawIcons.filter { icon ->
-                ocrNodes.none { ocr ->
-                    val ix = kotlin.math.max(0, kotlin.math.min(ocr.bounds.right, icon.bounds.right) - kotlin.math.max(ocr.bounds.left, icon.bounds.left))
-                    val iy = kotlin.math.max(0, kotlin.math.min(ocr.bounds.bottom, icon.bounds.bottom) - kotlin.math.max(ocr.bounds.top, icon.bounds.top))
-                    val inter = (ix * iy).toFloat()
-                    val area = kotlin.math.max(1, icon.bounds.width * icon.bounds.height).toFloat()
-                    inter / area > 0.40f
-                }
-            }.map { it.copy(id = iconNextId++) }
-
-            val fallbackVisualNodes = if (iconNodes.isEmpty()) {
+            val merged = Tier2VisionEngine.mergeVisionNodes(snap.nodes, ocrNodes, rawIcons)
+            val fallbackNextId = (merged.maxOfOrNull { it.id } ?: 0) + 1
+            val fallbackVisualNodes = if (merged.any { it.cls == "Icon" }) {
+                emptyList()
+            } else {
                 val lumaW = 144
                 val lumaH = ((snap.screenHeight.toFloat() / snap.screenWidth.coerceAtLeast(1)) * lumaW).toInt().coerceIn(64, 360)
                 val luma = Tier2VisionEngine.downscaleLuma(bmp, lumaW, lumaH)
@@ -986,13 +1024,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     gridH = lumaH,
                     screenW = snap.screenWidth,
                     screenH = snap.screenHeight,
-                    existingBoxes = existing,
-                    startId = iconNextId,
+                    existingBoxes = merged.map { it.bounds },
+                    startId = fallbackNextId,
                 )
-            } else {
-                emptyList()
             }
-            val merged = snap.nodes + ocrNodes + iconNodes + fallbackVisualNodes
+            val withFallback = merged + fallbackVisualNodes
             val learned = templateStore.loadForApp(snap.packageName)
             val templateNodes = if (learned.isEmpty()) {
                 emptyList()
@@ -1000,7 +1036,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val frameW = 160
                 val frameH = ((bmp.height.toFloat() / bmp.width.coerceAtLeast(1)) * frameW).toInt().coerceIn(1, 2000)
                 val frame = GrayImage(frameW, frameH, Tier2VisionEngine.downscaleLuma(bmp, frameW, frameH))
-                var tplId = (merged.maxOfOrNull { it.id } ?: 0) + 1
+                var tplId = (withFallback.maxOfOrNull { it.id } ?: 0) + 1
                 val sx = snap.screenWidth.toFloat() / frameW.toFloat()
                 val sy = snap.screenHeight.toFloat() / frameH.toFloat()
                 learned.mapNotNull { (name, tpl) ->
@@ -1018,10 +1054,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         resId = "",
                         bounds = NodeBounds(left, top, right, bottom),
                         clickable = true,
+                        source = "detector",
+                        confidence = match.score.toFloat(),
                     )
                 }
             }
-            snap.copy(nodes = merged + templateNodes) to 2
+            snap.copy(nodes = withFallback + templateNodes) to 2
         } finally {
             bmp.recycle()
         }

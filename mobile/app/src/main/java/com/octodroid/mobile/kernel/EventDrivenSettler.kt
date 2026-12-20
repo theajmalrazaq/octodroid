@@ -27,8 +27,8 @@ class EventDrivenSettler {
     fun lastEventAt(): Long = lastEventMs.get()
 
     suspend fun awaitSettle(
-        quietWindowMs: Long = 120L,
-        maxWaitMs: Long = 1200L,
+        quietWindowMs: Long = 100L,
+        maxWaitMs: Long = 400L,
     ): String {
         val start = System.currentTimeMillis()
         val deferred = CompletableDeferred<String>()

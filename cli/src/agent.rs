@@ -5,10 +5,9 @@
 // It deliberately does not rely on fuzzy selectors or spatial heuristics; exact
 // node indices come from the latest observation.
 use crate::codemode;
-use crate::compile;
 use crate::devices;
-use crate::plan;
 use crate::http::{http_request, http_request_raw};
+use crate::timing;
 use crate::ui::{self, ScreenState, UiNode};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,47 @@ static TASK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_MAX_STEPS: u32 = 50;
 pub const DEFAULT_OBSERVATION_NODE_CAP: usize = 60;
+pub const DEFAULT_KEEP_OBSERVATIONS: usize = 2;
+pub const DEFAULT_KEEP_EXCHANGES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryConfig {
+    pub keep_observations: usize,
+    pub keep_exchanges: usize,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            keep_observations: DEFAULT_KEEP_OBSERVATIONS,
+            keep_exchanges: DEFAULT_KEEP_EXCHANGES,
+        }
+    }
+}
+
+pub const DEFAULT_BLOCK_ACTIONS: u32 = 20;
+pub const DEFAULT_BLOCK_OBSERVATIONS: u32 = codemode::MAX_OBSERVATIONS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunConfig {
+    pub show_timing: bool,
+    pub batch: bool,
+    pub history: HistoryConfig,
+    pub block_actions: u32,
+    pub block_observations: u32,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            show_timing: false,
+            batch: false,
+            history: HistoryConfig::default(),
+            block_actions: DEFAULT_BLOCK_ACTIONS,
+            block_observations: DEFAULT_BLOCK_OBSERVATIONS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -85,9 +126,9 @@ pub struct TaskRecord {
     #[serde(default)]
     pub llm_ms: u64,
     #[serde(default)]
-    pub skill: String,
-    #[serde(default)]
     pub usage: TaskUsage,
+    #[serde(default)]
+    pub timing: timing::TaskTiming,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default)]
@@ -219,8 +260,8 @@ pub fn create_task_record(
         steps: 0,
         actions: 0,
         llm_ms: 0,
-        skill: String::new(),
         usage: TaskUsage::default(),
+        timing: timing::TaskTiming::default(),
         created_at_ms: now_ms(),
         started_at_ms: None,
         finished_at_ms: None,
@@ -258,8 +299,8 @@ pub fn task_status_json(task: &TaskRecord) -> Value {
         "wallMs": wall_ms,
         "llmMs": llm_ms,
         "deviceMs": device_ms,
-        "skill": task.skill,
         "usage": task.usage,
+        "timing": task.timing,
         "createdAtMs": task.created_at_ms,
         "startedAtMs": task.started_at_ms,
         "finishedAtMs": task.finished_at_ms,
@@ -348,24 +389,185 @@ fn drain_messages(dir: Option<&Path>, id: &str) -> Vec<String> {
 
 pub trait AgentBackend {
     fn observe(&mut self) -> Result<ScreenState, String>;
+    fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let state = self.observe()?;
+        let needle_lower = needle.to_lowercase();
+        if state
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            Ok(Some(state))
+        } else {
+            Ok(None)
+        }
+    }
     fn act(&mut self, action: &Value) -> Result<Value, String>;
+    fn act_batch(&mut self, actions: &[Value], _fast_batch: bool) -> Result<Value, String> {
+        let mut outcomes = Vec::new();
+        let mut failed_index = Value::Null;
+        let mut error: Option<String> = None;
+        let mut last_diff = String::new();
+        for (index, action) in actions.iter().enumerate() {
+            let result = match self.act(action) {
+                Ok(value) => value,
+                Err(e) => json!({ "ok": false, "error": e, "diffText": "" }),
+            };
+            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(diff) = result.get("diffText").and_then(Value::as_str) {
+                last_diff = diff.to_string();
+            }
+            if !ok {
+                if error.is_none() {
+                    error = result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                failed_index = json!(index);
+            }
+            outcomes.push(result);
+            if !ok {
+                break;
+            }
+        }
+        Ok(json!({
+            "ok": failed_index.is_null(),
+            "error": error,
+            "outcomes": outcomes,
+            "failedIndex": failed_index,
+            "diffText": last_diff,
+        }))
+    }
     fn screenshot(&mut self) -> Result<Vec<u8>, String> {
         Err("screenshots are not supported by this backend".to_string())
     }
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
+    fn take_timing(&mut self) -> timing::BackendTiming {
+        timing::BackendTiming::default()
+    }
 }
 
 pub struct LiveBackend {
     pub url: String,
     pub token: String,
+    pending_timing: timing::BackendTiming,
+    empty_observations: u32,
 }
 
-impl AgentBackend for LiveBackend {
-    fn observe(&mut self) -> Result<ScreenState, String> {
+fn field_u64(value: &Value, camel: &str, snake: &str) -> Option<u64> {
+    if let Some(found) = value.get(camel).and_then(Value::as_u64) {
+        return Some(found);
+    }
+    value.get(snake).and_then(Value::as_u64)
+}
+
+fn act_error(value: &Value) -> Option<String> {
+    if let Some(err) = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    if let Some(outcomes) = value.get("outcomes").and_then(Value::as_array) {
+        for outcome in outcomes {
+            if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
+                return outcome
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+fn act_failed_index(value: &Value) -> Option<u64> {
+    if let Some(index) = field_u64(value, "failedIndex", "failed_index") {
+        return Some(index);
+    }
+    let outcomes = value.get("outcomes").and_then(Value::as_array)?;
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Some(index as u64);
+        }
+    }
+    None
+}
+
+fn compact_outcome(value: &Value) -> Value {
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "ok": ok,
+        "error": error,
+        "diffText": truncate(diff, 300),
+    })
+}
+
+fn act_timings(value: &Value) -> (u64, u64) {
+    let mut settle = field_u64(value, "settleMs", "settle_ms");
+    let mut diff = field_u64(value, "diffMs", "diff_ms");
+    if let Some(timings) = value.get("timings") {
+        if settle.is_none() {
+            settle = field_u64(timings, "settleMs", "settle_ms");
+        }
+        if diff.is_none() {
+            diff = field_u64(timings, "diffMs", "diff_ms");
+        }
+    }
+    if settle.is_none() || diff.is_none() {
+        let mut total_settle = 0u64;
+        let mut total_diff = 0u64;
+        if let Some(outcomes) = value.get("outcomes").and_then(Value::as_array) {
+            for outcome in outcomes {
+                if let Some(timings) = outcome.get("timings") {
+                    if let Some(ms) = field_u64(timings, "settleMs", "settle_ms") {
+                        total_settle = total_settle.saturating_add(ms);
+                    }
+                    if let Some(ms) = field_u64(timings, "diffMs", "diff_ms") {
+                        total_diff = total_diff.saturating_add(ms);
+                    }
+                }
+            }
+        }
+        if settle.is_none() {
+            settle = Some(total_settle);
+        }
+        if diff.is_none() {
+            diff = Some(total_diff);
+        }
+    }
+    (settle.unwrap_or(0), diff.unwrap_or(0))
+}
+
+impl LiveBackend {
+    pub fn new(url: String, token: String) -> Self {
+        Self {
+            url,
+            token,
+            pending_timing: timing::BackendTiming::default(),
+            empty_observations: 0,
+        }
+    }
+
+    fn observe_untimed(&mut self) -> Result<ScreenState, String> {
         let state = ui::fetch_state_opts(&self.url, &self.token, false)?;
-        if state.nodes.is_empty() {
+        if !state.nodes.is_empty() {
+            self.empty_observations = 0;
+            return Ok(state);
+        }
+        self.empty_observations = self.empty_observations.saturating_add(1);
+        if self.empty_observations >= 2 {
             if let Ok(tier2) = ui::fetch_state_opts(&self.url, &self.token, true) {
                 if !tier2.nodes.is_empty() {
                     return Ok(tier2);
@@ -375,48 +577,119 @@ impl AgentBackend for LiveBackend {
         Ok(state)
     }
 
-    fn act(&mut self, action: &Value) -> Result<Value, String> {
+    fn observe_text_untimed(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let needle_lower = needle.to_lowercase();
+        let filtered = ui::fetch_state_filtered(&self.url, &self.token, needle)?;
+        if !filtered
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            return Ok(None);
+        }
+        let full = self.observe_untimed()?;
+        if full
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            Ok(Some(full))
+        } else {
+            Ok(Some(filtered))
+        }
+    }
+
+    fn post_act(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
         let payload = json!({
-            "actions": [action],
-            "fastBatch": false,
+            "actions": actions,
+            "fastBatch": fast_batch,
             "verbose": false,
         })
         .to_string();
-        let (status, body) =
-            http_request(&self.url, &self.token, "POST", "/act", Some(&payload))?;
+        let started = Instant::now();
+        let http_result = http_request(&self.url, &self.token, "POST", "/act", Some(&payload));
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.act_http_ms =
+            self.pending_timing.act_http_ms.saturating_add(elapsed);
+        self.pending_timing.act_requests = self.pending_timing.act_requests.saturating_add(1);
+        let (status, body) = http_result?;
         if status >= 400 {
             return Err(format!(
                 "HTTP {status}: {}",
                 body.chars().take(300).collect::<String>()
             ));
         }
-        let v: Value =
+        let value: Value =
             serde_json::from_str(&body).map_err(|e| format!("Invalid /act response: {e}"))?;
-        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let mut error = v
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if error.is_none() {
-            if let Some(outcomes) = v.get("outcomes").and_then(Value::as_array) {
-                for outcome in outcomes {
-                    if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
-                        error = outcome
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        break;
-                    }
-                }
-            }
-        }
-        let diff = v.get("diffText").and_then(Value::as_str).unwrap_or("");
+        let (settle_ms, diff_ms) = act_timings(&value);
+        self.pending_timing.settle_ms =
+            self.pending_timing.settle_ms.saturating_add(settle_ms);
+        self.pending_timing.diff_ms = self.pending_timing.diff_ms.saturating_add(diff_ms);
+        let executed = value
+            .get("outcomes")
+            .and_then(Value::as_array)
+            .map(|outcomes| outcomes.len() as u32)
+            .unwrap_or(actions.len() as u32);
+        self.pending_timing.actions = self.pending_timing.actions.saturating_add(executed);
+        Ok(value)
+    }
+}
+
+impl AgentBackend for LiveBackend {
+    fn observe(&mut self) -> Result<ScreenState, String> {
+        let started = Instant::now();
+        let result = self.observe_untimed();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        result
+    }
+
+    fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let started = Instant::now();
+        let result = self.observe_text_untimed(needle);
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        result
+    }
+
+    fn act(&mut self, action: &Value) -> Result<Value, String> {
+        let value = self.post_act(std::slice::from_ref(action), false)?;
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = act_error(&value);
+        let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
         Ok(json!({
             "ok": ok,
             "error": error,
             "diffText": truncate(diff, 600),
         }))
+    }
+
+    fn act_batch(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
+        let value = self.post_act(actions, fast_batch)?;
+        let mut outcomes = Vec::new();
+        if let Some(raw) = value.get("outcomes").and_then(Value::as_array) {
+            for outcome in raw {
+                outcomes.push(compact_outcome(outcome));
+            }
+        }
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = act_error(&value);
+        let failed_index = match act_failed_index(&value) {
+            Some(index) => json!(index),
+            None => Value::Null,
+        };
+        let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
+        Ok(json!({
+            "ok": ok,
+            "error": error,
+            "outcomes": outcomes,
+            "failedIndex": failed_index,
+            "diffText": truncate(diff, 600),
+        }))
+    }
+
+    fn take_timing(&mut self) -> timing::BackendTiming {
+        std::mem::take(&mut self.pending_timing)
     }
 
     fn screenshot(&mut self) -> Result<Vec<u8>, String> {
@@ -496,6 +769,97 @@ impl LlmConfig {
 
 pub trait LlmClient {
     fn chat(&mut self, body: &Value) -> Result<Value, String>;
+
+    fn chat_stream(
+        &mut self,
+        body: &Value,
+        on_code: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<ModelReply, String> {
+        let response = self.chat(body)?;
+        let mut reply = parse_model_reply(&response)?;
+        if reply.tool_name == "run_code" {
+            let code = reply
+                .tool_args
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !code.is_empty() && !on_code(&code) {
+                reply.stream_stopped = true;
+            }
+        }
+        Ok(reply)
+    }
+}
+
+fn extract_stream_code_prefix(raw: &str) -> String {
+    let Some(pos) = raw.find("\"code\"") else {
+        return String::new();
+    };
+    let bytes = raw.as_bytes();
+    let mut index = pos + 6;
+    while index < bytes.len() && bytes[index] != b':' {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return String::new();
+    }
+    index += 1;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if index >= bytes.len() || bytes[index] != b'"' {
+        return String::new();
+    }
+    index += 1;
+    let mut out = String::new();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'"' {
+            break;
+        }
+        if byte == b'\\' {
+            if index + 1 >= bytes.len() {
+                break;
+            }
+            let escape = bytes[index + 1];
+            match escape {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'u' => {
+                    if index + 6 > bytes.len() {
+                        break;
+                    }
+                    let hex = &raw[index + 2..index + 6];
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    index += 6;
+                    continue;
+                }
+                _ => {
+                    let ch = raw[index + 1..].chars().next().unwrap_or('\\');
+                    out.push(ch);
+                    index += 1 + ch.len_utf8();
+                    continue;
+                }
+            }
+            index += 2;
+            continue;
+        }
+        let ch = raw[index..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 pub struct OpenAiLlm {
@@ -548,6 +912,164 @@ impl LlmClient for OpenAiLlm {
         }
         Ok(value)
     }
+
+    fn chat_stream(
+        &mut self,
+        body: &Value,
+        on_code: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<ModelReply, String> {
+        let endpoint = self.cfg.endpoint();
+        let mut stream_body = body.clone();
+        if let Some(obj) = stream_body.as_object_mut() {
+            obj.insert("stream".to_string(), json!(true));
+        }
+        let payload = serde_json::to_string(&stream_body).map_err(|e| e.to_string())?;
+        let resp = self
+            .agent
+            .post(&endpoint)
+            .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+            .set("Content-Type", "application/json")
+            .set("Accept", "text/event-stream")
+            .send_string(&payload);
+        let response = match resp {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_code, r)) => r,
+            Err(ureq::Error::Transport(e)) => {
+                return Err(format!("LLM request failed: {e}"));
+            }
+        };
+        let status = response.status();
+        if status >= 400 {
+            let text = response.into_string().unwrap_or_default();
+            return Err(format!("LLM HTTP {status}: {}", truncate(&text, 400)));
+        }
+        let mut reader = BufReader::new(response.into_reader());
+        let mut content = String::new();
+        let mut tool_id = String::new();
+        let mut tool_name = String::new();
+        let mut raw_args = String::new();
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut code_seen = 0usize;
+        let mut stopped = false;
+        let mut line = String::new();
+        'stream: loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed reading LLM stream: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim_start();
+            if data == "[DONE]" {
+                break;
+            }
+            let value: Value = serde_json::from_str(data)
+                .map_err(|e| format!("Invalid LLM stream JSON: {e}"))?;
+            if let Some(err) = value.get("error") {
+                return Err(format!("LLM error: {}", truncate(&err.to_string(), 400)));
+            }
+            if let Some(usage) = value.get("usage") {
+                if let Some(found) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                    prompt_tokens = found;
+                }
+                if let Some(found) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                    completion_tokens = found;
+                }
+            }
+            let choice = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first());
+            let Some(delta) = choice.and_then(|c| c.get("delta")) else {
+                continue;
+            };
+            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                content.push_str(text);
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if call.get("index").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                        continue;
+                    }
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        tool_id.push_str(id);
+                    }
+                    let Some(function) = call.get("function") else {
+                        continue;
+                    };
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        tool_name.push_str(name);
+                    }
+                    if let Some(fragment) = function.get("arguments").and_then(Value::as_str) {
+                        raw_args.push_str(fragment);
+                        if tool_name.is_empty() || tool_name == "run_code" {
+                            let prefix = extract_stream_code_prefix(&raw_args);
+                            let total_chars = prefix.chars().count();
+                            if total_chars > code_seen {
+                                let delta_text: String =
+                                    prefix.chars().skip(code_seen).collect();
+                                code_seen = total_chars;
+                                if !on_code(&delta_text) {
+                                    stopped = true;
+                                    break 'stream;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(reader);
+        let parsed_args = serde_json::from_str::<Value>(&raw_args).ok();
+        let tool_args = match parsed_args {
+            Some(value) if value.is_object() => value,
+            _ if tool_name == "run_code" => {
+                json!({ "code": extract_stream_code_prefix(&raw_args) })
+            }
+            _ => return Err("Streamed tool arguments were not valid JSON".to_string()),
+        };
+        let tool_call_id = if tool_id.is_empty() {
+            format!("call_stream_{}", now_ms())
+        } else {
+            tool_id
+        };
+        let call_name = if tool_name.is_empty() {
+            "run_code".to_string()
+        } else {
+            tool_name
+        };
+        let message = json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [{
+                "id": tool_call_id,
+                "type": "function",
+                "function": {
+                    "name": call_name,
+                    "arguments": tool_args.to_string(),
+                }
+            }]
+        });
+        let response = json!({
+            "choices": [{ "message": message }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            }
+        });
+        let mut reply = parse_model_reply(&response)?;
+        reply.stream_stopped = stopped;
+        Ok(reply)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +1091,111 @@ fn one_line(raw: &str, max: usize) -> String {
     truncate(cleaned.trim(), max)
 }
 
+fn node_flags(node: &UiNode) -> String {
+    let mut flags = Vec::new();
+    if node.clickable {
+        flags.push("clickable");
+    }
+    if node.editable {
+        flags.push("editable");
+    }
+    if node.scrollable {
+        flags.push("scrollable");
+    }
+    if node.focused {
+        flags.push("focused");
+    }
+    if let Some(checked) = node.checked {
+        flags.push(if checked { "checked" } else { "unchecked" });
+    }
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(","))
+    }
+}
+
+fn format_node_line(node: &UiNode) -> String {
+    let label = node.combined_label();
+    let res = if node.res_id.is_empty() {
+        String::new()
+    } else {
+        format!(" id={}", node.res_id)
+    };
+    let source = if node.source.trim().is_empty() {
+        "tree"
+    } else {
+        node.source.trim()
+    };
+    let source_tag = if source == "tree" {
+        String::new()
+    } else {
+        match node.confidence {
+            Some(conf) => format!(" [{} {:.2}]", source, conf),
+            None => format!(" [{}]", source),
+        }
+    };
+    format!(
+        "[{}] {} \"{}\"{}{}{}",
+        node.id,
+        node.short_class(),
+        one_line(&label, 60).replace('"', "'"),
+        res,
+        node_flags(node),
+        source_tag
+    )
+}
+
+fn node_signature(node: &UiNode) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}",
+        node.short_class(),
+        node.combined_label(),
+        node.res_id,
+        node.clickable,
+        node.editable,
+        node.scrollable,
+        node.focused,
+        node.checked,
+        node.source,
+        node.confidence
+    )
+}
+
+fn is_modal_node(node: &UiNode) -> bool {
+    let cls = node.cls.to_lowercase();
+    let res_id = node.res_id.to_lowercase();
+    for token in ["alertdialog", "dialog", "bottomsheet", "popupwindow"] {
+        if cls.contains(token) || res_id.contains(token) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bounds_contain(outer: (i32, i32, i32, i32), node: &UiNode) -> bool {
+    node.bounds.left >= outer.0
+        && node.bounds.top >= outer.1
+        && node.bounds.right <= outer.2
+        && node.bounds.bottom <= outer.3
+}
+
+fn modal_bounds(state: &ScreenState) -> Option<(i32, i32, i32, i32)> {
+    let mut best: Option<((i32, i32, i32, i32), i64)> = None;
+    for node in &state.nodes {
+        if !is_modal_node(node) {
+            continue;
+        }
+        let b = &node.bounds;
+        let area = i64::from((b.right - b.left).max(0)) * i64::from((b.bottom - b.top).max(0));
+        let bounds = (b.left, b.top, b.right, b.bottom);
+        if best.map(|found| area > found.1).unwrap_or(true) {
+            best = Some((bounds, area));
+        }
+    }
+    best.map(|found| found.0)
+}
+
 /// Compact fresh UI state for the LLM. Every line starts with the node index
 /// that the model must pass back to click/fill.
 pub fn format_observation(state: &ScreenState) -> String {
@@ -576,6 +1203,31 @@ pub fn format_observation(state: &ScreenState) -> String {
 }
 
 pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
+    let modal = modal_bounds(state);
+    let mut groups: Vec<(&UiNode, usize)> = Vec::new();
+    let mut candidates = 0usize;
+    let mut last_sig = String::new();
+    for node in &state.nodes {
+        if let Some(bounds) = modal {
+            if !bounds_contain(bounds, node) {
+                continue;
+            }
+        }
+        let label = node.combined_label();
+        if label.trim().is_empty() && !node.is_interactive() {
+            continue;
+        }
+        candidates += 1;
+        let sig = node_signature(node);
+        if sig == last_sig {
+            if let Some(last) = groups.last_mut() {
+                last.1 += 1;
+                continue;
+            }
+        }
+        groups.push((node, 1));
+        last_sig = sig;
+    }
     let mut out = format!(
         "Current screen: package={} size={}x{} visibleNodes={}\n",
         if state.package_name.is_empty() {
@@ -585,56 +1237,103 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
         },
         state.screen_width,
         state.screen_height,
-        state.nodes.len()
+        candidates
     );
     let mut shown = 0usize;
-    for node in &state.nodes {
+    for (node, count) in groups {
         if shown >= cap {
             out.push_str(&format!(
                 "... ({} more nodes not shown)\n",
-                state.nodes.len().saturating_sub(shown)
+                candidates.saturating_sub(shown)
             ));
             break;
         }
-        let label = node.combined_label();
-        let is_interactive = node.is_interactive();
-        if label.trim().is_empty() && !is_interactive {
-            continue;
+        out.push_str(&format_node_line(node));
+        if count > 1 {
+            out.push_str(&format!(" ... x {count}"));
         }
-        let mut flags = Vec::new();
-        if node.clickable {
-            flags.push("clickable");
-        }
-        if node.editable {
-            flags.push("editable");
-        }
-        if node.scrollable {
-            flags.push("scrollable");
-        }
-        if node.focused {
-            flags.push("focused");
-        }
-        if let Some(checked) = node.checked {
-            flags.push(if checked { "checked" } else { "unchecked" });
-        }
-        let res = if node.res_id.is_empty() {
-            String::new()
-        } else {
-            format!(" id={}", node.res_id)
-        };
-        out.push_str(&format!(
-            "[{}] {} \"{}\"{}{}\n",
-            node.id,
-            node.short_class(),
-            one_line(&label, 70).replace('"', "'"),
-            res,
-            if flags.is_empty() {
-                String::new()
+        out.push('\n');
+        shown += count;
+    }
+    out.trim_end().to_string()
+}
+
+pub fn format_diff(prev: &ScreenState, curr: &ScreenState) -> String {
+    format_diff_with_cap(prev, curr, DEFAULT_OBSERVATION_NODE_CAP)
+}
+
+pub fn format_diff_with_cap(prev: &ScreenState, curr: &ScreenState, cap: usize) -> String {
+    let mut prev_by_id: BTreeMap<u32, &UiNode> = BTreeMap::new();
+    let mut prev_ids: BTreeMap<u32, bool> = BTreeMap::new();
+    for node in &prev.nodes {
+        prev_by_id.insert(node.id, node);
+        prev_ids.insert(node.id, true);
+    }
+    let mut curr_ids: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut added: Vec<&UiNode> = Vec::new();
+    let mut changed: Vec<&UiNode> = Vec::new();
+    let mut unchanged = 0usize;
+    for node in &curr.nodes {
+        curr_ids.insert(node.id, true);
+        if let Some(old) = prev_by_id.get(&node.id) {
+            if node_signature(old) == node_signature(node) {
+                unchanged += 1;
             } else {
-                format!(" [{}]", flags.join(","))
+                changed.push(node);
             }
-        ));
-        shown += 1;
+        } else {
+            added.push(node);
+        }
+    }
+    let mut removed: Vec<&UiNode> = Vec::new();
+    for node in &prev.nodes {
+        if !curr_ids.contains_key(&node.id) {
+            removed.push(node);
+        }
+    }
+    let total = prev.nodes.len().max(curr.nodes.len());
+    let changed_total = added.len() + removed.len() + changed.len();
+    if total > 0 && changed_total * 100 > total * 60 {
+        return format_observation_with_cap(curr, cap);
+    }
+    let mut out = format!(
+        "Screen diff: package={} nodes={} added={} removed={} changed={} unchanged={}\n",
+        if curr.package_name.is_empty() {
+            "unknown"
+        } else {
+            &curr.package_name
+        },
+        curr.nodes.len(),
+        added.len(),
+        removed.len(),
+        changed.len(),
+        unchanged
+    );
+    let mut lines = 0usize;
+    let all = added.len() + removed.len() + changed.len();
+    for node in added {
+        if lines >= cap {
+            break;
+        }
+        out.push_str(&format!("+ {}\n", format_node_line(node)));
+        lines += 1;
+    }
+    for node in removed {
+        if lines >= cap {
+            break;
+        }
+        out.push_str(&format!("- {}\n", format_node_line(node)));
+        lines += 1;
+    }
+    for node in changed {
+        if lines >= cap {
+            break;
+        }
+        out.push_str(&format!("~ {}\n", format_node_line(node)));
+        lines += 1;
+    }
+    if lines < all {
+        out.push_str(&format!("... ({} more changes not shown)\n", all - lines));
     }
     out.trim_end().to_string()
 }
@@ -733,7 +1432,7 @@ pub fn tool_call_to_outcome(
             let idx = arg_u64(args, "index")
                 .ok_or_else(|| "click requires integer 'index'".to_string())?;
             let node = find_node(state, idx)?;
-            if matches!(node.cls.as_str(), "OCR" | "VisualBox" | "Template") {
+            if matches!(node.cls.as_str(), "OCR" | "VisualBox" | "Template" | "Icon") {
                 json!({
                     "type": "tap",
                     "x": node.bounds.center_x(),
@@ -838,6 +1537,7 @@ pub struct ModelReply {
     pub tool_call_id: String,
     pub assistant_message: Value,
     pub usage: TaskUsage,
+    pub stream_stopped: bool,
 }
 
 fn content_text(message: &Value) -> String {
@@ -946,26 +1646,23 @@ pub fn parse_model_reply(resp: &Value) -> Result<ModelReply, String> {
         tool_call_id,
         assistant_message: message,
         usage,
+        stream_stopped: false,
     })
 }
 
-const SYSTEM_PROMPT: &str = "You control an Android phone through Octodroid.\n\
-Work in CODE MODE: on each turn call run_code with a small JavaScript-like OctoScript program that performs as much of the task as possible in one batch using observations, loops and conditionals. Do not split obvious flows into one action per turn.\n\
-\n\
-Available builtins inside run_code:\n\
-- ui() (or observe()) -> refreshes the screen and returns {package, width, height, count, nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}. Nodes include all snapshot nodes (up to 200) and each node's .index is its node index; always pass node.index to click/fill, not the loop counter.\n\
-- find(text) -> first node index whose label/desc/id contains text (case-insensitive), or -1; prefer non-editable results so a search-box query doesn't match the input itself. find_all(text) -> array of indices. lower(s), upper(s), contains(a,b), len(x).\n\
-- click(index) / long_click(index) / fill(index, text) -> bool (true on success). Actions update the screen; before the next index action, ui()/find()/actions automatically refresh the tree.\n\
-- tap(x,y), tap_pct(x,y), drag(x1,y1,x2,y2,ms?), scroll(\"up\"|\"down\") (up reveals higher content, down reveals lower), swipe(same as scroll or drag), launch(app), open_url(url), press(\"back\"|\"home\"|\"recents\"|\"enter\"|\"hide_keyboard\") -> bool.\n\
-- wait(ms), wait_for_text(text, timeoutMs?) -> bool, ask_human(reason) (blocks for on-phone Resume), log(value), complete(success, message).\n\
-\n\
-Language: let/const, =, +=, -=, ++, --, if/else, for (let i = 0; i < n; i++), while, break/continue, return, arrays, [] indexing, .length, property access, + - * / %, == != < <= > >= && || !, ternary ?:. String plus checks (e.g. i < nodes.length) work.\n\
+const SYSTEM_PROMPT: &str = "You control an Android phone via Octodroid Code Mode. Each turn call run_code with 1-5 steps toward the next visible goal (not the whole task, not one click). Use find/wait_for_text/expect-style checks inside the program so it stops if the screen is not what you expected.\n\
+Builtins:\n\
+- ui()/observe() -> {package,width,height,count,nodes:[{index,label,desc,id,class,clickable,editable,scrollable,focused,checked,x,y}]}; node.index is the node id for click/fill.\n\
+- find(text)/find_all(text) -> node index(es) matching label/desc/id case-insensitively; lower(s), upper(s), contains(a,b), len(x).\n\
+- click(index), long_click(index), fill(index,text) -> bool; actions auto-refresh before the next indexed action.\n\
+- tap(x,y), tap_pct(x,y), drag(x1,y1,x2,y2,ms?), scroll(\"up\"|\"down\"), swipe(...), launch(app), open_url(url), press(\"back\"|\"home\"|\"recents\"|\"enter\"|\"hide_keyboard\") -> bool.\n\
+- wait(ms), wait_for_text(text, timeoutMs?) -> bool, ask_human(reason), log(value), complete(success, message).\n\
+Syntax: let/const, assignments, ++/--, if/else, for, while, break/continue, return, arrays, indexing, .length, arithmetic, comparisons, && || !, ternary ?:.\n\
 Rules:\n\
-- Use indices from the latest ui()/find() only; never invent an index. Use lower()/contains() or find() instead of guessing.\n\
-- Popups/permission dialogs: choose the safe option; never confirm payments, purchases, sending messages, installs, or account changes without asking the user. Use ask_human when blocked or unsure.\n\
-- Call complete(true, \"concise result\") as soon as the goal is achieved, or complete(false, \"reason\") if impossible. Check booleans when an action matters and break/return early if it fails.\n\
-- Each run_code block allows a bounded number of device actions and observations; keep programs focused. A fresh UI observation is also sent at the start of every turn.\n\
-- Keep log() output concise (short summaries/results), never dump every UI node unless strictly needed.";
+- Use indices from the latest ui()/find() only; call ui()/find() when the screen changes.\n\
+- Choose safe options in permission/popup dialogs; never confirm payments, sends, installs, or account changes without asking via ask_human.\n\
+- Call complete(true,\"concise result\") when done, or complete(false,\"reason\") if blocked. Check action booleans and break early on failure.\n\
+- Keep log() concise; never dump every UI node.";
 
 fn build_goal_message(task: &str, context: Option<&str>) -> Value {
     let mut content = format!(
@@ -981,40 +1678,208 @@ fn build_goal_message(task: &str, context: Option<&str>) -> Value {
     })
 }
 
+fn message_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut out = Vec::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push(text);
+                }
+            }
+            out.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn is_summary_message(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("user")
+        && message_text(msg).starts_with("Earlier steps:")
+}
+
 fn is_observation_message(msg: &Value) -> bool {
     if msg.get("role").and_then(Value::as_str) != Some("user") {
         return false;
     }
-    match msg.get("content") {
-        Some(Value::String(s)) => s.starts_with("Step ") && s.contains("UI state:"),
-        Some(Value::Array(parts)) => parts.iter().any(|p| {
-            p.get("text")
-                .and_then(Value::as_str)
-                .map(|s| s.starts_with("Step ") && s.contains("UI state:"))
-                .unwrap_or(false)
-        }),
-        _ => false,
+    let text = message_text(msg);
+    (text.starts_with("Step ") && text.contains("UI state:"))
+        || text.starts_with("[older screen omitted]")
+}
+
+fn summarize_tool_text(content: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return one_line(content, 100);
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ok) = value.get("ok").and_then(Value::as_bool) {
+        parts.push(if ok { "ok".to_string() } else { "failed".to_string() });
+    }
+    if let Some(success) = value.get("success").and_then(Value::as_bool) {
+        parts.push(
+            if success {
+                "success".to_string()
+            } else {
+                "failure".to_string()
+            },
+        );
+    }
+    if let Some(error) = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(one_line(error, 80));
+    }
+    if let Some(actions) = value.get("actions").and_then(Value::as_u64) {
+        parts.push(format!("actions={actions}"));
+    }
+    if parts.is_empty() {
+        one_line(content, 100)
+    } else {
+        parts.join(", ")
     }
 }
 
-/// Keep the full task goal plus only the most recent UI observations/tool
-/// exchanges so prompt tokens don't grow linearly with task length.
-fn prune_agent_messages(messages: &mut Vec<Value>, keep_observations: usize) {
+fn summarize_assistant_tool(assistant: &Value, tool: Option<&Value>) -> String {
+    let calls = assistant
+        .get("tool_calls")
+        .and_then(Value::as_array);
+    let mut line = String::new();
+    if let Some(call) = calls.and_then(|items| items.first()) {
+        let name = call
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
+        let raw_args = call
+            .get("function")
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let desc = match serde_json::from_str::<Value>(raw_args) {
+            Ok(args) => match args.get("code").and_then(Value::as_str) {
+                Some(code) => one_line(code, 80),
+                None => one_line(&args.to_string(), 80),
+            },
+            Err(_) => one_line(raw_args, 80),
+        };
+        line.push_str(name);
+        if !desc.is_empty() {
+            line.push('(');
+            line.push_str(&desc);
+            line.push(')');
+        }
+    } else {
+        line.push_str("step");
+    }
+    if let Some(tool_msg) = tool {
+        let content = message_text(tool_msg);
+        line.push_str(" -> ");
+        line.push_str(&summarize_tool_text(&content));
+    }
+    line
+}
+
+fn prune_agent_messages(messages: &mut Vec<Value>, config: HistoryConfig) {
+    if messages.len() < 2 {
+        return;
+    }
+    let keep_observations = config.keep_observations.max(1);
+    let keep_exchanges = config.keep_exchanges.max(1);
+    let mut summary_lines: Vec<String> = Vec::new();
+    let summary_index = messages.iter().position(is_summary_message);
+    if let Some(index) = summary_index {
+        let text = message_text(&messages[index]);
+        for line in text.lines().skip(1) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                summary_lines.push(trimmed.to_string());
+            }
+        }
+    }
+    let mut assistant_indices: Vec<usize> = Vec::new();
+    for (index, msg) in messages.iter().enumerate() {
+        if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+            assistant_indices.push(index);
+        }
+    }
+    let mut cutoff = if assistant_indices.len() > keep_exchanges {
+        assistant_indices[assistant_indices.len() - keep_exchanges]
+    } else {
+        2
+    };
+    if cutoff > 2 && is_observation_message(&messages[cutoff - 1]) {
+        cutoff -= 1;
+    }
+    let mut pending_assistant: Option<&Value> = None;
+    let scan_start = 2;
+    for msg in &messages[scan_start..cutoff.min(messages.len())] {
+        if is_summary_message(msg) {
+            continue;
+        }
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(previous) = pending_assistant.take() {
+                summary_lines.push(summarize_assistant_tool(previous, None));
+            }
+            pending_assistant = Some(msg);
+        } else if role == "tool" {
+            if let Some(previous) = pending_assistant.take() {
+                summary_lines.push(summarize_assistant_tool(previous, Some(msg)));
+            }
+        }
+    }
+    if let Some(previous) = pending_assistant.take() {
+        summary_lines.push(summarize_assistant_tool(previous, None));
+    }
     let obs_indices: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_observation_message(m))
-        .map(|(i, _)| i)
+        .filter(|(_, msg)| is_observation_message(msg))
+        .map(|(index, _)| index)
         .collect();
-    if obs_indices.len() <= keep_observations || messages.len() < 2 {
-        return;
+    let full_from = if obs_indices.len() > keep_observations {
+        obs_indices[obs_indices.len() - keep_observations]
+    } else {
+        0
+    };
+    let mut kept: Vec<Value> = Vec::new();
+    kept.push(messages[0].clone());
+    kept.push(messages[1].clone());
+    for (index, msg) in messages.iter().enumerate() {
+        if index >= cutoff {
+            break;
+        }
+        if is_observation_message(msg) && index >= full_from {
+            kept.push(msg.clone());
+        }
     }
-    let start = obs_indices[obs_indices.len() - keep_observations];
-    let mut pruned = Vec::with_capacity(messages.len() - start + 2);
-    pruned.push(messages[0].clone());
-    pruned.push(messages[1].clone());
-    pruned.extend(messages[start..].iter().cloned());
-    *messages = pruned;
+    if !summary_lines.is_empty() {
+        kept.push(json!({
+            "role": "user",
+            "content": format!("Earlier steps:\n{}", summary_lines.join("\n")),
+        }));
+    }
+    for (index, msg) in messages.iter().enumerate().skip(cutoff) {
+        if is_summary_message(msg) {
+            continue;
+        }
+        if is_observation_message(msg) {
+            if index >= full_from {
+                kept.push(msg.clone());
+            } else {
+                kept.push(json!({
+                    "role": "user",
+                    "content": "[older screen omitted]",
+                }));
+            }
+        } else {
+            kept.push(msg.clone());
+        }
+    }
+    *messages = kept;
 }
 
 fn observation_message(step: u32, text: &str, vision_image: Option<String>) -> Value {
@@ -1071,8 +1936,40 @@ fn run_tool(
     }
 }
 
+fn record_step_timing(
+    task: &mut TaskRecord,
+    backend: &mut dyn AgentBackend,
+    step_started: Instant,
+    llm_ms: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    est_prompt_tokens: u64,
+    show_timing: bool,
+) {
+    let pending = backend.take_timing();
+    let sample = timing::StepTiming {
+        step: task.steps,
+        observe_ms: pending.observe_ms,
+        act_http_ms: pending.act_http_ms,
+        settle_ms: pending.settle_ms,
+        diff_ms: pending.diff_ms,
+        llm_ms,
+        total_ms: step_started.elapsed().as_millis() as u64,
+        tokens_in,
+        tokens_out,
+        actions: pending.actions,
+        act_requests: pending.act_requests,
+        est_prompt_tokens,
+    };
+    if show_timing {
+        eprintln!("{}", timing::step_line(&sample));
+    }
+    task.timing.push(sample);
+}
+
 /// Run the observe -> model -> act loop until completion, failure, cancellation,
 /// or max steps.
+#[cfg(test)]
 pub fn run_agent(
     task: &mut TaskRecord,
     backend: &mut dyn AgentBackend,
@@ -1082,6 +1979,7 @@ pub fn run_agent(
     run_agent_with_context(task, backend, llm, store_dir, None);
 }
 
+#[cfg(test)]
 pub fn run_agent_with_context(
     task: &mut TaskRecord,
     backend: &mut dyn AgentBackend,
@@ -1089,6 +1987,22 @@ pub fn run_agent_with_context(
     store_dir: Option<&Path>,
     context: Option<&str>,
 ) {
+    run_agent_with_options(task, backend, llm, store_dir, context, RunConfig::default());
+}
+
+pub fn run_agent_with_options(
+    task: &mut TaskRecord,
+    backend: &mut dyn AgentBackend,
+    llm: &mut dyn LlmClient,
+    store_dir: Option<&Path>,
+    context: Option<&str>,
+    config: RunConfig,
+) {
+    let show_timing = config.show_timing;
+    let batch = config.batch;
+    let history = config.history;
+    let block_actions = config.block_actions.max(1);
+    let block_observations = config.block_observations.max(1);
     task.status = "running".to_string();
     task.started_at_ms = Some(now_ms());
     task.succeeded = None;
@@ -1098,6 +2012,7 @@ pub fn run_agent_with_context(
     task.actions = 0;
     task.llm_ms = 0;
     task.usage = TaskUsage::default();
+    task.timing = timing::TaskTiming::default();
     task.finished_at_ms = None;
     push_event(
         task,
@@ -1119,6 +2034,9 @@ pub fn run_agent_with_context(
         json!({ "role": "system", "content": SYSTEM_PROMPT }),
         build_goal_message(&task.task, context),
     ];
+    let mut prev_state: Option<ScreenState> = None;
+    let mut pending_state: Option<ScreenState> = None;
+    let mut pending_observation: Option<String> = None;
 
     loop {
         if task.cancel_requested || is_cancel_requested(store_dir, &task.id) {
@@ -1149,16 +2067,30 @@ pub fn run_agent_with_context(
             push_event(task, "user_message", json!({ "message": msg }));
         }
 
-        let state = match backend.observe() {
-            Ok(s) => s,
-            Err(e) => {
-                mark_failed(task, format!("Observation failed: {e}"));
-                task.finished_at_ms = Some(now_ms());
-                push_event(task, "task_failed", json!({ "error": task.error }));
-                break;
+        let step_started = Instant::now();
+        let _ = backend.take_timing();
+        let state = if let Some(cached) = pending_state.take() {
+            cached
+        } else {
+            match backend.observe() {
+                Ok(s) => s,
+                Err(e) => {
+                    mark_failed(task, format!("Observation failed: {e}"));
+                    task.finished_at_ms = Some(now_ms());
+                    push_event(task, "task_failed", json!({ "error": task.error }));
+                    break;
+                }
             }
         };
-        let observation = format_observation(&state);
+        let carried_observation = pending_observation.take();
+        let observation = match &carried_observation {
+            Some(text) => text.clone(),
+            None => match &prev_state {
+                Some(previous) => format_diff(previous, &state),
+                None => format_observation(&state),
+            },
+        };
+        prev_state = Some(state.clone());
         push_event(
             task,
             "observation",
@@ -1191,8 +2123,10 @@ pub fn run_agent_with_context(
         if let Some(e) = &screenshot_error {
             push_event(task, "screenshot_failed", json!({ "error": e }));
         }
-        messages.push(observation_message(task.steps + 1, &observation, vision_image));
-        prune_agent_messages(&mut messages, 2);
+        if carried_observation.is_none() {
+            messages.push(observation_message(task.steps + 1, &observation, vision_image));
+        }
+        prune_agent_messages(&mut messages, history);
 
         let body = json!({
             "model": task.model,
@@ -1201,27 +2135,145 @@ pub fn run_agent_with_context(
             "tool_choice": "auto",
             "temperature": 0,
         });
+        let request_chars = serde_json::to_string(&body)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let est_prompt_tokens = (request_chars / 4) as u64;
+        let total_cap = task.max_steps.max(1).saturating_mul(15);
+        let remaining = total_cap.saturating_sub(task.actions);
         let llm_started = Instant::now();
-        let response_result = llm.chat(&body);
-        let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
-        task.llm_ms = task.llm_ms.saturating_add(llm_elapsed_ms);
-        let response = match response_result {
-            Ok(r) => r,
-            Err(e) => {
-                mark_failed(task, format!("LLM request failed: {e}"));
-                task.finished_at_ms = Some(now_ms());
-                push_event(
-                    task,
-                    "task_failed",
-                    json!({ "error": task.error, "llmMs": llm_elapsed_ms }),
-                );
-                break;
+        let mut streamed_outcome: Option<codemode::CodeOutcome> = None;
+        let mut stream_partial_code: Option<String> = None;
+        let mut stream_stopped = false;
+        let reply_result: Result<ModelReply, (bool, String)> = {
+            let mut splitter = codemode::StatementSplitter::new();
+            let mut session = codemode::CodeSession::new(
+                backend,
+                &state,
+                remaining.min(block_actions),
+                block_observations,
+                batch,
+            );
+            let mut buffered: Vec<String> = Vec::new();
+            let mut early: Option<(String, Option<String>)> = None;
+            let mut saw_action = false;
+            let mut partial_code = String::new();
+            let result = llm.chat_stream(&body, &mut |delta: &str| -> bool {
+                if early.is_some() {
+                    return false;
+                }
+                partial_code.push_str(delta);
+                let statements = splitter.push(delta);
+                for statement in statements {
+                    if early.is_some() {
+                        break;
+                    }
+                    if !saw_action && codemode::is_side_effect_free_statement(&statement) {
+                        match session.exec_stream_statement(&statement) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let err = format!("Check failed: {}", one_line(&statement, 120));
+                                session.fail(err.clone(), Some(statement.clone()));
+                                early = Some((err, Some(statement)));
+                                break;
+                            }
+                            Err(err) => {
+                                early = Some((err, Some(statement)));
+                                break;
+                            }
+                        }
+                        if session.is_completed() {
+                            break;
+                        }
+                    } else {
+                        saw_action = true;
+                        buffered.push(statement);
+                    }
+                }
+                early.is_none()
+            });
+            match result {
+                Ok(reply) => {
+                    let mut early_error = early.as_ref().map(|item| item.0.clone());
+                    let stopped = reply.stream_stopped || early.is_some();
+                    if !stopped {
+                        let tail = splitter.finish();
+                        for statement in tail {
+                            if early_error.is_some() || session.is_completed() {
+                                break;
+                            }
+                            if !saw_action && codemode::is_side_effect_free_statement(&statement) {
+                                match session.exec_stream_statement(&statement) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        let err = format!("Check failed: {}", one_line(&statement, 120));
+                                        session.fail(err.clone(), Some(statement.clone()));
+                                        early_error = Some(err);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        early_error = Some(err);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                saw_action = true;
+                                buffered.push(statement);
+                            }
+                        }
+                    }
+                    if early_error.is_none() && !stopped && !buffered.is_empty() && !session.is_completed() {
+                        let buffered_code = buffered.join("\n");
+                        match session.exec_stream_statement(&buffered_code) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let err = format!("Check failed: {}", one_line(&buffered_code, 120));
+                                session.fail(err.clone(), None);
+                                early_error = Some(err);
+                            }
+                            Err(err) => early_error = Some(err),
+                        }
+                    }
+                    if let Some(err) = &early_error {
+                        if let Some((_, statement)) = &early {
+                            session.fail(err.clone(), statement.clone());
+                        } else {
+                            session.fail(err.clone(), None);
+                        }
+                    }
+                    let stopped_early = stopped || early_error.is_some();
+                    if stopped_early {
+                        let reply_code = reply
+                            .tool_args
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let partial = if !reply_code.is_empty() {
+                            reply_code
+                        } else {
+                            partial_code.clone()
+                        };
+                        stream_partial_code = Some(partial);
+                        stream_stopped = true;
+                    }
+                    streamed_outcome = Some(session.finish());
+                    Ok(reply)
+                }
+                Err(err) => Err((true, err)),
             }
         };
-        let reply = match parse_model_reply(&response) {
-            Ok(r) => r,
-            Err(e) => {
-                mark_failed(task, e);
+        let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
+        task.llm_ms = task.llm_ms.saturating_add(llm_elapsed_ms);
+        let reply = match reply_result {
+            Ok(reply) => reply,
+            Err((request_failed, err)) => {
+                let message = if request_failed {
+                    format!("LLM request failed: {err}")
+                } else {
+                    err
+                };
+                mark_failed(task, message);
                 task.finished_at_ms = Some(now_ms());
                 push_event(
                     task,
@@ -1255,6 +2307,8 @@ pub fn run_agent_with_context(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let streamed = streamed_outcome.is_some();
+            if !streamed {
             if let Some(err) = &reply.args_error {
                 let result = json!({ "ok": false, "error": err });
                 messages.push(json!({
@@ -1266,6 +2320,16 @@ pub fn run_agent_with_context(
                     task,
                     "tool_result",
                     json!({ "step": task.steps, "tool": "run_code", "ok": false, "error": err }),
+                );
+                record_step_timing(
+                    task,
+                    backend,
+                    step_started,
+                    llm_elapsed_ms,
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    est_prompt_tokens,
+                    show_timing,
                 );
                 if let Some(dir) = store_dir {
                     let _ = save_task_at(dir, task);
@@ -1285,12 +2349,22 @@ pub fn run_agent_with_context(
                     "tool_result",
                     json!({ "step": task.steps, "tool": "run_code", "ok": false, "error": err }),
                 );
+                record_step_timing(
+                    task,
+                    backend,
+                    step_started,
+                    llm_elapsed_ms,
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    est_prompt_tokens,
+                    show_timing,
+                );
                 if let Some(dir) = store_dir {
                     let _ = save_task_at(dir, task);
                 }
                 continue;
             }
-            let total_cap = task.max_steps.max(1).saturating_mul(15);
+            }
             if task.actions >= total_cap {
                 let msg = format!("Action budget reached ({total_cap})");
                 mark_failed(task, msg.clone());
@@ -1301,14 +2375,33 @@ pub fn run_agent_with_context(
                     "task_failed",
                     json!({ "error": task.error, "steps": task.steps, "actions": task.actions }),
                 );
+                record_step_timing(
+                    task,
+                    backend,
+                    step_started,
+                    llm_elapsed_ms,
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    est_prompt_tokens,
+                    show_timing,
+                );
                 if let Some(dir) = store_dir {
                     let _ = save_task_at(dir, task);
                 }
                 break;
             }
-            let remaining = total_cap - task.actions;
             let exec_started = Instant::now();
-            let outcome = codemode::execute_code(backend, &state, &code, remaining.min(20));
+            let outcome = match streamed_outcome.take() {
+                Some(outcome) => outcome,
+                None => codemode::execute_code_with_limits(
+                    backend,
+                    &state,
+                    &code,
+                    remaining.min(block_actions),
+                    block_observations,
+                    batch,
+                ),
+            };
             let exec_ms = exec_started.elapsed().as_millis() as u64;
             task.actions = task.actions.saturating_add(outcome.actions.len() as u32);
             for rec in &outcome.actions {
@@ -1333,10 +2426,14 @@ pub fn run_agent_with_context(
                     "code": code,
                     "ok": outcome.ok,
                     "error": outcome.error,
+                    "failedStatement": outcome.failed_statement,
                     "logs": outcome.logs,
                     "actions": outcome.actions.len(),
                     "observations": outcome.observations,
                     "execMs": exec_ms,
+                    "streamed": streamed,
+                    "streamStopped": stream_stopped,
+                    "partialCode": stream_partial_code,
                     "completed": outcome.completed.as_ref().map(|(success, message)| json!({
                         "success": success,
                         "message": message,
@@ -1368,23 +2465,68 @@ pub fn run_agent_with_context(
                         "actions": task.actions,
                     }),
                 );
+                record_step_timing(
+                    task,
+                    backend,
+                    step_started,
+                    llm_elapsed_ms,
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    est_prompt_tokens,
+                    show_timing,
+                );
                 if let Some(dir) = store_dir {
                     let _ = save_task_at(dir, task);
                 }
                 break;
             }
-            let result = json!({
+            let after_result = backend.observe();
+            let screen_text = match after_result {
+                Ok(after) => {
+                    let diff = format_diff(&state, &after);
+                    pending_state = Some(after);
+                    pending_observation = Some(diff.clone());
+                    diff
+                }
+                Err(e) => {
+                    push_event(
+                        task,
+                        "observation_failed",
+                        json!({ "step": task.steps, "error": e }),
+                    );
+                    format!("<observation failed: {e}>")
+                }
+            };
+            let mut result = json!({
                 "ok": outcome.ok,
                 "error": outcome.error,
+                "failedStatement": outcome.failed_statement,
                 "logs": outcome.logs,
                 "actions": outcome.actions.len(),
                 "observations": outcome.observations,
+                "screen": screen_text,
             });
+            if let Some(partial) = &stream_partial_code {
+                result["partialCode"] = json!(partial);
+            }
+            if stream_stopped {
+                result["streamStopped"] = json!(true);
+            }
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": reply.tool_call_id,
                 "content": truncate(&result.to_string(), 4000),
             }));
+            record_step_timing(
+                task,
+                backend,
+                step_started,
+                llm_elapsed_ms,
+                reply.usage.prompt_tokens,
+                reply.usage.completion_tokens,
+                est_prompt_tokens,
+                show_timing,
+            );
             if let Some(dir) = store_dir {
                 let _ = save_task_at(dir, task);
             }
@@ -1403,6 +2545,16 @@ pub fn run_agent_with_context(
                     task,
                     "tool_result",
                     json!({ "step": task.steps, "tool": "complete", "ok": false, "error": err }),
+                );
+                record_step_timing(
+                    task,
+                    backend,
+                    step_started,
+                    llm_elapsed_ms,
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    est_prompt_tokens,
+                    show_timing,
                 );
                 if let Some(dir) = store_dir {
                     let _ = save_task_at(dir, task);
@@ -1443,6 +2595,16 @@ pub fn run_agent_with_context(
                 "complete",
                 json!({ "success": success, "message": message, "steps": task.steps }),
             );
+            record_step_timing(
+                task,
+                backend,
+                step_started,
+                llm_elapsed_ms,
+                reply.usage.prompt_tokens,
+                reply.usage.completion_tokens,
+                est_prompt_tokens,
+                show_timing,
+            );
             if let Some(dir) = store_dir {
                 let _ = save_task_at(dir, task);
             }
@@ -1472,6 +2634,16 @@ pub fn run_agent_with_context(
             "tool_call_id": reply.tool_call_id,
             "content": result_text,
         }));
+        record_step_timing(
+            task,
+            backend,
+            step_started,
+            llm_elapsed_ms,
+            reply.usage.prompt_tokens,
+            reply.usage.completion_tokens,
+            est_prompt_tokens,
+            show_timing,
+        );
         if let Some(dir) = store_dir {
             let _ = save_task_at(dir, task);
         }
@@ -1484,307 +2656,19 @@ pub fn run_agent_with_context(
         .usage
         .prompt_tokens
         .saturating_add(task.usage.completion_tokens);
+    if show_timing {
+        eprintln!("{}", timing::summary_table(&task.timing));
+    }
     if let Some(dir) = store_dir {
         let _ = save_task_at(dir, task);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Agent ↔ skill compilation + replay-first
-// ---------------------------------------------------------------------------
-
-fn normalize_task_text(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-fn fnv1a_hex(raw: &str) -> String {
-    let mut hash: u32 = 2_166_136_261;
-    for byte in raw.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    format!("{hash:08x}")
-}
-
-pub(crate) fn task_skill_name(goal: &str) -> String {
-    let normalized = normalize_task_text(goal);
-    let slug: String = normalized
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(32)
-        .collect();
-    let slug = if slug.is_empty() {
-        "goal".to_string()
-    } else {
-        slug
-    };
-    format!("task-{}-{}", slug, &fnv1a_hex(&normalized)[..8])
-}
-
-fn skill_path_in(dir: &Path, name: &str, app: &str) -> PathBuf {
-    let name_part = compile::sanitize_filename(name);
-    let app = app.trim();
-    if app.is_empty() {
-        dir.join(format!("{name_part}.json"))
-    } else {
-        dir.join(format!(
-            "{}__{}.json",
-            compile::sanitize_filename(app),
-            name_part
-        ))
-    }
-}
-
-/// Find a saved skill matching the normalized task text (or deterministic name).
-pub(crate) fn find_skill_for_task_in(
-    goal: &str,
-    dir: &Path,
-) -> Option<(PathBuf, compile::SkillFile)> {
-    let normalized = normalize_task_text(goal);
-    let expected_name = task_skill_name(goal);
-    let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(PathBuf, compile::SkillFile, u64)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(skill) = compile::load_skill(&path) else {
-            continue;
-        };
-        let text_match = !skill.task_text.trim().is_empty()
-            && normalize_task_text(&skill.task_text) == normalized;
-        if !text_match && skill.name != expected_name {
-            continue;
-        }
-        let newest = skill
-            .versions
-            .last()
-            .map(|v| v.created_ms)
-            .unwrap_or(skill.origin.created_ms);
-        if best
-            .as_ref()
-            .map(|(_, _, ts)| newest >= *ts)
-            .unwrap_or(true)
-        {
-            best = Some((path, skill, newest));
-        }
-    }
-    best.map(|(p, s, _)| (p, s))
-}
-
-fn add_step_locator(
-    step: &mut compile::CompiledStep,
-    kind: &str,
-    value: String,
-    weight: u32,
-) {
-    let value = value.trim().to_string();
-    if value.is_empty()
-        || step
-            .locators
-            .iter()
-            .any(|l| l.value.eq_ignore_ascii_case(&value))
-    {
-        return;
-    }
-    step.locators.push(compile::Locator {
-        kind: kind.to_string(),
-        value,
-        weight,
-    });
-}
-
-/// Compile a successful task trajectory into a replayable v2 skill.
-/// The last 3 versions are kept, and a skill is keyed by environment + task text.
-pub(crate) fn compile_skill_from_task_in(
-    task: &TaskRecord,
-    dir: &Path,
-) -> Result<Option<(String, PathBuf, u32)>, String> {
-    let mut actions: Vec<(String, Option<Value>)> = Vec::new();
-    for event in &task.events {
-        if event.kind != "code_action" {
-            continue;
-        }
-        let ok = event
-            .data
-            .get("result")
-            .and_then(|r| r.get("ok"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !ok {
-            continue;
-        }
-        let Some(dsl) = event.data.get("dsl").and_then(Value::as_str) else {
-            continue;
-        };
-        let dsl = dsl.trim();
-        if dsl.is_empty() || plan::parse_statements(&[dsl.to_string()]).is_err() {
-            continue;
-        }
-        actions.push((
-            dsl.to_string(),
-            event.data.get("target").cloned(),
-        ));
-    }
-    if actions.is_empty() {
-        return Ok(None);
-    }
-
-    let mut package_counts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut dims: Option<(u32, u32)> = None;
-    for event in &task.events {
-        if event.kind != "observation" {
-            continue;
-        }
-        if let Some(pkg) = event.data.get("packageName").and_then(Value::as_str) {
-            let pkg = pkg.trim();
-            if !pkg.is_empty() && pkg != "com.octodroid.mobile" {
-                *package_counts.entry(pkg.to_string()).or_default() += 1;
-            }
-        }
-        if let (Some(w), Some(h)) = (
-            event.data.get("screenWidth").and_then(Value::as_u64),
-            event.data.get("screenHeight").and_then(Value::as_u64),
-        ) {
-            if w > 0 && h > 0 {
-                dims = Some((w as u32, h as u32));
-            }
-        }
-    }
-    let app = package_counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-        .map(|(pkg, _)| pkg)
-        .unwrap_or_default();
-    let (screen_class, orientation) = match dims {
-        Some((w, h)) => {
-            let min_dim = w.min(h);
-            let class = if min_dim <= 720 {
-                "compact"
-            } else if min_dim <= 1080 {
-                "regular"
-            } else {
-                "large"
-            };
-            let orient = if w > h { "landscape" } else { "portrait" };
-            (class.to_string(), orient.to_string())
-        }
-        None => (String::new(), String::new()),
-    };
-
-    let name = task_skill_name(&task.task);
-    let statements: Vec<String> = actions.iter().map(|(dsl, _)| dsl.clone()).collect();
-    let now = compile::now_ms();
-    let mut compiled = compile::compile_skill(&name, &app, &statements, &[], None, None, now)?;
-    if let Some(version) = compiled.versions.last_mut() {
-        for (idx, (_, target)) in actions.iter().enumerate() {
-            let Some(step) = version.steps.get_mut(idx) else {
-                continue;
-            };
-            if step.id.is_empty() {
-                step.id = format!("s{}", idx + 1);
-            }
-            let Some(target) = target else {
-                continue;
-            };
-            step.target = Some(target.clone());
-            let res_id = target
-                .get("resId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if !res_id.is_empty() && !res_id.contains(['|', '=', '\n', '\r']) {
-                add_step_locator(&mut *step, "res_id", format!("id:{res_id}"), 100);
-            }
-            let raw_label = target
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let raw_desc = target
-                .get("desc")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let label = if raw_label.is_empty() {
-                raw_desc
-            } else {
-                raw_label
-            };
-            if !label.is_empty() && !label.contains(['|', '=', '\n', '\r']) {
-                let editable = target
-                    .get("editable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let clickable = target
-                    .get("clickable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let role = if editable {
-                    "edit"
-                } else if clickable {
-                    "btn"
-                } else {
-                    "exact"
-                };
-                add_step_locator(&mut *step, "text", format!("{role}:{label}"), 60);
-            }
-            if let Some(index) = target.get("index").and_then(Value::as_u64) {
-                add_step_locator(&mut *step, "index", format!("#{index}"), 10);
-            }
-            step.locators.sort_by(|a, b| {
-                b.weight
-                    .cmp(&a.weight)
-                    .then_with(|| a.kind.cmp(&b.kind))
-                    .then_with(|| a.value.cmp(&b.value))
-            });
-        }
-    }
-    compiled.environment = compile::SkillEnvironment {
-        package: app.clone(),
-        app_version: String::new(),
-        locale: String::new(),
-        screen_class,
-        orientation,
-        density_bucket: String::new(),
-        android_major: 0,
-    };
-    compiled.task_text = task.task.clone();
-    compiled.origin = compile::SkillOrigin {
-        kind: "agent".to_string(),
-        task_id: task.id.clone(),
-        source_file: String::new(),
-        created_ms: now,
-    };
-
-    let path = skill_path_in(dir, &name, &app);
-    let version = if path.is_file() {
-        let mut existing = compile::load_skill(&path)?;
-        let active = compiled.active_version(None)?;
-        let steps = active.steps.clone();
-        let assertions = active.assertions.clone();
-        existing.task_text = compiled.task_text.clone();
-        existing.environment = compiled.environment.clone();
-        existing.origin = compiled.origin.clone();
-        let version = existing.add_version_with_assertions(steps, assertions, "agent", now);
-        compile::save_skill(&path, &existing)?;
-        version
-    } else {
-        compile::save_skill(&path, &compiled)?;
-        compiled.active_version(None)?.version
-    };
-    Ok(Some((name, path, version)))
-}
-
-// ---------------------------------------------------------------------------
 // CLI commands
 // ---------------------------------------------------------------------------
 
-const TASK_USAGE: &str = "Usage: octodroid task [--model <name>] [--llm-url <url>] [--max-steps N] [--vision] [--no-replay] [--replay-only] [--no-compile] <goal...>";
+const TASK_USAGE: &str = "Usage: octodroid task [--model <name>] [--llm-url <url>] [--max-steps N] [--vision] [--timing] [--batch] [--keep-observations N] [--keep-exchanges N] [--actions-per-block N] [--observations-per-block N] <goal...>";
 const TASKS_USAGE: &str = "Usage: octodroid tasks [list | show <id> | trajectory <id> | stop <id> | send <id> <message...>]";
 
 pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), String> {
@@ -1792,9 +2676,11 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
     let mut url_override: Option<String> = None;
     let mut max_steps = DEFAULT_MAX_STEPS;
     let mut vision = false;
-    let mut no_replay = false;
-    let mut replay_only = false;
-    let mut no_compile = false;
+    let mut show_timing = false;
+    let mut batch = false;
+    let mut history = HistoryConfig::default();
+    let mut block_actions = DEFAULT_BLOCK_ACTIONS;
+    let mut block_observations = DEFAULT_BLOCK_OBSERVATIONS;
     let mut goal_parts: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1825,9 +2711,48 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
                     .clamp(1, 200);
             }
             "--vision" => vision = true,
-            "--no-replay" => no_replay = true,
-            "--replay-only" => replay_only = true,
-            "--no-compile" => no_compile = true,
+            "--timing" => show_timing = true,
+            "--batch" => batch = true,
+            "--keep-observations" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--keep-observations requires a number".to_string())?;
+                history.keep_observations = raw
+                    .parse::<usize>()
+                    .map_err(|_| "--keep-observations must be a positive number".to_string())?
+                    .clamp(1, 50);
+            }
+            "--keep-exchanges" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--keep-exchanges requires a number".to_string())?;
+                history.keep_exchanges = raw
+                    .parse::<usize>()
+                    .map_err(|_| "--keep-exchanges must be a positive number".to_string())?
+                    .clamp(1, 50);
+            }
+            "--actions-per-block" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--actions-per-block requires a number".to_string())?;
+                block_actions = raw
+                    .parse::<u32>()
+                    .map_err(|_| "--actions-per-block must be a positive number".to_string())?
+                    .clamp(1, 100);
+            }
+            "--observations-per-block" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--observations-per-block requires a number".to_string())?;
+                block_observations = raw
+                    .parse::<u32>()
+                    .map_err(|_| "--observations-per-block must be a positive number".to_string())?
+                    .clamp(1, 200);
+            }
             "-h" | "--help" => {
                 println!("{TASK_USAGE}");
                 return Ok(());
@@ -1845,7 +2770,6 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
     }
     let dev = devices::resolve_device(device_override)?;
     let dir = tasks_dir();
-    let skills_dir = compile::skills_dir();
     let initial_model = model_override
         .clone()
         .or_else(|| env::var("OCTODROID_LLM_MODEL").ok())
@@ -1860,123 +2784,15 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
     );
     save_task_at(&dir, &task)?;
 
-    let mut replay_context: Option<String> = None;
-    if !no_replay {
-        if let Some((path, mut skill)) = find_skill_for_task_in(&goal, &skills_dir) {
-            let skill_name = skill.name.clone();
-            task.status = "running".to_string();
-            task.started_at_ms = Some(now_ms());
-            push_event(
-                &mut task,
-                "replay_started",
-                json!({ "skill": skill_name, "path": path.display().to_string() }),
-            );
-            let _ = save_task_at(&dir, &task);
-            let mut plan_backend = plan::LiveBackend::new(&dev.url, &dev.token, false);
-            let mut fallback = compile::NoFallback;
-            let report_res = compile::replay_with_backend(
-                &mut plan_backend,
-                &mut skill,
-                &compile::ReplayOptions::default(),
-                &mut fallback,
-                compile::now_ms(),
-            );
-            let _ = compile::save_skill(&path, &skill);
-            let (replay_ok, replay_report, replay_reason) = match report_res {
-                Ok(report) => {
-                    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    let reason = report
-                        .get("handoffReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("replay did not complete")
-                        .to_string();
-                    push_event(
-                        &mut task,
-                        "replay_result",
-                        json!({
-                            "skill": skill_name,
-                            "path": path.display().to_string(),
-                            "report": report,
-                        }),
-                    );
-                    (ok, report, reason)
-                }
-                Err(e) => {
-                    push_event(
-                        &mut task,
-                        "replay_error",
-                        json!({ "skill": skill_name, "error": e }),
-                    );
-                    (false, Value::Null, e)
-                }
-            };
-            if replay_ok {
-                let completed = replay_report
-                    .get("completedCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
-                task.status = "completed".to_string();
-                task.succeeded = Some(true);
-                task.steps = 0;
-                task.actions = completed;
-                task.skill = skill_name.clone();
-                let done_message = format!("Replayed skill '{skill_name}' with 0 LLM calls");
-                task.message = done_message.clone();
-                task.error = None;
-                task.finished_at_ms = Some(now_ms());
-                push_event(
-                    &mut task,
-                    "complete",
-                    json!({
-                        "success": true,
-                        "message": done_message,
-                        "replayed": true,
-                        "skill": skill_name,
-                    }),
-                );
-                let _ = save_task_at(&dir, &task);
-                println!(
-                    "{}",
-                    serde_json::to_string(&task_summary_json(&task))
-                        .map_err(|e| e.to_string())?
-                );
-                return Ok(());
-            }
-            if replay_only {
-                let msg = format!("Replay failed: {replay_reason}");
-                mark_failed(&mut task, msg);
-                task.finished_at_ms = Some(now_ms());
-                let _ = save_task_at(&dir, &task);
-                println!(
-                    "{}",
-                    serde_json::to_string(&task_summary_json(&task))
-                        .map_err(|e| e.to_string())?
-                );
-                return Err(task.error.clone().unwrap_or(replay_reason));
-            }
-            replay_context = Some(format!(
-                "Replay of saved skill '{skill_name}' failed: {replay_reason}. Continue from the current screen and finish the original goal."
-            ));
-        } else if replay_only {
-            let msg = "No saved skill matches this task".to_string();
-            mark_failed(&mut task, msg.clone());
-            task.finished_at_ms = Some(now_ms());
-            let _ = save_task_at(&dir, &task);
-            println!(
-                "{}",
-                serde_json::to_string(&task_summary_json(&task))
-                    .map_err(|e| e.to_string())?
-            );
-            return Err(msg);
-        }
-    }
-
     let llm_cfg = match LlmConfig::from_env(model_override.as_deref(), url_override.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => {
             mark_failed(&mut task, e.clone());
             task.finished_at_ms = Some(now_ms());
             let _ = save_task_at(&dir, &task);
+            if show_timing {
+                eprintln!("{}", timing::summary_table(&task.timing));
+            }
             println!(
                 "{}",
                 serde_json::to_string(&task_summary_json(&task))
@@ -1986,44 +2802,24 @@ pub fn cmd_task(args: &[String], device_override: Option<&str>) -> Result<(), St
         }
     };
     task.model = llm_cfg.model.clone();
-    let mut backend = LiveBackend {
-        url: dev.url,
-        token: dev.token,
-    };
+    let mut backend = LiveBackend::new(dev.url, dev.token);
     let mut llm = OpenAiLlm::new(llm_cfg);
-    if let Some(context) = replay_context.as_deref() {
-        run_agent_with_context(
-            &mut task,
-            &mut backend,
-            &mut llm,
-            Some(&dir),
-            Some(context),
-        );
-    } else {
-        run_agent(&mut task, &mut backend, &mut llm, Some(&dir));
-    }
+    let config = RunConfig {
+        show_timing,
+        batch,
+        history,
+        block_actions,
+        block_observations,
+    };
+    run_agent_with_options(
+        &mut task,
+        &mut backend,
+        &mut llm,
+        Some(&dir),
+        None,
+        config,
+    );
     let _ = save_task_at(&dir, &task);
-    if task.status == "completed" && task.succeeded == Some(true) && !no_compile {
-        match compile_skill_from_task_in(&task, &skills_dir) {
-            Ok(Some((name, path, version))) => {
-                task.skill = name.clone();
-                push_event(
-                    &mut task,
-                    "skill_compiled",
-                    json!({
-                        "skill": name,
-                        "path": path.display().to_string(),
-                        "version": version,
-                    }),
-                );
-            }
-            Ok(None) => {}
-            Err(e) => {
-                push_event(&mut task, "skill_compile_failed", json!({ "error": e }));
-            }
-        }
-        let _ = save_task_at(&dir, &task);
-    }
     println!(
         "{}",
         serde_json::to_string(&task_summary_json(&task)).map_err(|e| e.to_string())?
@@ -2264,6 +3060,320 @@ mod tests {
     }
 
     #[test]
+    fn formats_modal_subtree_collapses_repeats_and_caps_labels() {
+        let long_label = "A".repeat(100);
+        let mut nodes = vec![
+            UiNode {
+                id: 1,
+                cls: "androidx.appcompat.app.AlertDialog".into(),
+                label: "".into(),
+                bounds: NodeBounds {
+                    left: 0,
+                    top: 100,
+                    right: 1000,
+                    bottom: 900,
+                },
+                ..Default::default()
+            },
+            node(2, "android.widget.TextView", &long_label, false),
+        ];
+        for id in 3..6 {
+            nodes.push(node(id, "android.widget.Button", "Repeat", true));
+        }
+        nodes.push(UiNode {
+            id: 9,
+            cls: "android.widget.Button".into(),
+            label: "Behind".into(),
+            bounds: NodeBounds {
+                left: 0,
+                top: 1500,
+                right: 100,
+                bottom: 1600,
+            },
+            clickable: true,
+            ..Default::default()
+        });
+        let text = format_observation(&screen("com.app", nodes));
+        assert!(!text.contains("Behind"));
+        assert!(!text.contains("center="));
+        assert!(text.contains(&"A".repeat(60)));
+        assert!(!text.contains(&"A".repeat(61)));
+        assert!(text.contains("Repeat"));
+        assert!(text.contains("... x 3"));
+    }
+
+    #[test]
+    fn formats_synthetic_vision_nodes_with_source_and_confidence() {
+        let st = screen(
+            "com.game",
+            vec![
+                UiNode {
+                    id: 1,
+                    cls: "OCR".into(),
+                    label: "Play".into(),
+                    bounds: NodeBounds {
+                        left: 10,
+                        top: 20,
+                        right: 200,
+                        bottom: 80,
+                    },
+                    clickable: true,
+                    source: "ocr".into(),
+                    confidence: Some(0.87),
+                    ..Default::default()
+                },
+                UiNode {
+                    id: 2,
+                    cls: "Icon".into(),
+                    desc: "UI icon (85%)".into(),
+                    bounds: NodeBounds {
+                        left: 300,
+                        top: 20,
+                        right: 380,
+                        bottom: 100,
+                    },
+                    clickable: true,
+                    source: "detector".into(),
+                    confidence: Some(0.85),
+                    ..Default::default()
+                },
+            ],
+        );
+        let text = format_observation(&st);
+        assert!(text.contains("[1] OCR \"Play\""));
+        assert!(text.contains("[ocr 0.87]"));
+        assert!(text.contains("[2] Icon \"UI icon (85%)\""));
+        assert!(text.contains("[detector 0.85]"));
+    }
+
+    #[test]
+    fn format_diff_reports_changes_and_falls_back_for_large_changes() {
+        let prev = screen(
+            "com.app",
+            vec![
+                node(1, "android.widget.TextView", "Same 1", false),
+                node(2, "android.widget.TextView", "Same 2", false),
+                node(3, "android.widget.TextView", "Same 3", false),
+                node(4, "android.widget.TextView", "Same 4", false),
+                node(5, "android.widget.TextView", "Gone", false),
+                node(6, "android.widget.TextView", "Old", false),
+            ],
+        );
+        let curr = screen(
+            "com.app",
+            vec![
+                node(1, "android.widget.TextView", "Same 1", false),
+                node(2, "android.widget.TextView", "Same 2", false),
+                node(3, "android.widget.TextView", "Same 3", false),
+                node(4, "android.widget.TextView", "Same 4", false),
+                node(6, "android.widget.TextView", "New", false),
+                node(7, "android.widget.TextView", "Added", false),
+            ],
+        );
+        let diff = format_diff(&prev, &curr);
+        assert!(diff.starts_with("Screen diff: package=com.app"), "{diff}");
+        assert!(diff.contains("added=1 removed=1 changed=1 unchanged=4"));
+        assert!(diff.contains("+ [7] TextView \"Added\""));
+        assert!(diff.contains("- [5] TextView \"Gone\""));
+        assert!(diff.contains("~ [6] TextView \"New\""));
+        assert!(!diff.contains("[1] TextView"));
+
+        let prev_many = screen(
+            "com.app",
+            (1..=5)
+                .map(|id| node(id, "android.widget.TextView", &format!("Old {id}"), false))
+                .collect(),
+        );
+        let curr_many = screen(
+            "com.app",
+            (1..=5)
+                .map(|id| node(id, "android.widget.TextView", &format!("New {id}"), false))
+                .collect(),
+        );
+        let full = format_diff(&prev_many, &curr_many);
+        assert_eq!(full, format_observation(&curr_many));
+    }
+
+    #[test]
+    fn prune_keeps_recent_history_and_summarizes_older_steps() {
+        let mut messages = vec![
+            json!({ "role": "system", "content": SYSTEM_PROMPT }),
+            json!({ "role": "user", "content": "Task goal:\nOpen app" }),
+        ];
+        for step in 1..=7 {
+            messages.push(json!({
+                "role": "user",
+                "content": format!("Step {step} UI state:\nCurrent screen: package=com.app visibleNodes=1")
+            }));
+            messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call_{step}"),
+                    "type": "function",
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json!({ "code": format!("log({step})") }).to_string()
+                    }
+                }]
+            }));
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{step}"),
+                "content": json!({ "ok": true, "error": null, "actions": 1 }).to_string()
+            }));
+        }
+        prune_agent_messages(
+            &mut messages,
+            HistoryConfig {
+                keep_observations: 2,
+                keep_exchanges: 4,
+            },
+        );
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"].as_str().unwrap().starts_with("You control an Android phone"));
+        assert_eq!(messages[1]["content"], "Task goal:\nOpen app");
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Earlier steps:"));
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("run_code(log(1)) -> ok, actions=1"));
+        let placeholders = messages
+            .iter()
+            .filter(|m| message_text(m) == "[older screen omitted]")
+            .count();
+        assert_eq!(placeholders, 2);
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(text.contains("Step 7 UI state"));
+        assert!(!text.contains("Step 1 UI state"));
+        let kept_assistants = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .count();
+        let kept_tools = messages.iter().filter(|m| m["role"] == "tool").count();
+        assert_eq!(kept_assistants, 4);
+        assert_eq!(kept_tools, 4);
+
+        let mut custom = vec![
+            json!({ "role": "system", "content": SYSTEM_PROMPT }),
+            json!({ "role": "user", "content": "Task goal:\nx" }),
+        ];
+        for step in 1..=5 {
+            custom.push(json!({
+                "role": "user",
+                "content": format!("Step {step} UI state:\nbody")
+            }));
+            custom.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call_{step}"),
+                    "type": "function",
+                    "function": { "name": "run_code", "arguments": "{\"code\":\"log(1)\"}" }
+                }]
+            }));
+            custom.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{step}"),
+                "content": json!({ "ok": true }).to_string()
+            }));
+        }
+        prune_agent_messages(
+            &mut custom,
+            HistoryConfig {
+                keep_observations: 1,
+                keep_exchanges: 2,
+            },
+        );
+        assert_eq!(
+            custom.iter().filter(|m| m["role"] == "assistant").count(),
+            2
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .filter(|m| message_text(m) == "[older screen omitted]")
+                .count(),
+            1
+        );
+        assert!(message_text(&custom[2]).lines().count() >= 4);
+    }
+
+    #[test]
+    fn ten_turn_task_keeps_prompt_estimate_flat() {
+        let states: Vec<ScreenState> = (0..10)
+            .map(|step| {
+                let mut st = screen(
+                    "com.app",
+                    (1..=8)
+                        .map(|id| {
+                            node(
+                                id,
+                                "android.widget.TextView",
+                                &format!("Row {id}"),
+                                id == 1,
+                            )
+                        })
+                        .collect(),
+                );
+                st.nodes[0].label = format!("Row {step}");
+                st
+            })
+            .collect();
+        let mut backend = FakeBackend::new(states);
+        let mut replies = Vec::new();
+        for step in 0..9 {
+            replies.push(tool_reply(
+                "run_code",
+                json!({ "code": format!("log({step});") }),
+                100,
+                20,
+            ));
+        }
+        replies.push(tool_reply(
+            "complete",
+            json!({ "success": true, "message": "done" }),
+            100,
+            20,
+        ));
+        let mut llm = FakeLlm::new(replies);
+        let mut task = create_task_record("ten turns".into(), "emu".into(), "m".into(), false, 20);
+        run_agent(&mut task, &mut backend, &mut llm, None);
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.steps, 10);
+        assert_eq!(llm.requests.len(), 10);
+        let estimates: Vec<u64> = task
+            .timing
+            .steps
+            .iter()
+            .map(|step| step.est_prompt_tokens)
+            .collect();
+        assert!(estimates[0] > 0);
+        assert!(
+            estimates[9] <= estimates[4] + 180,
+            "prompt estimate kept growing: {:?}",
+            estimates
+        );
+        assert!(
+            estimates[9] < estimates[0] * 2,
+            "prompt estimate doubled: {:?}",
+            estimates
+        );
+        let first_system = llm.requests[0]["messages"][0]["content"].as_str().unwrap();
+        let last_system = llm.requests[9]["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(first_system, last_system);
+        let last_messages = llm.requests[9]["messages"].as_array().unwrap();
+        assert!(last_messages.iter().any(|m| message_text(m).starts_with("Earlier steps:")));
+        assert!(last_messages.iter().any(|m| {
+            m["role"] == "tool" && message_text(m).contains("Screen diff:")
+        }));
+        assert!(last_messages.len() < 25);
+    }
+
+    #[test]
     fn converts_tools_to_bridge_actions_without_fuzzy_matching() {
         let st = screen(
             "com.app",
@@ -2403,23 +3513,6 @@ mod tests {
             .iter()
             .any(|t| t["function"]["name"] == "click"));
 
-        // A successful Code Mode run compiles into a replayable skill.
-        let skill_dir = env::temp_dir().join(format!("octodroid_code_skill_{}", task.id));
-        let _ = fs::remove_dir_all(&skill_dir);
-        let (name, path, version) = compile_skill_from_task_in(&task, &skill_dir)
-            .unwrap()
-            .expect("compiled skill");
-        assert_eq!(version, 1);
-        assert!(name.starts_with("task-"));
-        let skill = compile::load_skill(&path).unwrap();
-        assert_eq!(skill.origin.kind, "agent");
-        assert_eq!(skill.task_text, task.task);
-        assert_eq!(skill.active_version(None).unwrap().steps.len(), 2);
-        assert!(skill.active_version(None).unwrap().steps[0]
-            .locators
-            .iter()
-            .any(|l| l.kind == "text" && l.value == "btn:Search settings"));
-        let _ = fs::remove_dir_all(&skill_dir);
     }
 
     #[test]
@@ -2654,140 +3747,449 @@ mod tests {
     }
 
     #[test]
-    fn compiles_successful_task_into_replayable_v2_skill_and_finds_it() {
-        let mut task = create_task_record(
-            "Open Settings and search for About phone".into(),
-            "emu".into(),
-            "mock".into(),
-            false,
-            5,
-        );
-        task.status = "completed".into();
-        task.succeeded = Some(true);
-        task.started_at_ms = Some(1);
-        task.finished_at_ms = Some(2);
-        push_event(
-            &mut task,
-            "observation",
-            json!({
-                "step": 1,
-                "packageName": "com.android.settings",
-                "screenWidth": 1080,
-                "screenHeight": 2400,
-                "nodeCount": 5
-            }),
-        );
-        push_event(
-            &mut task,
-            "code_action",
-            json!({
-                "tool": "launch",
-                "dsl": "launch:com.android.settings",
-                "result": { "ok": true }
-            }),
-        );
-        push_event(
-            &mut task,
-            "code_action",
-            json!({
-                "tool": "click",
-                "dsl": "click:btn:Search settings",
-                "target": {
-                    "index": 4,
-                    "resId": "com.android.settings:id/search_action_bar_title",
-                    "label": "Search settings",
-                    "desc": "",
-                    "clickable": true,
-                    "editable": false,
-                    "x": 540,
-                    "y": 667
-                },
-                "result": { "ok": true }
-            }),
-        );
-        push_event(
-            &mut task,
-            "code_action",
-            json!({
-                "tool": "fill",
-                "dsl": "fill:edit:Search settings=About phone",
-                "target": {
-                    "index": 2,
-                    "resId": "com.google.android.settings.intelligence:id/open_search_view_edit_text",
-                    "label": "Search settings",
-                    "desc": "",
-                    "clickable": true,
-                    "editable": true,
-                    "x": 529,
-                    "y": 230
-                },
-                "result": { "ok": true }
-            }),
-        );
-        // Failed actions must not be compiled into the replay skill.
-        push_event(
-            &mut task,
-            "code_action",
-            json!({
-                "tool": "click",
-                "dsl": "click:btn:Does not exist",
-                "result": { "ok": false }
-            }),
-        );
+    fn act_timings_reads_response_and_outcome_timings() {
+        let top = json!({ "ok": true, "settleMs": 120, "diffMs": 45, "outcomes": [] });
+        assert_eq!(act_timings(&top), (120, 45));
+        let outcomes = json!({
+            "ok": true,
+            "outcomes": [
+                { "ok": true, "timings": { "settleMs": 100, "diffMs": 20 } },
+                { "ok": true, "timings": { "settleMs": 50, "diffMs": 10 } }
+            ]
+        });
+        assert_eq!(act_timings(&outcomes), (150, 30));
+        let compact = json!({
+            "ok": true,
+            "outcomes": [{ "ok": true, "timings": { "resolveMs": 1, "dispatchMs": 2, "settleMs": 80, "diffMs": 5, "totalMs": 90 } }]
+        });
+        assert_eq!(act_timings(&compact), (80, 5));
+        assert_eq!(act_timings(&json!({ "ok": true })), (0, 0));
+    }
 
-        let dir = env::temp_dir().join(format!("octodroid_agent_skill_{}", task.id));
-        let _ = fs::remove_dir_all(&dir);
-        let (name, path, version) = compile_skill_from_task_in(&task, &dir)
+    struct BatchTimingBackend {
+        state: ScreenState,
+        batches: usize,
+        pending: timing::BackendTiming,
+    }
+
+    impl AgentBackend for BatchTimingBackend {
+        fn observe(&mut self) -> Result<ScreenState, String> {
+            Ok(self.state.clone())
+        }
+
+        fn act(&mut self, _action: &Value) -> Result<Value, String> {
+            self.pending.actions += 1;
+            self.pending.act_requests += 1;
+            Ok(json!({ "ok": true, "error": null, "diffText": "" }))
+        }
+
+        fn act_batch(&mut self, actions: &[Value], _fast_batch: bool) -> Result<Value, String> {
+            self.batches += 1;
+            self.pending.act_requests += 1;
+            self.pending.actions += actions.len() as u32;
+            let mut outcomes = Vec::new();
+            for _ in actions {
+                outcomes.push(json!({ "ok": true, "error": null, "diffText": "" }));
+            }
+            Ok(json!({
+                "ok": true,
+                "error": null,
+                "outcomes": outcomes,
+                "failedIndex": null,
+                "diffText": "",
+            }))
+        }
+
+        fn take_timing(&mut self) -> timing::BackendTiming {
+            std::mem::take(&mut self.pending)
+        }
+    }
+
+    #[test]
+    fn batch_task_records_one_act_request_in_timing() {
+        let st = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = BatchTimingBackend {
+            state: st,
+            batches: 0,
+            pending: timing::BackendTiming::default(),
+        };
+        let code = "tap(1, 1); tap(2, 2); tap(3, 3); tap(4, 4); tap(5, 5); tap(6, 6); tap(7, 7); tap(8, 8); tap(9, 9); tap(10, 10); complete(true, \"done\");";
+        let mut llm = FakeLlm::new(vec![tool_reply("run_code", json!({ "code": code }), 10, 5)]);
+        let mut task = create_task_record("batch".into(), "emu".into(), "m".into(), false, 3);
+        run_agent_with_options(
+            &mut task,
+            &mut backend,
+            &mut llm,
+            None,
+            None,
+            RunConfig {
+                show_timing: true,
+                batch: true,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(task.status, "completed");
+        assert_eq!(backend.batches, 1);
+        assert_eq!(task.timing.steps.len(), 1);
+        assert_eq!(task.timing.steps[0].actions, 10);
+        assert_eq!(task.timing.steps[0].act_requests, 1);
+        assert_eq!(task.timing.summary.act_requests.sum, 1);
+    }
+
+    struct StreamFakeLlm {
+        calls: VecDeque<Vec<String>>,
+        delivered: Vec<usize>,
+    }
+
+    impl LlmClient for StreamFakeLlm {
+        fn chat(&mut self, _body: &Value) -> Result<Value, String> {
+            Err("chat() should not be called in stream mode".to_string())
+        }
+
+        fn chat_stream(
+            &mut self,
+            _body: &Value,
+            on_code: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<ModelReply, String> {
+            let chunks = self.calls.pop_front().unwrap_or_default();
+            let mut delivered = String::new();
+            let mut count = 0usize;
+            let mut stopped = false;
+            for chunk in chunks {
+                delivered.push_str(&chunk);
+                count += 1;
+                if !on_code(&chunk) {
+                    stopped = true;
+                    break;
+                }
+            }
+            self.delivered.push(count);
+            let (tool_name, tool_args) = if delivered.is_empty() {
+                ("complete".to_string(), json!({ "success": true, "message": "done" }))
+            } else {
+                ("run_code".to_string(), json!({ "code": delivered }))
+            };
+            let id = "call_stream".to_string();
+            let assistant_message = json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": tool_args.to_string(),
+                    }
+                }]
+            });
+            Ok(ModelReply {
+                thought: String::new(),
+                tool_name,
+                tool_args,
+                args_error: None,
+                tool_call_id: id,
+                assistant_message,
+                usage: TaskUsage {
+                    requests: 1,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                },
+                stream_stopped: stopped,
+            })
+        }
+    }
+
+    #[test]
+    fn stream_mode_stops_on_safe_statement_error_and_sends_partial_code() {
+        let st = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = FakeBackend::new(vec![st]);
+        let mut llm = StreamFakeLlm {
+            calls: VecDeque::from(vec![
+                vec![
+                    "let x = unknown; ".to_string(),
+                    "click(1); ".to_string(),
+                    "complete(true, \"done\");".to_string(),
+                ],
+                Vec::new(),
+            ]),
+            delivered: Vec::new(),
+        };
+        let mut task = create_task_record("stream".into(), "emu".into(), "m".into(), false, 5);
+        run_agent_with_options(
+            &mut task,
+            &mut backend,
+            &mut llm,
+            None,
+            None,
+            RunConfig::default(),
+        );
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.steps, 2);
+        assert_eq!(llm.delivered[0], 1, "stream should stop after first chunk");
+        assert_eq!(backend.actions.len(), 0, "buffered click must not run");
+        let events = task
+            .events
+            .iter()
+            .filter(|e| e.kind == "code_result")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data["streamStopped"], true);
+        assert!(events[0].data["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unknown variable"));
+        assert!(events[0].data["partialCode"]
+            .as_str()
+            .unwrap_or("")
+            .contains("let x = unknown;"));
+    }
+
+    #[test]
+    fn stream_mode_runs_safe_prefix_and_then_buffered_actions_in_order() {
+        let initial = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = FakeBackend::new(vec![initial]);
+        let mut llm = StreamFakeLlm {
+            calls: VecDeque::from(vec![vec![
+                "let idx = find(\"go\"); ".to_string(),
+                "click(idx); ".to_string(),
+                "complete(true, \"done\");".to_string(),
+            ]]),
+            delivered: Vec::new(),
+        };
+        let mut task = create_task_record("stream".into(), "emu".into(), "m".into(), false, 5);
+        run_agent_with_options(
+            &mut task,
+            &mut backend,
+            &mut llm,
+            None,
+            None,
+            RunConfig::default(),
+        );
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.actions, 1);
+        assert_eq!(backend.actions.len(), 1);
+        assert_eq!(backend.actions[0]["selector"], "btn:Go");
+        assert_eq!(llm.delivered[0], 3);
+    }
+
+    #[test]
+    fn openai_client_streams_sse_tool_call_arguments() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let lines = [
+                json!({"choices":[{"delta":{"content":"hi"}}]}).to_string(),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"let x = 1;\\n"}}]}}]}).to_string(),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"log(x);\"}"}}]}}]}).to_string(),
+                json!({"usage":{"prompt_tokens":11,"completion_tokens":7}}).to_string(),
+            ];
+            let mut response = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            for line in lines {
+                response.push_str("data: ");
+                response.push_str(&line);
+                response.push_str("\n\n");
+            }
+            response.push_str("data: [DONE]\n\n");
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let cfg = LlmConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "test".into(),
+            model: "m".into(),
+        };
+        let mut client = OpenAiLlm::new(cfg);
+        let mut deltas = String::new();
+        let mut collect = |chunk: &str| -> bool {
+            deltas.push_str(chunk);
+            true
+        };
+        let reply = client
+            .chat_stream(&json!({"model":"m","messages":[]}), &mut collect)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(reply.tool_name, "run_code");
+        assert_eq!(reply.tool_call_id, "call_1");
+        assert_eq!(reply.tool_args["code"], "let x = 1;\nlog(x);");
+        assert_eq!(deltas, "let x = 1;\nlog(x);");
+        assert_eq!(reply.usage.prompt_tokens, 11);
+        assert_eq!(reply.usage.completion_tokens, 7);
+        assert!(!reply.stream_stopped);
+    }
+
+    #[test]
+    fn openai_client_stream_early_stop_returns_partial_code() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let first = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"let x = unknown; "}}]}}]}).to_string();
+            let second = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"click(1);\"}"}}]}}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let cfg = LlmConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "test".into(),
+            model: "m".into(),
+        };
+        let mut client = OpenAiLlm::new(cfg);
+        let mut received = Vec::new();
+        let mut stop = |chunk: &str| -> bool {
+            received.push(chunk.to_string());
+            false
+        };
+        let reply = client
+            .chat_stream(&json!({"model":"m","messages":[]}), &mut stop)
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.stream_stopped);
+        assert_eq!(received, vec!["let x = unknown; ".to_string()]);
+        assert_eq!(reply.tool_args["code"], "let x = unknown; ");
+    }
+
+    #[test]
+    fn failing_code_block_returns_statement_error_and_screen() {
+        let initial = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Start", true)],
+        );
+        let after = screen(
+            "com.app",
+            vec![
+                node(1, "android.widget.Button", "Start", true),
+                node(2, "android.widget.TextView", "Ready", false),
+            ],
+        );
+        let mut backend = FakeBackend::new(vec![initial, after]);
+        let mut llm = FakeLlm::new(vec![
+            tool_reply(
+                "run_code",
+                json!({ "code": "click(1); let x = unknown;" }),
+                100,
+                20,
+            ),
+            tool_reply(
+                "complete",
+                json!({ "success": true, "message": "recovered" }),
+                100,
+                20,
+            ),
+        ]);
+        let mut task = create_task_record("bad block".into(), "emu".into(), "m".into(), false, 5);
+        run_agent(&mut task, &mut backend, &mut llm, None);
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.steps, 2);
+        assert_eq!(task.actions, 1);
+        let messages = llm.requests[1]["messages"].as_array().unwrap();
+        let tool = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result");
+        let content: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["ok"], false);
+        assert!(content["error"].as_str().unwrap().contains("Unknown variable"));
+        assert!(content["failedStatement"]
+            .as_str()
             .unwrap()
-            .expect("skill compiled");
-        assert_eq!(version, 1);
-        assert!(name.starts_with("task-"));
-        assert!(path.is_file());
+            .contains("let x = unknown"));
+        let screen = content["screen"].as_str().unwrap();
+        assert!(screen.contains("Screen diff: package=com.app"));
+        assert!(screen.contains("Ready"));
+    }
 
-        let skill = compile::load_skill(&path).unwrap();
-        assert_eq!(skill.format_version, 2);
-        assert_eq!(skill.name, name);
-        assert_eq!(skill.app, "com.android.settings");
-        assert_eq!(skill.task_text, task.task);
-        assert_eq!(skill.environment.package, "com.android.settings");
-        assert_eq!(skill.environment.screen_class, "regular");
-        assert_eq!(skill.environment.orientation, "portrait");
-        assert_eq!(skill.origin.kind, "agent");
-        assert_eq!(skill.origin.task_id, task.id);
-        let active = skill.active_version(None).unwrap();
-        assert_eq!(active.steps.len(), 3);
-        assert_eq!(active.steps[0].action, "launch:com.android.settings");
-        assert_eq!(active.steps[0].id, "step-1");
-        assert_eq!(active.steps[1].action, "click:btn:Search settings");
-        assert!(active.steps[1]
-            .locators
+    #[test]
+    fn block_limits_are_configurable_through_run_config() {
+        let st = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = FakeBackend::new(vec![st]);
+        let mut llm = FakeLlm::new(vec![
+            tool_reply(
+                "run_code",
+                json!({ "code": "click(1); click(1); complete(true, \"done\");" }),
+                100,
+                20,
+            ),
+            tool_reply(
+                "complete",
+                json!({ "success": true, "message": "done" }),
+                100,
+                20,
+            ),
+        ]);
+        let mut task = create_task_record("limits".into(), "emu".into(), "m".into(), false, 5);
+        run_agent_with_options(
+            &mut task,
+            &mut backend,
+            &mut llm,
+            None,
+            None,
+            RunConfig {
+                block_actions: 1,
+                ..RunConfig::default()
+            },
+        );
+        let messages = llm.requests[1]["messages"].as_array().unwrap();
+        let tool = messages
             .iter()
-            .any(|l| l.kind == "res_id" && l.value == "id:com.android.settings:id/search_action_bar_title"));
-        assert!(active.steps[1]
-            .locators
-            .iter()
-            .any(|l| l.kind == "text" && l.value == "btn:Search settings"));
-        assert!(active.steps[1].target.is_some());
-        assert_eq!(active.steps[2].action, "fill:edit:Search settings=About phone");
-        assert!(active.steps[2]
-            .locators
-            .iter()
-            .any(|l| l.kind == "res_id"));
+            .find(|m| m["role"] == "tool")
+            .expect("tool result");
+        let content: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert!(content["error"]
+            .as_str()
+            .unwrap()
+            .contains("Action limit reached (1)"));
+        assert!(content["failedStatement"]
+            .as_str()
+            .unwrap()
+            .contains("click(1)"));
+    }
 
-        // Lookup matches normalized task text (case/whitespace) and ignores others.
-        let (found_path, found) =
-            find_skill_for_task_in("  open settings and SEARCH for about phone ", &dir).unwrap();
-        assert_eq!(found_path, path);
-        assert_eq!(found.name, name);
-        assert!(find_skill_for_task_in("Do something else entirely", &dir).is_none());
-
-        // Compiling the same task again adds a new version instead of overwriting.
-        let (_, _, v2) = compile_skill_from_task_in(&task, &dir).unwrap().unwrap();
-        assert_eq!(v2, 2);
-        let skill2 = compile::load_skill(&path).unwrap();
-        assert_eq!(skill2.versions.len(), 2);
-        assert_eq!(skill2.active_version(None).unwrap().source, "agent");
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn records_step_timing_in_task_json() {
+        let st = screen(
+            "com.app",
+            vec![node(1, "android.widget.Button", "Go", true)],
+        );
+        let mut backend = FakeBackend::new(vec![st]);
+        let mut llm = FakeLlm::new(vec![
+            tool_reply("run_code", json!({ "code": "click(1); complete(true, \"done\");" }), 100, 20),
+        ]);
+        let mut task = create_task_record("x".into(), "emu".into(), "m".into(), false, 3);
+        run_agent(&mut task, &mut backend, &mut llm, None);
+        assert_eq!(task.timing.steps.len(), 1);
+        let step = &task.timing.steps[0];
+        assert_eq!(step.step, 1);
+        assert_eq!(step.tokens_in, 100);
+        assert_eq!(step.tokens_out, 20);
+        assert_eq!(task.timing.summary.steps, 1);
+        assert_eq!(task.timing.summary.tokens_in.sum, 100);
+        let saved = task_summary_json(&task);
+        assert_eq!(saved["timing"]["steps"][0]["tokensIn"], 100);
     }
 
     #[test]

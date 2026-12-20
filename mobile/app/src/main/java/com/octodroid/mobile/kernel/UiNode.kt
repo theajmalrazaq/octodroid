@@ -33,6 +33,8 @@ data class UiNode(
     val scrollable: Boolean = false,
     val checked: Boolean? = null,
     val focused: Boolean = false,
+    val source: String = "tree",
+    val confidence: Float? = null,
 ) {
     val stableKey: String
         get() = "$cls|$resId|${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}"

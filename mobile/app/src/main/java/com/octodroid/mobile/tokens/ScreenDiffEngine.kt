@@ -100,6 +100,10 @@ class ScreenDiffEngine(
         if (lbl in ambiguous || lbl.isEmpty()) {
             parts += "@${node.bounds.centerX},${node.bounds.centerY}"
         }
+        if (node.source.isNotEmpty() && node.source != "tree") {
+            val conf = node.confidence?.let { ((it * 100).toInt() / 100.0).toString() }
+            parts += if (conf != null) "[${node.source} $conf]" else "[${node.source}]"
+        }
         return parts.joinToString(" ")
     }
 }

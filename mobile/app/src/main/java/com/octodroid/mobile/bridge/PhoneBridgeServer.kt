@@ -60,7 +60,38 @@ data class BridgeActRequest(
     val actions: List<BridgeAction> = emptyList(),
     val fastBatch: Boolean = false,
     val verbose: Boolean = false,
+    val settleMs: Long? = null,
+    val quietWindowMs: Long? = null,
 )
+
+internal const val DEFAULT_SETTLE_MS = 400L
+internal const val DEFAULT_QUIET_WINDOW_MS = 100L
+internal const val FAST_SETTLE_MS = 150L
+internal const val FAST_QUIET_WINDOW_MS = 30L
+
+internal fun parseQueryParam(rawTarget: String, name: String): String? {
+    val query = rawTarget.substringAfter('?', "")
+    if (query.isEmpty()) return null
+    for (pair in query.split('&')) {
+        val idx = pair.indexOf('=')
+        val key = if (idx >= 0) pair.substring(0, idx) else pair
+        if (key != name) continue
+        val raw = if (idx >= 0) pair.substring(idx + 1) else ""
+        return runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    }
+    return null
+}
+
+internal fun filterNodesByText(nodes: List<UiNode>, needle: String): List<UiNode> {
+    val query = needle.trim().lowercase()
+    if (query.isEmpty()) return nodes
+    return nodes.filter { node ->
+        node.label.lowercase().contains(query) ||
+            node.desc.lowercase().contains(query) ||
+            node.resId.lowercase().contains(query) ||
+            node.cls.lowercase().contains(query)
+    }
+}
 
 @Serializable
 data class BridgeDumpResponse(
@@ -99,6 +130,7 @@ data class BridgeActResponse(
     val ok: Boolean,
     val outcomes: List<ActionOutcome>,
     val diffText: String,
+    val failedIndex: Int? = null,
 )
 
 /**
@@ -464,7 +496,16 @@ class PhoneBridgeServer(
                 }
                 method == "GET" && path == "/nodes" -> {
                     val forceTier2 = rawTarget.contains("tier2=1") || rawTarget.contains("tier2=true")
-                    val (snap, tier) = runBlocking { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
+                    val textFilter = parseQueryParam(rawTarget, "text")?.trim().orEmpty()
+                    val (rawSnap, tier) = runBlocking { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
+                    val snap = if (textFilter.isEmpty()) {
+                        rawSnap
+                    } else {
+                        rawSnap.copy(
+                            nodes = filterNodesByText(rawSnap.nodes, textFilter),
+                            truncatedCount = 0,
+                        )
+                    }
                     val resp = BridgeNodesResponse(
                         ok = true,
                         packageName = snap.packageName,
@@ -769,8 +810,10 @@ class PhoneBridgeServer(
                                 expect = act.expect,
                                 pattern = act.pattern,
                                 ifVisible = act.ifVisible,
-                                settleMs = act.settleMs ?: if (fastSettle) 180L else 750L,
-                                quietWindowMs = act.quietWindowMs ?: if (fastSettle) 30L else 80L,
+                                settleMs = act.settleMs ?: req.settleMs
+                                    ?: if (fastSettle) FAST_SETTLE_MS else DEFAULT_SETTLE_MS,
+                                quietWindowMs = act.quietWindowMs ?: req.quietWindowMs
+                                    ?: if (fastSettle) FAST_QUIET_WINDOW_MS else DEFAULT_QUIET_WINDOW_MS,
                                 skipDiff = skipDiff,
                                 path = act.path,
                                 durationMs = act.durationMs ?: 0L,
@@ -794,11 +837,17 @@ class PhoneBridgeServer(
                             if (!out.ok) break
                         }
                     }
-                    val allOk = outcomes.all { it.ok }
+                    val failedIndex = outcomes.indexOfFirst { !it.ok }.takeIf { it >= 0 }
+                    val allOk = failedIndex == null
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
                     val compactOutcomes = if (req.verbose) outcomes else outcomes.map { it.copy(diffText = "") }
                     svc.finishWorkingOverlayStep()
-                    writeJson(output, 200, json.encodeToString(BridgeActResponse(allOk, compactOutcomes, lastDiff)), keepAlive = keepAlive)
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(BridgeActResponse(allOk, compactOutcomes, lastDiff, failedIndex)),
+                        keepAlive = keepAlive,
+                    )
                 }
                 else -> writeJson(output, 404, """{"ok":false,"error":"Not found"}""", keepAlive = keepAlive)
             }
