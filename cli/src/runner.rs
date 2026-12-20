@@ -4,6 +4,7 @@ use crate::http::resolve_connection_for;
 use crate::ui::ScreenState;
 use serde_json::json;
 use std::io::Read;
+use std::time::Instant;
 
 pub const DEFAULT_MAX_ACTIONS: u32 = 20;
 const DO_USAGE: &str = "Usage: octodroid do [--batch] [--max-actions N] <code | ->";
@@ -156,9 +157,24 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
     if code.trim().is_empty() {
         return Err(DO_USAGE.to_string());
     }
+    let started = Instant::now();
     let (url, token) = resolve_connection_for(device_override)?;
     let mut backend = LiveBackend::new(url, token);
-    let before = backend.observe()?;
+    let trimmed = code.trim_start();
+    let skip_initial_observe = trimmed.starts_with("launch(")
+        || trimmed.starts_with("open_url(")
+        || trimmed.starts_with("press(\"home\")");
+    let before = if skip_initial_observe {
+        ScreenState {
+            package_name: String::new(),
+            screen_width: 0,
+            screen_height: 0,
+            nodes: Vec::new(),
+            truncated_count: 0,
+        }
+    } else {
+        backend.observe()?
+    };
     let outcome = codemode::execute_code_with_limits(
         &mut backend,
         &before,
@@ -169,7 +185,7 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
     );
     let screen = match backend.observe() {
         Ok(after) => {
-            if outcome.skip_diff || !outcome.ok {
+            if skip_initial_observe || outcome.skip_diff || !outcome.ok {
                 format_compact_screen(&after)
             } else {
                 format_compact_diff(&before, &after)
@@ -184,6 +200,7 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
         "logs": outcome.logs,
         "actions": outcome.actions.len(),
         "observations": outcome.observations,
+        "elapsedMs": started.elapsed().as_millis() as u64,
         "screen": screen,
     });
     println!("{}", serde_json::to_string(&payload).map_err(|e| e.to_string())?);

@@ -162,7 +162,7 @@ impl AgentBackend for LiveBackend {
             return Ok(state);
         }
         self.empty_observations = self.empty_observations.saturating_add(1);
-        if self.empty_observations >= 2 {
+        if self.empty_observations >= 3 {
             if let Ok(tier2) = ui::fetch_state_opts(&self.url, &self.token, true) {
                 if !tier2.nodes.is_empty() {
                     return Ok(tier2);

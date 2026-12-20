@@ -674,9 +674,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     val deadline = launchStart + maxOf(settleMs, 15000L)
                     while (System.currentTimeMillis() < deadline) {
                         checks++
-                        val now = System.currentTimeMillis()
-                        val curPkg = activePackageName()
                         val root = rootInActiveWindow
+                        val curPkg = root?.packageName?.toString().orEmpty()
+                        val now = System.currentTimeMillis()
                         val pkgReady = if (targetPkg != null) {
                             curPkg.equals(targetPkg, ignoreCase = true) ||
                                 curPkg.startsWith("$targetPkg.", ignoreCase = true) ||
@@ -717,7 +717,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         ok = false
                         err = "Timed out waiting for '${targetPkg ?: query}' to open"
                     } else {
-                        settler.awaitSettle(quietWindowMs = quietWindowMs, maxWaitMs = settleMs)
+                        settler.awaitSettle(quietWindowMs = quietWindowMs, maxWaitMs = minOf(settleMs, 250L))
                     }
                 }
             }
@@ -743,12 +743,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     var ready = false
                     var checks = 0
                     var lastSignalAt = 0L
-                    val deadline = dispatchStart + maxOf(settleMs, 2500L)
+                    val deadline = dispatchStart + maxOf(settleMs, 10000L)
                     while (System.currentTimeMillis() < deadline) {
                         checks++
-                        val now = System.currentTimeMillis()
-                        val curPkg = activePackageName()
                         val root = rootInActiveWindow
+                        val curPkg = root?.packageName?.toString().orEmpty()
+                        val now = System.currentTimeMillis()
                         val changedApp = curPkg.isNotBlank() && !curPkg.equals(prevPkg, ignoreCase = true)
                         val curInBrowser = isBrowserPackage(curPkg)
                         val waitReason = when {
