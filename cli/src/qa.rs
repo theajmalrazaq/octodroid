@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Instant;
@@ -31,6 +31,8 @@ pub struct QaCase {
     pub params: BTreeMap<String, String>,
     #[serde(default)]
     pub assertions: Vec<String>,
+    #[serde(default, alias = "flowFile", alias = "flow_file", alias = "maestro")]
+    pub flow: Option<String>,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -315,6 +317,7 @@ struct SkillRunSummary {
     llm_calls: u64,
     actions: u64,
     healed: Vec<Value>,
+    healed_committed: bool,
 }
 
 fn run_skill_case_with_backend(
@@ -367,12 +370,17 @@ fn run_skill_case_with_backend(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let healed_committed = report
+        .get("healedCommitted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(SkillRunSummary {
         ok,
         error,
         llm_calls,
         actions,
         healed,
+        healed_committed,
     })
 }
 
@@ -381,6 +389,37 @@ struct RunPolicy {
     recover: bool,
     no_heal: bool,
     fallback_cmd: Option<String>,
+    heal: bool,
+    heal_model: Option<String>,
+    heal_url: Option<String>,
+    update_flows: bool,
+    suite_dir: PathBuf,
+}
+
+fn resolve_flow_path(policy: &RunPolicy, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() || path.exists() {
+        path
+    } else {
+        policy.suite_dir.join(path)
+    }
+}
+
+fn make_fallback(policy: &RunPolicy) -> Result<Box<dyn crate::compile::FallbackHandler>, String> {
+    if policy.no_heal {
+        Ok(Box::new(crate::compile::NoFallback))
+    } else if policy.heal {
+        Ok(Box::new(crate::flow::LlmHealFallback::from_env(
+            policy.heal_model.as_deref(),
+            policy.heal_url.as_deref(),
+        )?))
+    } else if let Some(command) = policy.fallback_cmd.as_deref() {
+        Ok(Box::new(crate::compile::CommandFallback {
+            command: command.to_string(),
+        }))
+    } else {
+        Ok(Box::new(crate::compile::NoFallback))
+    }
 }
 
 fn run_case_on_device(
@@ -411,8 +450,84 @@ fn run_case_on_device(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let flow_ref = case
+        .flow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if let Some(skill_ref) = skill_ref {
+    if let Some(flow_ref) = flow_ref {
+        let flow_path = resolve_flow_path(policy, flow_ref);
+        let yaml = fs::read_to_string(&flow_path)
+            .map_err(|e| format!("Failed to read flow '{}': {e}", flow_path.display()));
+        match yaml.and_then(|text| {
+            crate::compile::skill_from_maestro_yaml(
+                &text,
+                None,
+                case.package.as_deref(),
+                &flow_path.display().to_string(),
+            )
+        }) {
+            Ok((mut skill, _warnings)) => {
+                skill_name = Some(skill.name.clone());
+                let mut params = HashMap::new();
+                for (key, value) in &case.params {
+                    params.insert(key.clone(), value.clone());
+                }
+                let opts = crate::compile::ReplayOptions {
+                    params,
+                    auto_dismiss: !policy.no_heal,
+                    ..Default::default()
+                };
+                let mut backend = crate::plan::LiveBackend::new(&dev.url, &dev.token, false);
+                match make_fallback(policy) {
+                    Ok(mut fallback) => match run_skill_case_with_backend(
+                        &mut backend,
+                        &mut skill,
+                        &opts,
+                        fallback.as_mut(),
+                    ) {
+                        Ok(outcome) => {
+                            llm_calls = outcome.llm_calls;
+                            actions = outcome.actions;
+                            healed = outcome.healed;
+                            if !outcome.ok {
+                                err = Some(
+                                    outcome
+                                        .error
+                                        .unwrap_or_else(|| "flow replay failed".to_string()),
+                                );
+                            } else if outcome.healed_committed && policy.update_flows {
+                                match crate::compile::export_maestro(&skill, None)
+                                    .and_then(|updated| {
+                                        fs::write(&flow_path, updated).map_err(|e| {
+                                            format!(
+                                                "Failed to update flow '{}': {e}",
+                                                flow_path.display()
+                                            )
+                                        })
+                                    }) {
+                                    Ok(()) => {}
+                                    Err(e) => err = Some(e),
+                                }
+                            }
+                        }
+                        Err(e) => err = Some(e),
+                    },
+                    Err(e) => err = Some(e),
+                }
+            }
+            Err(e) => err = Some(e),
+        }
+        if err.is_none() {
+            for step in case.steps.iter().chain(case.assertions.iter()) {
+                if let Err(e) = run_assertion(&dev.url, &dev.token, step) {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+    } else if let Some(skill_ref) = skill_ref {
         skill_name = Some(skill_ref.to_string());
         match crate::compile::find_skill_file(skill_ref, case.package.as_deref())
             .and_then(|path| crate::compile::load_skill(&path).map(|skill| (path, skill)))
@@ -429,42 +544,34 @@ fn run_case_on_device(
                     ..Default::default()
                 };
                 let mut backend = crate::plan::LiveBackend::new(&dev.url, &dev.token, false);
-                let mut fallback: Box<dyn crate::compile::FallbackHandler> = if policy.no_heal {
-                    Box::new(crate::compile::NoFallback)
-                } else if let Some(command) = policy.fallback_cmd.as_deref() {
-                    Box::new(crate::compile::CommandFallback {
-                        command: command.to_string(),
-                    })
-                } else {
-                    Box::new(crate::compile::NoFallback)
-                };
-                match run_skill_case_with_backend(
-                    &mut backend,
-                    &mut skill,
-                    &opts,
-                    fallback.as_mut(),
-                ) {
-                    Ok(outcome) => {
-                        llm_calls = outcome.llm_calls;
-                        actions = outcome.actions;
-                        healed = outcome.healed;
-                        let save_result = crate::compile::save_skill(&path, &skill);
-                        if !outcome.ok {
-                            err = Some(
-                                outcome
-                                    .error
-                                    .unwrap_or_else(|| "skill replay failed".to_string()),
-                            );
-                        } else if let Err(e) = save_result {
-                            err = Some(format!(
-                                "Failed to save skill '{}': {e}",
-                                path.display()
-                            ));
+                match make_fallback(policy) {
+                    Ok(mut fallback) => match run_skill_case_with_backend(
+                        &mut backend,
+                        &mut skill,
+                        &opts,
+                        fallback.as_mut(),
+                    ) {
+                        Ok(outcome) => {
+                            llm_calls = outcome.llm_calls;
+                            actions = outcome.actions;
+                            healed = outcome.healed;
+                            let save_result = crate::compile::save_skill(&path, &skill);
+                            if !outcome.ok {
+                                err = Some(
+                                    outcome
+                                        .error
+                                        .unwrap_or_else(|| "skill replay failed".to_string()),
+                                );
+                            } else if let Err(e) = save_result {
+                                err = Some(format!(
+                                    "Failed to save skill '{}': {e}",
+                                    path.display()
+                                ));
+                            }
                         }
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                    }
+                        Err(e) => err = Some(e),
+                    },
+                    Err(e) => err = Some(e),
                 }
             }
             Err(e) => {
@@ -551,7 +658,7 @@ fn run_case_on_device(
 }
 
 pub fn cmd_test(args: &[String], device_override: Option<&str>) -> Result<(), String> {
-    let usage = "Usage: octodroid test <suite.json> [--devices d1,d2 | --all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--no-heal] [--fallback-cmd <cmd>] [--recover]";
+    let usage = "Usage: octodroid test <suite.json> [--devices d1,d2 | --all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--no-heal] [--fallback-cmd <cmd>] [--heal [--model name] [--llm-url url]] [--update-flows] [--recover]";
     let suite_path = args.first().ok_or_else(|| usage.to_string())?;
     if suite_path == "-h" || suite_path == "--help" {
         println!("{usage}");
@@ -565,6 +672,10 @@ pub fn cmd_test(args: &[String], device_override: Option<&str>) -> Result<(), St
     let mut recover = false;
     let mut no_heal = false;
     let mut fallback_cmd: Option<String> = None;
+    let mut heal = false;
+    let mut heal_model: Option<String> = None;
+    let mut heal_url: Option<String> = None;
+    let mut update_flows = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -587,6 +698,24 @@ pub fn cmd_test(args: &[String], device_override: Option<&str>) -> Result<(), St
                 artifacts_dir = args.get(i).cloned();
             }
             "--no-heal" => no_heal = true,
+            "--heal" => heal = true,
+            "--update-flows" => update_flows = true,
+            "--model" => {
+                i += 1;
+                heal_model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--model requires a name".to_string())?
+                        .clone(),
+                );
+            }
+            "--llm-url" => {
+                i += 1;
+                heal_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--llm-url requires a URL".to_string())?
+                        .clone(),
+                );
+            }
             "--fallback-cmd" => {
                 i += 1;
                 fallback_cmd = Some(
@@ -628,17 +757,39 @@ pub fn cmd_test(args: &[String], device_override: Option<&str>) -> Result<(), St
         vec![resolve_device_from(&cfg, device_override)?]
     };
 
+    if heal && fallback_cmd.is_some() {
+        return Err("Use either --heal or --fallback-cmd, not both".to_string());
+    }
+    if heal && !no_heal {
+        // Fail early when the LLM key/config is missing instead of per case.
+        let _ = crate::flow::LlmHealFallback::from_env(
+            heal_model.as_deref(),
+            heal_url.as_deref(),
+        )?;
+    }
     let heal_policy = if no_heal {
         "strict"
+    } else if heal {
+        "llm-heal"
     } else if fallback_cmd.is_some() {
         "fallback-command"
     } else {
         "disabled"
     };
+    let suite_dir = Path::new(suite_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let policy = RunPolicy {
         recover,
         no_heal,
         fallback_cmd,
+        heal,
+        heal_model,
+        heal_url,
+        update_flows,
+        suite_dir,
     };
 
     let suite_start = Instant::now();
@@ -809,11 +960,12 @@ mod tests {
                     "params": {"user": "alice", "pass": "pw"},
                     "assertions": ["assert_visible:Home"]
                 },
-                {"name": "snake", "skill": "other", "steps": []}
+                {"name": "snake", "skill": "other", "steps": []},
+                {"name": "maestro flow", "flow": "flows/login.yaml", "assertions": ["assert_visible:Home"]}
             ]
         }"#;
         let suite: QaSuite = serde_json::from_str(raw).unwrap();
-        assert_eq!(suite.cases.len(), 3);
+        assert_eq!(suite.cases.len(), 4);
         let legacy = &suite.cases[0];
         assert_eq!(legacy.steps, vec!["click:Login"]);
         assert!(legacy.skill.is_none());
@@ -835,6 +987,10 @@ mod tests {
         let snake = &suite.cases[2];
         assert_eq!(snake.skill.as_deref(), Some("other"));
         assert!(snake.steps.is_empty());
+        let flow_case = &suite.cases[3];
+        assert_eq!(flow_case.flow.as_deref(), Some("flows/login.yaml"));
+        assert_eq!(flow_case.assertions, vec!["assert_visible:Home"]);
+        assert!(flow_case.skill.is_none());
     }
 
     struct FakeBackend {

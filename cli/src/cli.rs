@@ -6,6 +6,7 @@ use crate::canvas;
 use crate::compile;
 use crate::daemon::*;
 use crate::devices;
+use crate::flow;
 use crate::http::*;
 use crate::learn;
 use crate::ocr::*;
@@ -34,6 +35,7 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Read the on-device bridge audit log
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
   octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
+               [--no-heal] [--heal] [--fallback-cmd <cmd>] [--update-flows]
   octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                   [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>] [--list]
                                         Fixed-task benchmark: LLM calls, tokens, steps, wall/LLM/device ms, success
@@ -78,9 +80,9 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
                                         Export a compiled flow to Maestro-style YAML
   octodroid import <maestro.yaml> [--name <skill>] [--app <pkg>] [--out file]
                                         Import a Maestro flow into a versioned Octodroid skill
-  octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
-                                        Path-find & run breadcrumb route from cached screen graph
-  octodroid graph [--app <pkg>]         Inspect cached per-app screen graph
+  octodroid flow <flow.yaml> [--param k=v]... [--heal] [--out file|--update]
+                 [--fallback-cmd <cmd>] [--dry-run]
+                                        Run a Maestro YAML flow natively with guarded replay + step healing
   octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N]
                   [--cooldown-ms N] [--background] <query>
                                         Register on-device watcher & wait for a UI event
@@ -409,11 +411,8 @@ pub(crate) fn run() -> Result<(), String> {
         "import" => {
             compile::cmd_import(&args[1..])?;
         }
-        "goto" => {
-            compile::cmd_goto(&args[1..], dev_opt)?;
-        }
-        "graph" => {
-            compile::cmd_graph(&args[1..])?;
+        "flow" => {
+            flow::cmd_flow(&args[1..], dev_opt)?;
         }
         "do" => {
             let mut fast_batch = false;

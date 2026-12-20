@@ -48,9 +48,8 @@ octodroid replay <skill|path> [--app <pkg>] [--param k=v]... [--fallback-cmd <cm
 octodroid skills [list | show | delete] [--app <pkg>]  # versions, stats, >50% failure flag
 octodroid export <skill|path> [--format maestro] [--out file]  # Maestro-style YAML
 octodroid import <flow.yaml> [--name <skill>] [--app <pkg>] [--out file]  # Maestro YAML -> skill
-octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--no-heal] [--fallback-cmd <cmd>]  # skill replay QA + assertions
-octodroid goto "<A > B>" [--app <pkg>] [--dry-run]  # breadcrumb path-find through screen graph
-octodroid graph [--app <pkg>]       # inspect cached screen graph
+octodroid flow <flow.yaml> [--param k=v]... [--heal] [--out file|--update] [--fallback-cmd <cmd>] [--dry-run]  # run Maestro flow natively + verified step healing
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--no-heal] [--heal] [--fallback-cmd <cmd>] [--update-flows]  # skill/flow replay QA + assertions
 octodroid bench [--tasks file.json] [--format json|table|markdown] [--compare baseline.json] [--save report.json] [--agent-cmd <cmd>] [--list]
                                     # fixed-task benchmark: LLM calls, tokens, steps, wallMs, llmMs, deviceMs, success
 octodroid watch [--kind text|selector|package] [--timeout-ms N] <query>  # wait on-device event
@@ -135,12 +134,14 @@ Built-in interruption rules (`permission_dialog`, `crash_dialog`, `rate_us_promp
 - `learn --current [--action <action>]` returns `llmNeeded: true` only for `unknown_state`; skip LLM calls while `status` is `known_state`. Known screens with `actionFound:false` mean the action is unrecorded, not that the screen is new.
 - Limits (be honest): these heuristics suit turn-based/menu/puzzle/idle games and static opaque UIs. Fast action/twitch/3D camera-motion games are not reliable; template matching is fixed-scale grayscale (crop distinctive content; background-heavy crops can false-match), region diff is coarse, and frame-capture rate limits are unbenchmarked (consecutive captures retry briefly) and require Android 11+ `AccessibilityService.takeScreenshot`.
 
-## Compiled skills, replay, and goto
+## Compiled skills and replay
 
 - Use `compile` for repeated deterministic flows. It saves parameter slots (`$name`), per-step state fingerprints, and weighted locators (resource ID > text > canvas template/OCR > index). Compile supports linear actions and `extract:` only; `if`/`repeat` are rejected, so expand control flow first.
 - Use `replay` instead of re-reasoning the same flow: it makes no LLM calls, checks state fingerprints loosely by default (`--strict-state` for exact), auto-dismisses interruption dialogs, and rewrites selectors to the best visible locator. Its failure report is machine-readable: `status:"handoff"`, completed steps, failed step, and remaining steps.
 - Fallback is bounded and opt-in: `--fallback-cmd <cmd>` receives failure JSON on stdin and returns `{"steps":[...]}`. Limits are 1 call per failed step, 2 consecutive steps, and 5 per run; without recovery, replay stops and hands back progress. Successful recovery is saved as a new version (max 3 versions kept); skills failing >50% are flagged.
-- Use `goto "Settings > Wi-Fi"` after states/actions were recorded (`do --learn`, `learn --name-state`, `learn --bind`) to execute a cached screen-graph route; `--dry-run` previews it. `export --format maestro` converts a compiled flow to YAML (unsupported steps are comments).
+- `export --format maestro` converts a compiled flow to YAML (unsupported steps are comments).
+- `flow <flow.yaml>` runs a Maestro flow natively (0 LLM calls): it compiles the YAML in memory with env params/weighted locators and replays it. `--heal` lets an LLM repair only the failed step (bounded, opt-in); a fully verified pass commits a new skill version and `--out`/`--update` writes the repaired Maestro YAML back. `--fallback-cmd` uses an external repair command; `--dry-run` validates without a device.
+- QA suites can use `"flow": "flow.yaml"` (or `"maestro"`/`"flowFile"`) cases in addition to `"skill"` cases; both replay with 0 LLM calls and support assertions. `--heal` enables LLM step repair for QA, and `--update-flows` writes healed flows back.
 
 ## Security and safety
 

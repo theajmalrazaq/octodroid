@@ -742,6 +742,24 @@ fn selector_scalar(
     }
 }
 
+fn fill_selector_for(selector: &str) -> String {
+    let trimmed = selector.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("id:")
+        || lower.starts_with('#')
+        || lower.starts_with("edit:")
+        || lower.starts_with("input:")
+    {
+        return trimmed.to_string();
+    }
+    for prefix in ["btn:", "button:", "text:", "exact:"] {
+        if let Some(rest) = strip_prefix_ci(trimmed, prefix) {
+            return format!("edit:{}", rest.trim());
+        }
+    }
+    format!("edit:{trimmed}")
+}
+
 fn parse_selector_value(value: &YamlValue) -> ParsedSelector {
     let mut warnings = Vec::new();
     match value {
@@ -755,7 +773,7 @@ fn parse_selector_value(value: &YamlValue) -> ParsedSelector {
                 };
             }
             ParsedSelector {
-                selector: format!("btn:{}", text),
+                selector: text.clone(),
                 locators: vec![ImportedLocator {
                     kind: "text".to_string(),
                     value: text,
@@ -935,7 +953,7 @@ fn parse_selector_value(value: &YamlValue) -> ParsedSelector {
             let selector = if let Some(v) = &id {
                 format!("id:{}", v)
             } else if let Some(v) = &text {
-                format!("btn:{}", v)
+                v.clone()
             } else if let Some(v) = &accessibility {
                 format!("exact:{}", v)
             } else if let Some(v) = &index {
@@ -1334,7 +1352,7 @@ fn process_step(
                 if let Some(prev) = flow.steps.get_mut(idx) {
                     if let Some(selector) = prev.action.strip_prefix("click:").map(|s| s.to_string())
                     {
-                        prev.action = format!("fill:{}={}", selector, text);
+                        prev.action = format!("fill:{}={}", fill_selector_for(&selector), text);
                         prev.warnings.extend(std::mem::take(&mut warnings));
                         merged = true;
                     }
@@ -1517,6 +1535,7 @@ fn process_step(
                 "back" => Some("back"),
                 "home" => Some("home"),
                 "enter" | "return" => Some("press_enter"),
+                "app_switch" | "recents" | "overview" => Some("recents"),
                 _ => None,
             };
             if let Some(action) = action {
@@ -1750,6 +1769,211 @@ fn process_step(
             } else {
                 *last_tap_index = None;
             }
+        }
+        "hidekeyboard" => {
+            let mut warnings = Vec::new();
+            if !rest.trim().is_empty() || !nested.is_empty() {
+                warnings.push(format!("line {}: hideKeyboard arguments ignored", line_no));
+            }
+            flow.steps.push(ImportedStep {
+                action: "hide_keyboard".to_string(),
+                expect: None,
+                locators: Vec::new(),
+                warnings,
+            });
+            *last_tap_index = None;
+        }
+        "waitforanimationtoend" => {
+            let value = parse_step_value(line_no, &rest, nested)?;
+            let mut warnings = Vec::new();
+            match value {
+                YamlValue::Null | YamlValue::Scalar(_) => {}
+                YamlValue::Map(entries) => {
+                    for (k, _v) in entries {
+                        if !k.eq_ignore_ascii_case("timeout") {
+                            warnings.push(format!(
+                                "line {}: waitForAnimationToEnd option '{}' ignored",
+                                line_no, k
+                            ));
+                        }
+                    }
+                }
+                YamlValue::List(_) => warnings.push(format!(
+                    "line {}: waitForAnimationToEnd value must be a map; ignored",
+                    line_no
+                )),
+            }
+            flow.steps.push(ImportedStep {
+                action: "wait".to_string(),
+                expect: None,
+                locators: Vec::new(),
+                warnings,
+            });
+            *last_tap_index = None;
+        }
+        "doubletapon" => {
+            let value = parse_step_value(line_no, &rest, nested)?;
+            let parsed = parse_selector_value(&value);
+            let mut warnings = parsed.warnings;
+            warnings.push(format!(
+                "line {}: doubleTapOn emitted as two taps",
+                line_no
+            ));
+            if !parsed.selector.is_empty() {
+                let action = format!("click:{}", parsed.selector);
+                for _ in 0..2 {
+                    flow.steps.push(ImportedStep {
+                        action: action.clone(),
+                        expect: None,
+                        locators: parsed.locators.clone(),
+                        warnings: warnings.clone(),
+                    });
+                }
+            } else if let Some(point) = parsed.point {
+                let action = point_tap_action(&point);
+                for _ in 0..2 {
+                    flow.steps.push(ImportedStep {
+                        action: action.clone(),
+                        expect: None,
+                        locators: Vec::new(),
+                        warnings: warnings.clone(),
+                    });
+                }
+            } else {
+                warnings.push(format!(
+                    "line {}: doubleTapOn has no usable selector; step skipped",
+                    line_no
+                ));
+                flow.warnings.extend(warnings);
+            }
+            *last_tap_index = None;
+        }
+        "swipe" => {
+            let value = parse_step_value(line_no, &rest, nested)?;
+            let mut warnings = Vec::new();
+            let mut emitted: Option<String> = None;
+            match value {
+                YamlValue::Scalar(s) => {
+                    let t = s.trim().to_ascii_lowercase();
+                    let coords = match t.as_str() {
+                        "up" => Some("50,75;50,25"),
+                        "down" => Some("50,25;50,75"),
+                        "left" => Some("75,50;25,50"),
+                        "right" => Some("25,50;75,50"),
+                        _ => None,
+                    };
+                    if let Some(c) = coords {
+                        emitted = Some(format!("drag_pct:{c}"));
+                    } else {
+                        warnings.push(format!(
+                            "line {}: swipe value '{}' is not a direction; step skipped",
+                            line_no,
+                            s.trim()
+                        ));
+                    }
+                }
+                YamlValue::Map(entries) => {
+                    let mut direction: Option<String> = None;
+                    let mut start: Option<String> = None;
+                    let mut end: Option<String> = None;
+                    let mut duration: Option<u64> = None;
+                    for (k, v) in entries {
+                        let lower = k.to_ascii_lowercase();
+                        match lower.as_str() {
+                            "direction" => {
+                                if let Some(s) = metadata_scalar(&v, &k, &mut warnings) {
+                                    direction = Some(s.trim().to_ascii_lowercase());
+                                }
+                            }
+                            "start" => {
+                                if let Some(s) = metadata_scalar(&v, &k, &mut warnings) {
+                                    start = Some(convert_maestro_params(s.trim()));
+                                }
+                            }
+                            "end" => {
+                                if let Some(s) = metadata_scalar(&v, &k, &mut warnings) {
+                                    end = Some(convert_maestro_params(s.trim()));
+                                }
+                            }
+                            "duration" => {
+                                if let Some(s) = metadata_scalar(&v, &k, &mut warnings) {
+                                    duration = s.trim().parse::<u64>().ok();
+                                }
+                            }
+                            "from" => warnings.push(format!(
+                                "line {}: swipe on element ('from') is not supported; step skipped",
+                                line_no
+                            )),
+                            _ => {}
+                        }
+                    }
+                    let suffix = duration
+                        .filter(|d| *d > 0)
+                        .map(|d| format!("@{d}"))
+                        .unwrap_or_default();
+                    if let (Some(s), Some(e)) = (start, end) {
+                        let is_pct = s.contains('%') || e.contains('%');
+                        let clean = |raw: &str| {
+                            raw.split(',')
+                                .map(|p| p.trim().trim_end_matches('%').trim().to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        let verb = if is_pct { "drag_pct" } else { "drag" };
+                        emitted = Some(format!("{verb}:{};{}{suffix}", clean(&s), clean(&e)));
+                    } else if let Some(dir) = direction.as_deref() {
+                        let coords = match dir {
+                            "up" => Some("50,75;50,25"),
+                            "down" => Some("50,25;50,75"),
+                            "left" => Some("75,50;25,50"),
+                            "right" => Some("25,50;75,50"),
+                            _ => None,
+                        };
+                        if let Some(c) = coords {
+                            emitted = Some(format!("drag_pct:{c}{suffix}"));
+                        } else {
+                            warnings.push(format!(
+                                "line {}: unknown swipe direction '{}'; step skipped",
+                                line_no, dir
+                            ));
+                        }
+                    } else {
+                        warnings.push(format!(
+                            "line {}: swipe requires direction or start/end; step skipped",
+                            line_no
+                        ));
+                    }
+                }
+                _ => warnings.push(format!(
+                    "line {}: swipe value must be a string or map; step skipped",
+                    line_no
+                )),
+            }
+            if let Some(action) = emitted {
+                flow.steps.push(ImportedStep {
+                    action,
+                    expect: None,
+                    locators: Vec::new(),
+                    warnings,
+                });
+            } else {
+                flow.warnings.extend(warnings);
+            }
+            *last_tap_index = None;
+        }
+        "killapp" | "clearstate" => {
+            flow.warnings.push(format!(
+                "line {}: {} is not supported by Octodroid; step skipped",
+                line_no, command
+            ));
+            *last_tap_index = None;
+        }
+        "asserttrue" | "evalscript" => {
+            flow.warnings.push(format!(
+                "line {}: {} requires JavaScript evaluation and is not supported; step skipped",
+                line_no, command
+            ));
+            *last_tap_index = None;
         }
         "takescreenshot" => {
             flow.warnings.push(format!(
@@ -2201,12 +2425,12 @@ env:
         assert_eq!(
             actions,
             vec![
-                "click:btn:Search",
+                "click:Search",
                 "fill:id:com.example.shop:id/search_button=$item",
-                "wait_for:btn:Results",
+                "wait_for:Results",
                 "launch:com.example.shop",
                 "back",
-                "wait_for:btn:Ready",
+                "wait_for:Ready",
             ]
         );
 
@@ -2228,7 +2452,7 @@ env:
         );
         assert_eq!(
             flow.steps[2].expect.as_deref(),
-            Some("visible:btn:Results")
+            Some("visible:Results")
         );
         assert_eq!(
             flow.steps[2].locators,
@@ -2240,7 +2464,7 @@ env:
         assert_eq!(flow.steps[3].locators, vec![]);
         assert_eq!(
             flow.steps[5].expect.as_deref(),
-            Some("visible:btn:Ready")
+            Some("visible:Ready")
         );
         assert!(flow.steps.iter().all(|s| s.warnings.is_empty()));
     }
@@ -2277,7 +2501,7 @@ name: Original
                 },
             ]
         );
-        assert_eq!(flow.steps[1].action, "fill:btn:$label=$email");
+        assert_eq!(flow.steps[1].action, "fill:edit:$label=$email");
         assert_eq!(flow.steps[2].action, "wait_for:id:welcome");
         assert_eq!(flow.steps[2].expect.as_deref(), Some("visible:id:welcome"));
         assert_eq!(
@@ -2315,9 +2539,9 @@ name: Form
         assert_eq!(
             actions,
             vec![
-                "fill:btn:Email=me@example.com",
-                "wait_for:btn:Inbox",
-                "fill:btn:Search=shoes",
+                "fill:edit:Email=me@example.com",
+                "wait_for:Inbox",
+                "fill:edit:Search=shoes",
             ]
         );
         assert!(flow
@@ -2394,7 +2618,7 @@ unknownTopLevel: true
         }
         // Only the best-effort tapOn map step survives.
         assert_eq!(flow.steps.len(), 1);
-        assert_eq!(flow.steps[0].action, "click:btn:Email");
+        assert_eq!(flow.steps[0].action, "click:Email");
         assert_eq!(
             flow.steps[0].locators,
             vec![ImportedLocator {
@@ -2439,14 +2663,14 @@ name: Controls
             vec![
                 "launch:com.app",
                 "launch:com.other",
-                "long_click:btn:Item",
-                "wait_gone:btn:Spinner",
+                "long_click:Item",
+                "wait_gone:Spinner",
                 "back",
                 "home",
                 "press_enter",
                 "scroll:down",
                 "scroll:up",
-                "scroll_to:btn:Settings",
+                "scroll_to:Settings",
                 "tap_pct:50,50",
                 "tap:500,820",
                 "open_url:https://example.com/$path",
@@ -2454,7 +2678,7 @@ name: Controls
         );
         assert_eq!(
             flow.steps[3].expect.as_deref(),
-            Some("gone:btn:Spinner")
+            Some("gone:Spinner")
         );
         assert_eq!(
             flow.steps[10].locators,
@@ -2489,11 +2713,11 @@ name: Waits
 "#;
         let flow = import_maestro(yaml, None).unwrap();
         assert_eq!(flow.steps.len(), 3);
-        assert_eq!(flow.steps[0].action, "wait_gone:btn:Loading");
-        assert_eq!(flow.steps[0].expect.as_deref(), Some("gone:btn:Loading"));
+        assert_eq!(flow.steps[0].action, "wait_gone:Loading");
+        assert_eq!(flow.steps[0].expect.as_deref(), Some("gone:Loading"));
         assert_eq!(flow.steps[1].action, "wait_for:id:done");
         assert_eq!(flow.steps[1].expect.as_deref(), Some("visible:id:done"));
-        assert_eq!(flow.steps[2].action, "scroll_to:btn:Footer");
+        assert_eq!(flow.steps[2].action, "scroll_to:Footer");
         assert!(flow.warnings.iter().any(|w| w.contains("inputText")));
         assert!(flow.warnings.iter().any(|w| w.contains("assertVisible")));
     }
@@ -2573,7 +2797,7 @@ env:
                 .into_iter()
                 .collect(),
             steps: vec![ImportedStep {
-                action: "fill:btn:Search=$q".to_string(),
+                action: "fill:edit:Search=$q".to_string(),
                 expect: None,
                 locators: vec![ImportedLocator {
                     kind: "text".to_string(),
@@ -2589,7 +2813,7 @@ env:
         assert!(!yaml.contains("warning omitted"), "{yaml}");
         let round = import_maestro(&yaml, None).unwrap();
         assert_eq!(round.steps.len(), 1);
-        assert_eq!(round.steps[0].action, "fill:btn:Search=$q");
+        assert_eq!(round.steps[0].action, "fill:edit:Search=$q");
         assert!(round.steps[0].warnings.is_empty());
     }
 

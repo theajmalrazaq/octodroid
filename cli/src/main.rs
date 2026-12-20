@@ -7,7 +7,7 @@ mod codemode;
 mod compile;
 mod daemon;
 mod devices;
-mod graph;
+mod flow;
 mod http;
 mod interrupt;
 mod learn;

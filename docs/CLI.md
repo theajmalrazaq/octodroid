@@ -51,9 +51,9 @@ octodroid export <skill|path> [--format maestro] [--version N] [--out file]
                                       # Export a compiled flow to Maestro-style YAML
 octodroid import <maestro.yaml> [--format maestro] [--name <skill>] [--app <pkg>] [--out file]
                                       # Import a Maestro YAML flow into a versioned Octodroid skill
-octodroid goto "<A > B>" [--app <pkg>] [--dry-run]
-                                      # Path-find & run a breadcrumb route through the cached screen graph
-octodroid graph [--app <pkg>]         # List cached per-app screen graphs or show states/edges
+octodroid flow <flow.yaml> [--param k=v]... [--heal [--model name] [--llm-url url]]
+               [--fallback-cmd <cmd>] [--out file | --update] [--save-skill] [--dry-run]
+                                      # Run a Maestro YAML flow natively with guarded replay + verified step healing
 octodroid watch [--kind text|selector|package] [--max-events N] [--timeout-ms N] [--cooldown-ms N] [--background] <query>
                                       # Register an on-device watcher; wait for a UI event (or return id with --background)
 octodroid watch --list [--since N]    # List watchers and recent events
@@ -66,8 +66,9 @@ octodroid do [--fast] [--compact] [--verbose] [--learn]
              <step1> [<step2> ...]
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers (APK install, pm grant/clear, setup)
-octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir] [--no-heal] [--fallback-cmd <cmd>]
-                                      # Run QA suite (skill replay cases 0-LLM + assertions) with JUnit/HTML reports
+octodroid test <suite.json> [--devices d1,d2|--all-devices] [--junit out.xml] [--html out.html] [--artifacts-dir dir]
+               [--no-heal] [--heal [--model name] [--llm-url url]] [--fallback-cmd <cmd>] [--update-flows]
+                                      # Run QA suite (skill/Maestro flow replay cases 0-LLM + assertions) with JUnit/HTML reports
 octodroid bench [--tasks file.json] [--label name] [--format json|table|markdown]
                 [--save report.json] [--compare baseline.json] [--agent-cmd <cmd>]
                 [--fast] [--until-surprise] [--on-unexpected stop|dismiss|ask] [--list]
@@ -309,9 +310,9 @@ octodroid learn --current --action "tap img:play"
 
 `--current` classifies the live screen and returns a machine-readable status: known screens report `status: "known_state"`, `llmNeeded: false`, the state `id`/`name`, and recorded `actions`; when `--action` is given it reports `actionFound` and `nextState`. Unknown screens report `status: "unknown_state"`, `llmNeeded: true`, and observed labels/resource IDs so an agent only wakes its LLM on `unknown_state`. Known screens whose action is not yet recorded report `actionFound: false` with `llmNeeded: false`, signaling exploration rather than a novel screen.
 
-Named states and explicit `--bind` edges are manually editable building blocks for `octodroid goto`, `compile`, and the screen graph.
+Named states and explicit `--bind` edges are manually editable building blocks for `compile` state matching and locator enrichment.
 
-## Compiled skills, replay, and screen graph
+## Compiled skills and replay
 
 ```bash
 # Compile a linear flow (offline; add --observe to read the live screen for the first fingerprint/locators)
@@ -326,25 +327,21 @@ octodroid skills list
 octodroid skills show login --app com.example.mail
 octodroid export login --app com.example.mail --format maestro --out login.yaml
 
-# Screen-graph path-finding from recorded transitions (`do --learn`, `learn --bind`)
-octodroid goto "Settings > Wi-Fi" --app com.android.settings --dry-run
-octodroid goto "Settings > Wi-Fi" --app com.android.settings
-octodroid graph --app com.android.settings
 ```
 
 # Skills v2 metadata: formatVersion 2, environment (package/appVersion/locale/screenClass/orientation/density/androidMajor), taskText, origin (kind/taskId/sourceFile), assertions, healPolicy, healHistory, stepStats, and per-step id/target/assertions/optional. v1 skill files still load with defaults.
 
 - **Compile:** linear action and `extract:` statements only (rejects `if`/`repeat`; expand control flow first). Skills are saved under `OCTODROID_SKILLS_DIR` (default `~/.octodroid_skills`), keyed per app when `--app` is passed. Each step records an optional state fingerprint and weighted locators: resource ID `100` > text `60` > canvas template/OCR `55` > index `10`. Locators are enriched from the learned state table when action/state transitions were recorded; otherwise from `--observe` for the first step.
 - **Replay:** no LLM calls during normal execution. Parameters (`$name` / `${name}`) are required unless a default was saved with `--param name=default`. State fingerprints use loose matching by default (package + shared resource IDs or ≥40% shared labels) and exact-only with `--strict-state`. Before each step replay auto-dismisses matched interruption rules/system dialogs and retries safe "not found" failures once after dismissal. It rewrites the action to the highest-weight locator visible on the current screen.
-- **Fallback budget (honest):** fallback is opt-in via `--fallback-cmd <shell command>`; Octodroid does not call a model itself. The command receives a JSON failure context on stdin and may return `{"steps":[...]}` to recover or `{"handoff":true}`. Budget per run: at most **1** fallback call per failed step, **2** consecutive fallback steps, and **5** calls total. Without `--fallback-cmd` (or when the budget is hit), replay stops with `status:"handoff"`, `handoff:true`, the completed steps, the failed step, and remaining steps instead of guessing.
-- **Recovery versions:** a successful fallback trajectory is saved as a new skill version (`source:"recovery"`); at most the latest **3** versions are kept. Every replay records attempts/successes/failures; skills with failure rate **>50%** are flagged (`flagged:true`, `flagReason`).
-- **Screen graph:** `goto` builds a per-app graph from recorded state transitions (`OCTODROID_SCREEN_GRAPH`, default `~/.octodroid_screen_graph.json`), resolves `A > B` breadcrumbs by state names/labels, path-finds with BFS, and executes each edge action. `--dry-run` prints the path without acting.
+- **Bounded step repair:** `replay` supports `--fallback-cmd <shell command>` (receives failure JSON on stdin, returns `{"steps":[...]}` or `{"handoff":true}`); `flow` and `test` also support `--heal` to call an OpenAI-compatible model for the failed step only. The model/command sees the failed/executed step, remaining steps and current screen nodes; it returns a small list of Octodroid steps or handoff. Budget: at most **1** repair call per failed step, **2** consecutive repaired steps, and **5** calls per run (from `healPolicy`; defaults match). Without a provider (or when the budget is hit), replay stops with `status:"handoff"`, `handoff:true`, the completed steps, the failed step, and remaining steps instead of guessing. `healPolicy.enabled=false` refuses repair.
+- **Verified recovery versions:** a repair is committed as a new skill version (`source:"recovery"`) only after the **whole** replay passes (a partial replay after a repair never publishes). Committed repairs splice replacement steps into the flow, add a `healHistory` entry (`HealEvent`: from/to version, failed step id/attempt, before/after screen summary, verified, model, llmCalls, tokens) and update `stepStats`/flaky tracking. At most the latest **3** versions are kept. Every replay records attempts/successes/failures; skills with failure rate **>50%** are flagged (`flagged:true`, `flagReason`).
 - **Maestro export:** maps click/long-click/fill/wait/scroll/system steps and locators to Maestro-style YAML; canvas/HITL/extract or unknown steps are emitted as comments rather than silently dropped. Maestro does not run Octodroid canvas selectors directly, so review exported canvas flows.
-- **Maestro import:** `octodroid import flow.yaml [--name <skill>] [--app <pkg>] [--out file]` parses common Maestro commands (`launchApp`, `tapOn` id/text/point, `longPressOn`, `inputText` merged with previous tap, `assertVisible`, `assertNotVisible`, `back`, `pressKey`, `scroll`, `scrollUntilVisible`, `extendedWaitUntil`, `openLink`), converts `${var}` → `$var` params, records unsupported commands as warnings, and saves a v2 skill with `origin.kind = "maestro_import"`. Round-trip export/import is covered by tests.
+- **Maestro import:** `octodroid import flow.yaml [--name <skill>] [--app <pkg>] [--out file]` parses common Maestro commands (`launchApp`, `tapOn` id/text/accessibility/point, `longPressOn`, `doubleTapOn`, `inputText` merged with previous tap, `assertVisible`, `assertNotVisible`, `back`, `pressKey` BACK/HOME/ENTER/APP_SWITCH, `hideKeyboard`, `waitForAnimationToEnd`, `scroll`, `scrollUntilVisible`, `swipe` direction or start/end, `extendedWaitUntil`, `openLink`), converts `${var}` → `$var` params, preserves imported weighted locators, records unsupported commands as warnings, and saves a v2 skill with `origin.kind = "maestro_import"`. Round-trip export/import is covered by tests.
+- **Native Maestro flow runner:** `octodroid flow flow.yaml [--param k=v]... [--dry-run]` imports a Maestro flow in memory and executes it through the deterministic replay engine on Octodroid's accessibility bridge — no JVM/Maestro server/driver. `--heal` enables bounded LLM repair of only the failed step (requires `OCTODROID_LLM_KEY`/`OPENAI_API_KEY`, optional `--model`/`--llm-url`); `--fallback-cmd` uses an external repair command. After a fully verified pass with committed repair, `--out updated.yaml` (or `--update` to overwrite the source) writes the repaired Maestro YAML; `--save-skill` saves the versioned skill JSON; `--dry-run` validates/prints compiled steps and warnings without a device. Unsupported Maestro features currently warn and are skipped: `runFlow`/`repeat`/`retry` control flow, JavaScript `runScript`/`evalScript`/`assertTrue`, `clearState`/`stopApp`/`killApp`, `eraseText`, AI assertions/screenshot assertions, media/location/orientation/system toggles. `scrollUntilVisible` currently scrolls down only.
 
-### QA suites on skills (self-healing tests)
+### QA suites on skills and Maestro flows (self-healing tests)
 
-A suite case can replay a skill with 0 LLM calls and then run assertions:
+A suite case can replay a saved skill **or** a Maestro YAML flow with 0 LLM calls and then run assertions:
 
 ```json
 {
@@ -357,17 +354,24 @@ A suite case can replay a skill with 0 LLM calls and then run assertions:
       "params": { "email": "me@example.com" },
       "steps": ["assert_visible:Checkout", "assert_text:id:cart_total=$10"]
     },
+    {
+      "name": "maestro-checkout",
+      "package": "com.example.shop",
+      "flow": "flows/checkout.yaml",
+      "params": { "email": "me@example.com" },
+      "assertions": ["assert_visible:Checkout"]
+    },
     { "name": "launch-only", "steps": ["launch:com.android.settings", "assert_visible:Search settings"] }
   ]
 }
 ```
 
-- Cases with `skill` load the saved skill, call `replay_with_backend` with `params`, auto-dismiss enabled, and no fallback by default; the case fails with the replay handoff reason if replay doesn't finish. Assertions (`assert_visible:`, `assert_gone:`, `assert_text:<selector>=<expected>`) can be `steps` or `assertions`.
-- `--fallback-cmd <cmd>` enables bounded fallback on failed replay steps; successful recoveries are saved as new skill versions and reported in `healed`. `--no-heal` records strict policy and keeps replay-only (no fallback) behavior. `--recover` remains accepted for legacy step cases.
+- Cases with `skill` load the saved skill; cases with `flow` (alias `flowFile`/`maestro`) load a Maestro YAML path relative to the suite file (or cwd/absolute). Both replay with `params`, auto-dismiss enabled, and no repair by default; the case fails with the replay handoff reason if replay doesn't finish. Assertions (`assert_visible:`, `assert_gone:`, `assert_text:<selector>=<expected>`) can be `steps` or `assertions`.
+- `--heal [--model name] [--llm-url url]` enables bounded LLM step repair; `--fallback-cmd <cmd>` enables an external repair command; `--update-flows` writes a fully verified healed Maestro flow back to its YAML file. `--no-heal` records strict policy and keeps replay-only behavior. `--recover` remains accepted for legacy step cases.
 - Results include `skill`, `llmCalls`, `actions`, `healed`, and `healPolicy`; JUnit XML and HTML reports include the same information, and failing cases still save failure screenshots with `--artifacts-dir`.
 - `octodroid test --devices d1,d2` / `--all-devices` runs cases in parallel per device; non-skill step cases keep the existing direct `steps` execution behavior.
 
-**Honest limits:** compile does not yet support control flow (`if`/`repeat`/`extract` expressions beyond linear extract), and skill quality depends on recorded state-table transitions or `--observe`; live-device replay success/benchmarks have not been verified in this environment. The screen graph only contains states/edges learned from `do --learn` or `--bind`; unobserved apps/screens are not guessed.
+**Honest limits:** compile does not yet support control flow (`if`/`repeat`/`extract` expressions beyond linear extract), and skill quality depends on recorded state-table transitions or `--observe`; Maestro control flow (`runFlow`/`repeat`/`retry`) and JS conditions are not yet supported by the native flow runner. Live-device replay/flow/QA runs are verified with unit tests plus smoke runs where noted.
 
 ## Benchmarks
 
@@ -408,7 +412,6 @@ These rely on heuristic label matching and can miss OEM/UI changes. Prefer `octo
 | `OCTODROID_DAEMON_SOCKET` | runtime dir | Override daemon Unix socket path |
 | `OCTODROID_STATE_TABLE` | `~/.octodroid_state_table.json` | Learned UI state table path |
 | `OCTODROID_SKILLS_DIR` | `~/.octodroid_skills` | Compiled skill storage directory |
-| `OCTODROID_SCREEN_GRAPH` | `~/.octodroid_screen_graph.json` | Per-app screen-graph cache path |
 | `OCTODROID_LLM_KEY` / `OPENAI_API_KEY` | — | API key for `octodroid task` (required for the LLM loop) |
 | `OCTODROID_LLM_URL` / `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible chat-completions base URL |
 | `OCTODROID_LLM_MODEL` / `OPENAI_MODEL` | `gpt-4o-mini` | Model name for `octodroid task` (override with `--model`) |

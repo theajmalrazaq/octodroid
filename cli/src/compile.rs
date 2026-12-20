@@ -1,7 +1,6 @@
 // Phase 4: compile deterministic skills with parameter slots, per-step state
 // fingerprints and weighted locators; replay without an LLM; bounded fallback
-// handoff; recovery-version tracking; state-graph goto; Maestro YAML export.
-use crate::graph;
+// handoff; recovery-version tracking; Maestro YAML import/export.
 use crate::interrupt::{self, InterruptionRule};
 use crate::learn::{LearnedNode, LearnedState, StateTable};
 use crate::plan::{self, BatchResult, PlanBackend, PlanStep};
@@ -1142,7 +1141,7 @@ fn rewrite_action_with_locator(
     None
 }
 
-fn compile_recovery_steps(recovery: &[String]) -> Vec<CompiledStep> {
+fn compile_recovery_steps(failed_index: usize, recovery: &[String]) -> Vec<CompiledStep> {
     recovery
         .iter()
         .enumerate()
@@ -1150,7 +1149,7 @@ fn compile_recovery_steps(recovery: &[String]) -> Vec<CompiledStep> {
             let trimmed = raw.trim().to_string();
             let locators = locators_for_action(&trimmed, None);
             CompiledStep {
-                id: format!("recovery-{}", idx + 1),
+                id: format!("recovery-{}-{}", failed_index + 1, idx + 1),
                 action: trimmed,
                 expect: None,
                 fingerprint: None,
@@ -1161,6 +1160,78 @@ fn compile_recovery_steps(recovery: &[String]) -> Vec<CompiledStep> {
         .collect()
 }
 
+fn state_summary_json(state: Option<&ScreenState>) -> Value {
+    let Some(state) = state else {
+        return Value::Null;
+    };
+    let labels: Vec<String> = state
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let label = if !n.label.trim().is_empty() {
+                n.label.trim()
+            } else {
+                n.desc.trim()
+            };
+            if label.is_empty() {
+                None
+            } else {
+                Some(label.to_string())
+            }
+        })
+        .take(20)
+        .collect();
+    let nodes: Vec<Value> = state
+        .nodes
+        .iter()
+        .filter(|n| {
+            !n.label.trim().is_empty()
+                || !n.desc.trim().is_empty()
+                || !n.res_id.trim().is_empty()
+                || n.is_interactive()
+        })
+        .take(80)
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "class": n.cls,
+                "label": n.label.chars().take(80).collect::<String>(),
+                "desc": n.desc.chars().take(80).collect::<String>(),
+                "resId": n.res_id,
+                "clickable": n.clickable,
+                "editable": n.editable,
+                "checked": n.checked,
+                "center": [n.bounds.center_x(), n.bounds.center_y()],
+            })
+        })
+        .collect();
+    json!({
+        "packageName": state.package_name,
+        "screenWidth": state.screen_width,
+        "screenHeight": state.screen_height,
+        "labels": labels,
+        "nodes": nodes,
+    })
+}
+
+struct PendingHeal {
+    index: usize,
+    failed_step: String,
+    executed: String,
+    error: String,
+    recovery_steps: Vec<String>,
+    before: Option<ScreenState>,
+    after: Option<ScreenState>,
+    llm_calls: u32,
+    tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FallbackUsage {
+    pub calls: u64,
+    pub tokens: u64,
+}
+
 pub trait FallbackHandler {
     fn configured(&self) -> bool {
         true
@@ -1169,6 +1240,14 @@ pub trait FallbackHandler {
     /// recovers, or `None` to hand back to the caller.
     fn recover(&mut self, _ctx: &Value) -> Result<Option<Vec<String>>, String> {
         Ok(None)
+    }
+    /// Cumulative fallback-provider usage for heal history/reporting.
+    fn usage(&self) -> FallbackUsage {
+        FallbackUsage::default()
+    }
+    /// Name of the model/provider used for heal events (empty for external commands).
+    fn model_name(&self) -> String {
+        String::new()
     }
 }
 
@@ -1296,6 +1375,11 @@ pub fn replay_with_backend(
 ) -> Result<Value, String> {
     let active_version = skill.active_version(opts.version)?.version;
     let template_steps: Vec<CompiledStep> = skill.active_version(opts.version)?.steps.clone();
+    let active_assertions = skill.active_version(opts.version)?.assertions.clone();
+    let heal_policy = skill.heal_policy.clone();
+    let max_per_step = heal_policy.max_calls_per_failed_step.max(1) as usize;
+    let max_consecutive = heal_policy.max_consecutive_steps.max(1) as usize;
+    let max_per_run = heal_policy.max_calls_per_run.max(1) as usize;
     let mut vars: HashMap<String, String> = HashMap::new();
     for slot in &skill.params {
         if let Some(default) = &slot.default {
@@ -1314,6 +1398,7 @@ pub fn replay_with_backend(
     let rules = backend.interruption_rules();
     let mut completed: Vec<Value> = Vec::new();
     let mut recovered: Vec<Value> = Vec::new();
+    let mut pending_heals: Vec<PendingHeal> = Vec::new();
     let mut dismissed: Vec<Value> = Vec::new();
     let mut fallback_calls = 0usize;
     let mut consecutive_fallbacks = 0usize;
@@ -1323,8 +1408,7 @@ pub fn replay_with_backend(
 
     while index < template_steps.len() {
         let step = &template_steps[index];
-        let mut render_vars = vars.clone();
-        let rendered_action = match interpolate_params(&step.action, &render_vars) {
+        let rendered_action = match interpolate_params(&step.action, &vars) {
             Ok(a) => a,
             Err(e) => {
                 failed_step = Some(json!({"index": index, "step": step.action, "error": e}));
@@ -1332,7 +1416,6 @@ pub fn replay_with_backend(
                 break;
             }
         };
-        let _ = &mut render_vars;
 
         // Extract steps are local and do not require an action round-trip.
         if let Some(rest) = rendered_action.strip_prefix("extract:") {
@@ -1543,25 +1626,27 @@ pub fn replay_with_backend(
             "completedSteps": completed,
             "remainingSteps": remaining,
             "fallbackCalls": fallback_calls,
-            "maxCallsPerFailedStep": MAX_FALLBACK_CALLS_PER_FAILED_STEP,
-            "maxConsecutive": MAX_CONSECUTIVE_FALLBACKS,
-            "maxCallsPerRun": MAX_FALLBACK_CALLS_PER_RUN,
-            "state": current_state.as_ref().map(|s| json!({
-                "packageName": s.package_name,
-                "labels": s.nodes.iter().filter_map(|n| {
-                    let l = if !n.label.trim().is_empty() { n.label.trim() } else { n.desc.trim() };
-                    if l.is_empty() { None } else { Some(l.to_string()) }
-                }).take(20).collect::<Vec<_>>(),
-            })),
+            "maxCallsPerFailedStep": max_per_step,
+            "maxConsecutive": max_consecutive,
+            "maxCallsPerRun": max_per_run,
+            "state": state_summary_json(current_state.as_ref()),
         });
 
-        let budget_block = if fallback_calls >= MAX_FALLBACK_CALLS_PER_RUN {
+        if !heal_policy.enabled {
+            failed_step = Some(json!({
+                "index": index,
+                "step": rendered_action,
+                "executed": action,
+                "error": error,
+            }));
+            handoff_reason = Some("healing disabled by skill healPolicy".to_string());
+            break;
+        }
+        let budget_block = if fallback_calls >= max_per_run {
+            Some(format!("fallback per-run limit reached ({max_per_run})"))
+        } else if consecutive_fallbacks >= max_consecutive {
             Some(format!(
-                "fallback per-run limit reached ({MAX_FALLBACK_CALLS_PER_RUN})"
-            ))
-        } else if consecutive_fallbacks >= MAX_CONSECUTIVE_FALLBACKS {
-            Some(format!(
-                "consecutive fallback limit reached ({MAX_CONSECUTIVE_FALLBACKS})"
+                "consecutive fallback limit reached ({max_consecutive})"
             ))
         } else {
             None
@@ -1587,9 +1672,12 @@ pub fn replay_with_backend(
                 Some("no LLM fallback configured; returning completed steps".to_string());
             break;
         }
-        // Exactly one fallback attempt per failed step.
+        // Bounded repair: at most max_per_step calls for a failed step, with
+        // consecutive/run caps enforced above.
+        let _ = max_per_step;
         fallback_calls += 1;
         consecutive_fallbacks += 1;
+        let usage_before = fallback.usage();
         let recovery = match fallback.recover(&ctx) {
             Ok(r) => r,
             Err(e) => {
@@ -1604,6 +1692,9 @@ pub fn replay_with_backend(
                 break;
             }
         };
+        let usage_after = fallback.usage();
+        let delta_calls = usage_after.calls.saturating_sub(usage_before.calls);
+        let delta_tokens = usage_after.tokens.saturating_sub(usage_before.tokens);
         let Some(recovery_steps) = recovery.filter(|r| !r.is_empty()) else {
             failed_step = Some(json!({
                 "index": index,
@@ -1633,23 +1724,31 @@ pub fn replay_with_backend(
             }
         }
         if recovery_ok {
-            let mut new_steps: Vec<CompiledStep> = template_steps[..index].to_vec();
-            new_steps.extend(compile_recovery_steps(&recovery_steps));
-            new_steps.extend(template_steps[index + 1..].iter().cloned());
-            let new_version = skill.add_version(new_steps, "recovery", now_ms);
+            let after_state = backend.state().ok();
+            pending_heals.push(PendingHeal {
+                index,
+                failed_step: rendered_action.clone(),
+                executed: action.clone(),
+                error: error.clone(),
+                recovery_steps: recovery_steps.clone(),
+                before: current_state.clone(),
+                after: after_state,
+                llm_calls: delta_calls.max(1) as u32,
+                tokens: delta_tokens,
+            });
             recovered.push(json!({
                 "index": index,
                 "failedStep": rendered_action,
                 "error": error,
                 "recovery": recovery_steps,
-                "savedVersion": new_version,
+                "savedVersion": null,
+                "committed": false,
             }));
             completed.push(json!({
                 "index": index,
                 "step": rendered_action,
                 "recovered": true,
                 "recovery": recovery_steps,
-                "savedVersion": new_version,
             }));
             index += 1;
         } else {
@@ -1670,7 +1769,103 @@ pub fn replay_with_backend(
     }
 
     let success = handoff_reason.is_none() && completed.len() == template_steps.len();
+    let mut committed_version: Option<u32> = None;
+    // Mobilerun-style publish rule: verified repairs are committed as a new
+    // version only after the whole replay passes; partial replays never publish.
+    if success && !pending_heals.is_empty() {
+        let mut by_index: BTreeMap<usize, Vec<CompiledStep>> = BTreeMap::new();
+        for heal in &pending_heals {
+            by_index.insert(
+                heal.index,
+                compile_recovery_steps(heal.index, &heal.recovery_steps),
+            );
+        }
+        let mut final_steps = Vec::new();
+        for (idx, step) in template_steps.iter().enumerate() {
+            if let Some(rec) = by_index.get(&idx) {
+                final_steps.extend(rec.iter().cloned());
+            } else {
+                final_steps.push(step.clone());
+            }
+        }
+        let new_version = skill.add_version_with_assertions(
+            final_steps,
+            active_assertions,
+            "recovery",
+            now_ms,
+        );
+        let model = fallback.model_name();
+        for (i, heal) in pending_heals.iter().enumerate() {
+            let step_id = template_steps
+                .get(heal.index)
+                .map(|s| {
+                    if s.id.is_empty() {
+                        format!("step-{}", heal.index + 1)
+                    } else {
+                        s.id.clone()
+                    }
+                })
+                .unwrap_or_else(|| format!("step-{}", heal.index + 1));
+            skill.add_heal_event(HealEvent {
+                id: format!("heal-{}-{}", new_version, i + 1),
+                at_ms: now_ms,
+                from_version: Some(active_version),
+                to_version: new_version,
+                trigger: "step_failed".to_string(),
+                failed_step_id: step_id,
+                failed_attempt: json!({
+                    "step": heal.failed_step,
+                    "executed": heal.executed,
+                    "error": heal.error,
+                }),
+                before: state_summary_json(heal.before.as_ref()),
+                after: state_summary_json(heal.after.as_ref()),
+                verified: true,
+                model: model.clone(),
+                llm_calls: heal.llm_calls,
+                tokens: heal.tokens,
+            });
+        }
+        for entry in recovered.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("savedVersion".to_string(), json!(new_version));
+                obj.insert("committed".to_string(), json!(true));
+            }
+        }
+        for entry in completed.iter_mut() {
+            if entry.get("recovered").and_then(Value::as_bool) == Some(true) {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("savedVersion".to_string(), json!(new_version));
+                }
+            }
+        }
+        committed_version = Some(new_version);
+    }
+
+    let healed_indices: HashSet<usize> = pending_heals.iter().map(|h| h.index).collect();
+    let completed_indices: HashSet<usize> = completed
+        .iter()
+        .filter_map(|c| c.get("index").and_then(Value::as_u64).map(|v| v as usize))
+        .collect();
+    let failed_index = failed_step
+        .as_ref()
+        .and_then(|f| f.get("index"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    for (idx, step) in template_steps.iter().enumerate() {
+        let step_id = if step.id.is_empty() {
+            format!("step-{}", idx + 1)
+        } else {
+            step.id.clone()
+        };
+        if completed_indices.contains(&idx) {
+            skill.record_step_outcome(&step_id, true, healed_indices.contains(&idx));
+        } else if failed_index == Some(idx) {
+            skill.record_step_outcome(&step_id, false, false);
+        }
+    }
     skill.record_outcome(success);
+
     let remaining_steps: Vec<String> = if success {
         Vec::new()
     } else if let Some(failed) = &failed_step {
@@ -1694,13 +1889,15 @@ pub fn replay_with_backend(
         "llmCalls": fallback_calls,
         "fallbackCalls": fallback_calls,
         "fallbackLimits": {
-            "perFailedStep": MAX_FALLBACK_CALLS_PER_FAILED_STEP,
-            "consecutive": MAX_CONSECUTIVE_FALLBACKS,
-            "perRun": MAX_FALLBACK_CALLS_PER_RUN,
+            "perFailedStep": max_per_step,
+            "consecutive": max_consecutive,
+            "perRun": max_per_run,
         },
         "skill": skill.name,
         "app": skill.app,
         "version": active_version,
+        "savedVersion": committed_version,
+        "healedCommitted": committed_version.is_some(),
         "totalSteps": template_steps.len(),
         "completedCount": completed.len(),
         "completedSteps": completed,
@@ -1709,6 +1906,8 @@ pub fn replay_with_backend(
         "handoffReason": handoff_reason,
         "recovered": recovered,
         "dismissed": dismissed,
+        "healHistoryCount": skill.heal_history.len(),
+        "stepStats": skill.step_stats,
         "versions": skill.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
         "stats": skill.stats,
         "flagged": skill.flagged,
@@ -2360,6 +2559,181 @@ pub fn cmd_export(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn skill_from_maestro_flow(
+    flow: &crate::maestro::ImportedFlow,
+    name_override: Option<&str>,
+    app_override: Option<&str>,
+    source_file: &str,
+    created_ms: u64,
+) -> Result<(SkillFile, Vec<String>), String> {
+    if flow.steps.is_empty() {
+        return Err("Maestro flow contains no supported steps".to_string());
+    }
+    let fallback_name = Path::new(source_file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("maestro-flow")
+        .to_string();
+    let name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = flow.name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+        .map(str::to_string)
+        .unwrap_or(fallback_name);
+    let app = app_override
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(flow.app.trim())
+        .to_string();
+
+    let mut warnings = flow.warnings.clone();
+    let mut steps: Vec<CompiledStep> = Vec::with_capacity(flow.steps.len());
+    for (idx, imported) in flow.steps.iter().enumerate() {
+        warnings.extend(imported.warnings.iter().cloned());
+        let action = imported.action.trim().to_string();
+        if action.is_empty() {
+            return Err(format!("Maestro step {} is empty", idx + 1));
+        }
+        plan::parse_statement(&action)
+            .map_err(|e| format!("Maestro step {} is not executable: {e}", idx + 1))?;
+        if let Some(expect) = imported.expect.as_deref() {
+            plan::parse_condition(expect)
+                .map_err(|e| format!("Maestro step {} has invalid assertion: {e}", idx + 1))?;
+        }
+        let mut locators: Vec<Locator> = Vec::new();
+        let mut seen = HashSet::new();
+        for loc in &imported.locators {
+            let value = loc.value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match loc.kind.as_str() {
+                "res_id" => {
+                    let selector = if value.to_ascii_lowercase().starts_with("id:") {
+                        value.to_string()
+                    } else {
+                        format!("id:{value}")
+                    };
+                    add_locator(&mut locators, &mut seen, "res_id", &selector, 100);
+                }
+                "text" => {
+                    add_locator(&mut locators, &mut seen, "text", value, 60);
+                }
+                "accessibility" => {
+                    add_locator(
+                        &mut locators,
+                        &mut seen,
+                        "text",
+                        &format!("exact:{value}"),
+                        58,
+                    );
+                }
+                "spatial" => {
+                    add_locator(&mut locators, &mut seen, "spatial", value, 30);
+                }
+                "point" => {
+                    add_locator(&mut locators, &mut seen, "point", value, 40);
+                }
+                "index" => {
+                    let selector = if value.starts_with('#') {
+                        value.to_string()
+                    } else {
+                        format!("#{value}")
+                    };
+                    add_locator(&mut locators, &mut seen, "index", &selector, 10);
+                }
+                _ => {}
+            }
+        }
+        for loc in locators_for_action(&action, None) {
+            add_locator(&mut locators, &mut seen, &loc.kind, &loc.value, loc.weight);
+        }
+        steps.push(CompiledStep {
+            id: format!("step-{}", idx + 1),
+            action,
+            expect: imported.expect.clone(),
+            fingerprint: None,
+            locators: dedup_sorted(locators),
+            target: None,
+            assertions: Vec::new(),
+            optional: false,
+        });
+    }
+
+    let mut param_names: Vec<String> = Vec::new();
+    for imported in &flow.steps {
+        for name in param_names_in(&imported.action) {
+            if !param_names.contains(&name) {
+                param_names.push(name);
+            }
+        }
+        if let Some(expect) = &imported.expect {
+            for name in param_names_in(expect) {
+                if !param_names.contains(&name) {
+                    param_names.push(name);
+                }
+            }
+        }
+    }
+    let mut params: Vec<ParamSlot> = Vec::new();
+    for (key, value) in &flow.params {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        params.push(ParamSlot {
+            name: key.to_string(),
+            default: Some(value.clone()),
+            required: false,
+        });
+        param_names.retain(|n| n != key);
+    }
+    for name in param_names {
+        params.push(ParamSlot {
+            name,
+            default: None,
+            required: true,
+        });
+    }
+    params.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let environment = SkillEnvironment {
+        package: app.clone(),
+        ..Default::default()
+    };
+    let mut skill = SkillFile {
+        name: name.clone(),
+        app,
+        format_version: 2,
+        params,
+        versions: Vec::new(),
+        stats: SkillStats::default(),
+        flagged: false,
+        flag_reason: String::new(),
+        environment,
+        task_text: name,
+        origin: SkillOrigin {
+            kind: "maestro_import".to_string(),
+            task_id: String::new(),
+            source_file: source_file.to_string(),
+            created_ms,
+        },
+        assertions: Vec::new(),
+        heal_policy: HealPolicy::default(),
+        heal_history: Vec::new(),
+        step_stats: BTreeMap::new(),
+    };
+    skill.add_version_with_assertions(steps, Vec::new(), "maestro_import", created_ms);
+    Ok((skill, warnings))
+}
+
 pub fn skill_from_maestro_yaml(
     yaml: &str,
     name_override: Option<&str>,
@@ -2367,46 +2741,7 @@ pub fn skill_from_maestro_yaml(
     source_file: &str,
 ) -> Result<(SkillFile, Vec<String>), String> {
     let flow = crate::maestro::import_maestro(yaml, name_override)?;
-    if flow.steps.is_empty() {
-        return Err("Maestro flow contains no supported steps".to_string());
-    }
-    let statements: Vec<String> = flow
-        .steps
-        .iter()
-        .map(|step| match &step.expect {
-            Some(expect) if !expect.trim().is_empty() => {
-                format!("{} expect {}", step.action, expect.trim())
-            }
-            _ => step.action.clone(),
-        })
-        .collect();
-    let param_defaults: Vec<(String, String)> = flow
-        .params
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let app = app_override
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .unwrap_or(&flow.app)
-        .to_string();
-    let mut skill = compile_skill(
-        &flow.name,
-        &app,
-        &statements,
-        &param_defaults,
-        None,
-        None,
-        now_ms(),
-    )?;
-    skill.environment.package = app;
-    skill.origin = SkillOrigin {
-        kind: "maestro_import".to_string(),
-        task_id: String::new(),
-        source_file: source_file.to_string(),
-        created_ms: now_ms(),
-    };
-    Ok((skill, flow.warnings))
+    skill_from_maestro_flow(&flow, name_override, app_override, source_file, now_ms())
 }
 
 pub fn cmd_import(args: &[String]) -> Result<(), String> {
@@ -2497,219 +2832,6 @@ pub fn cmd_import(args: &[String]) -> Result<(), String> {
         );
     }
     println!("{summary}");
-    Ok(())
-}
-
-pub fn cmd_goto(args: &[String], device: Option<&str>) -> Result<(), String> {
-    let mut query = String::new();
-    let mut app = String::new();
-    let mut dry_run = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--app" => {
-                i += 1;
-                app = args
-                    .get(i)
-                    .ok_or_else(|| "--app requires a package".to_string())?
-                    .clone();
-            }
-            "--dry-run" => dry_run = true,
-            "-h" | "--help" => {
-                println!(
-                    "Usage: octodroid goto \"Settings > Wi-Fi\" [--app <pkg>] [--dry-run]\n\
-                     Path-finds a recorded action path through the per-app screen graph and executes it."
-                );
-                return Ok(());
-            }
-            other if other.starts_with("--app=") => app = other[6..].to_string(),
-            other if query.is_empty() && !other.starts_with('-') => query = other.to_string(),
-            other => return Err(format!("Unknown goto flag: {other}")),
-        }
-        i += 1;
-    }
-    if query.trim().is_empty() {
-        return Err("Usage: octodroid goto \"Settings > Wi-Fi\" [--app <pkg>]".to_string());
-    }
-    let table_path = crate::learn::table_path();
-    let graph_path = graph::cache_path();
-    let (url, token) = resolve_connection(device)?;
-    let current = ui::fetch_state(&url, &token)?;
-    let start_id = crate::learn::state_key(&current);
-    let effective_app = if app.trim().is_empty() {
-        current.package_name.clone()
-    } else {
-        app.trim().to_string()
-    };
-    let screen_graph = graph::refresh_cache_at(&table_path, &graph_path, &effective_app)?;
-    let path = match screen_graph.find_path(&start_id, &query) {
-        Ok(p) => p,
-        Err(e) => {
-            let names: Vec<String> = screen_graph
-                .states
-                .values()
-                .filter(|s| !s.name.is_empty())
-                .map(|s| s.name.clone())
-                .collect();
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "error": e,
-                    "from": start_id,
-                    "query": query,
-                    "knownNamedStates": names,
-                    "graphPath": graph_path.display().to_string(),
-                })
-            );
-            return Err(e);
-        }
-    };
-    let path_json: Vec<Value> = path
-        .iter()
-        .map(|e| {
-            let from_name = screen_graph
-                .states
-                .get(&e.from)
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
-            let to_name = screen_graph
-                .states
-                .get(&e.to)
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
-            json!({
-                "from": e.from,
-                "fromName": from_name,
-                "to": e.to,
-                "toName": to_name,
-                "nextAction": e.action,
-                "count": e.count,
-            })
-        })
-        .collect();
-    if dry_run {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "dryRun": true,
-                "app": effective_app,
-                "from": start_id,
-                "query": query,
-                "path": path_json,
-                "graphPath": graph_path.display().to_string(),
-            })
-        );
-        return Ok(());
-    }
-    let mut backend = plan::LiveBackend::new(&url, &token, false);
-    let mut executed: Vec<Value> = Vec::new();
-    let mut failed: Option<String> = None;
-    for edge in &path {
-        match backend.act(&[edge.action.clone()], false, false, false) {
-            Ok(batch) if batch.ok && batch.outcomes.iter().all(outcome_ok) => {
-                executed.push(json!({
-                    "from": edge.from,
-                    "to": edge.to,
-                    "action": edge.action,
-                    "ok": true,
-                }));
-            }
-            Ok(batch) => {
-                failed = Some(batch_error(&batch));
-                executed.push(json!({
-                    "from": edge.from,
-                    "to": edge.to,
-                    "action": edge.action,
-                    "ok": false,
-                    "error": failed,
-                }));
-                break;
-            }
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
-        }
-    }
-    let ok = failed.is_none();
-    println!(
-        "{}",
-        json!({
-            "ok": ok,
-            "app": effective_app,
-            "from": start_id,
-            "query": query,
-            "path": path_json,
-            "executed": executed,
-            "error": failed,
-            "graphPath": graph_path.display().to_string(),
-        })
-    );
-    if !ok {
-        return Err(failed.unwrap_or_else(|| "goto failed".to_string()));
-    }
-    Ok(())
-}
-
-pub fn cmd_graph(args: &[String]) -> Result<(), String> {
-    let mut app = String::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--app" => {
-                i += 1;
-                app = args
-                    .get(i)
-                    .ok_or_else(|| "--app requires a package".to_string())?
-                    .clone();
-            }
-            "-h" | "--help" => {
-                println!("Usage: octodroid graph [--app <pkg>]");
-                return Ok(());
-            }
-            other if other.starts_with("--app=") => app = other[6..].to_string(),
-            other => return Err(format!("Unknown graph flag: {other}")),
-        }
-        i += 1;
-    }
-    let path = graph::cache_path();
-    let cache = graph::GraphCache::load(&path)?;
-    if app.is_empty() {
-        let apps: Vec<Value> = cache
-            .apps
-            .values()
-            .map(|g| {
-                json!({
-                    "app": g.app,
-                    "stateCount": g.state_count(),
-                    "edgeCount": g.edge_count(),
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            json!({"ok": true, "cachePath": path.display().to_string(), "apps": apps})
-        );
-    } else {
-        let graph = cache
-            .apps
-            .get(&app)
-            .cloned()
-            .or_else(|| {
-                StateTable::load(&crate::learn::table_path())
-                    .ok()
-                    .map(|t| graph::build_from_table(&t, &app))
-            })
-            .ok_or_else(|| format!("No screen graph cached for '{app}'"))?;
-        let mut out = graph.summary();
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("ok".to_string(), json!(true));
-            obj.insert("cachePath".to_string(), json!(path.display().to_string()));
-        }
-        println!("{out}");
-    }
     Ok(())
 }
 
