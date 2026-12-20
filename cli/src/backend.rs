@@ -1,4 +1,4 @@
-use crate::http::{http_request, http_request_raw};
+use crate::http::http_request;
 use crate::ui::{self, ScreenState};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -119,9 +119,6 @@ pub trait AgentBackend {
             "diffText": last_diff,
         }))
     }
-    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
-        Err("screenshots are not supported by this backend".to_string())
-    }
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -231,17 +228,5 @@ impl AgentBackend for LiveBackend {
             "failedIndex": failed_index,
             "diffText": truncate(diff, 600),
         }))
-    }
-
-    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
-        let (status, _w, _h, bytes) =
-            http_request_raw(&self.url, &self.token, "GET", "/screenshot?grid=1", None)?;
-        if status >= 400 {
-            return Err(format!(
-                "Screenshot failed (HTTP {status}): {}",
-                truncate(&String::from_utf8_lossy(&bytes), 200)
-            ));
-        }
-        Ok(bytes)
     }
 }

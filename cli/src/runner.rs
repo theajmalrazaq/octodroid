@@ -1,7 +1,7 @@
 use crate::backend::{AgentBackend, LiveBackend};
 use crate::codemode;
 use crate::http::resolve_connection_for;
-use crate::ui::{self, ScreenState};
+use crate::ui::ScreenState;
 use serde_json::json;
 use std::io::Read;
 
@@ -183,6 +183,7 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
         "failedStatement": outcome.failed_statement,
         "logs": outcome.logs,
         "actions": outcome.actions.len(),
+        "observations": outcome.observations,
         "screen": screen,
     });
     println!("{}", serde_json::to_string(&payload).map_err(|e| e.to_string())?);
@@ -190,12 +191,4 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
         return Err(outcome.error.unwrap_or_else(|| "octodroid do failed".to_string()));
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub fn format_screen_for_agent(state: &ScreenState) -> String {
-    if state.nodes.is_empty() {
-        return ui::format_ui_state(state);
-    }
-    format_compact_screen(state)
 }
