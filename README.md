@@ -21,19 +21,9 @@ Octodroid gives any AI agent (**Claude Code**, **Codex**, **Antigravity**, **Cur
 4. **Compact screen response** — returns `{ok, error, failedStatement, logs, actions, screen}` in the same call (no separate `dump` required).
 5. **Hand off** — `ask_human(reason)` pauses for manual steps; risky actions wait for on-phone confirmation.
 
-## Skills & open-source datasets
+## Agent Skill
 
-Octodroid uses the portable `SKILL.md` progressive-disclosure pattern — skills provide lightweight context for the LLM to reason with, **never** deterministic replay scripts or hardcoded per-app flows. Our minimal always-loaded skill lives at [skills/octodroid/SKILL.md](skills/octodroid/SKILL.md).
-
-Open-source projects and datasets that inform Octodroid's skill format and mobile-agent evaluation:
-
-- **[droidrun/skills](https://github.com/droidrun/skills)** — portable `SKILL.md` format for AI agents controlling Android/iOS devices.
-- **[AndroidWorld](https://github.com/google-research/android_world)** (Google Research) — 116 parameterized tasks across 20 real Android apps with state-based verification.
-- **[DroidTask / AutoDroid](https://github.com/MobileLLM/AutoDroid)** — 158 tasks across 13 popular apps with UI hierarchies and action sequences.
-- **AndroidControl** — long-horizon Android trajectories with accessibility trees.
-- **[Android in the Wild (AITW)](https://huggingface.co/datasets/leosltl/Android-in-the-Wild)** (Hugging Face) — ~715k human-demonstrated episodes across ~30k unique instructions (Android 10–13).
-
-Architecture guided by mobile/GUI agent research: **AutoDroid-V2** and **CodeAct** (short code-as-action over chatty atomic tool calls), **Step-GUI / GUI-MCP** and **CoAct-1** (single high-leverage boundary over fragmented MCP tools), **BlinkAgent** (compact accessibility-tree observations to avoid prefill bloat), **MobileExplorer** (local runtime resolution with fast failure hints), and **V-Droid** (minimizing round-trips beats token streaming).
+Octodroid ships one tiny, universal [SKILL.md](skills/octodroid/SKILL.md) (~45 lines covering search, lists, forms, dialogs, and sparse/canvas UI patterns) so any AI agent can drive any Android app with zero per-app files and zero context bloat.
 
 ## Commands
 

@@ -1,22 +1,30 @@
 ---
 name: octodroid
-description: Control an Android phone via the single `octodroid do` CLI command. Use for any Android UI interaction, app launch, navigation, or screen read. Zero LLM keys, zero MCP tool bloat.
+description: Control any Android app via the single `octodroid do` CLI command. Zero LLM keys, zero MCP tool bloat, zero per-app skills.
 ---
 
 # Octodroid
 
-Use `octodroid do "<code>"` as the primary command. It runs 1–5 complete steps on the phone via OctoScript and returns `{ok, error, failedStatement, logs, actions, screen}` in **one** call (compact screen/diff included).
+Use `octodroid do "<code>"` to run 1–5 complete steps on the phone via OctoScript and get `{ok, error, failedStatement, logs, actions, screen}` in **one** call (compact screen/diff included).
 
 - Skip `dump` when the target label is obvious: `click("Display")`, `fill("Search", "wifi")`, and `scroll_to("About")` resolve at runtime on the device.
-- Only call `octodroid dump` when you truly need to inspect an unknown screen, and `octodroid screenshot` only for canvas/image-only UIs.
-- Use `octodroid do --batch "..."` to send consecutive taps/fills in one `/act` request.
+- Only call `octodroid dump` on an unknown screen, and `octodroid ui --tier2` / `octodroid screenshot --grid` when the accessibility tree is sparse (games, canvas, heavy WebViews).
+- Use `octodroid do --batch "..."` to group consecutive taps/fills into one `/act` request.
+
+## Universal UI patterns (works on any app)
+
+- **Search beats scrolling:** look for a Search icon/field before scrolling long lists.
+- **Lists:** use `scroll_to("Target", "down")`; on `scroll_failed reason=end_of_list|no_change`, read `visible=[...]` and try the opposite direction, search, or a different tab.
+- **Forms:** fill visible fields, check the returned `screen` for `Save`/`Done`/`OK`, and use `press("hide_keyboard")` if the button is covered.
+- **Dialogs & popups:** dismiss benign banners (`Not now`, `Stay on web`); call `ask_human(reason)` for login, CAPTCHA, 2FA, permissions, payments, sends, or deletes.
+- **Unknown screens:** check `octodroid apps` to find package/app names, and `press("back")` to recover from dead ends.
 
 ## Examples
 
 ```bash
 octodroid do 'launch("Settings"); click("Display");'
 octodroid do 'fill("Search", "wifi"); press("enter");'
-octodroid do 'for (const t of ["Display", "Brightness"]) { const id = find(t); if (id) { click(id); break; } }'
+octodroid do 'for (const t of ["Save", "Done", "OK"]) { const id = find(t); if (id) { click(id); break; } }'
 octodroid do 'let tries = 0; while (tries < 3) { tries++; if (find("OK")) { click("OK"); break; } wait(300); }'
 octodroid do 'scroll_to("About", "down"); log(`opened screen`);'
 ```
