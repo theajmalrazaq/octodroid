@@ -1044,12 +1044,38 @@ impl State {
         let exp_store =
             crate::core::experience::ExperienceStore::load_from(&crate::core::experience::store_path());
         let exp_hints = exp_store.format_hints_for_prompt(pkg_hint, &goal, 5);
+        let mut installed_apps_lines: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| !a.is_system || !a.label.is_empty())
+            .take(60)
+            .map(|a| {
+                if a.label.is_empty() {
+                    format!("- {}", a.package)
+                } else {
+                    format!("- {} ({})", a.label, a.package)
+                }
+            })
+            .collect();
+        if installed_apps_lines.is_empty() {
+            if let Ok(labels) = adb::fetch_bridge_app_labels(&device.url, &device.token) {
+                let mut pairs: Vec<(String, String)> = labels.into_iter().collect();
+                pairs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                installed_apps_lines = pairs
+                    .into_iter()
+                    .take(60)
+                    .map(|(pkg, name)| format!("- {name} ({pkg})"))
+                    .collect();
+            }
+        }
+        let installed_apps_block = installed_apps_lines.join("\n");
         let system_prompt = skills::system_prompt_for_task(
             &enabled,
             &self.config.custom_instructions,
             &goal,
             pkg_hint,
             &exp_hints,
+            &installed_apps_block,
         );
         let mut options = RunOptions::default();
         options.system_prompt = system_prompt;

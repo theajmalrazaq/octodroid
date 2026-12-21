@@ -248,13 +248,15 @@ pub fn retrieve_domain_skills(
 /// 2. Enabled core skills (always)
 /// 3. Compact skill index of optional domain skills (always, minimal tokens)
 /// 4. Full body of only the matching on-demand domain skills (max 3)
-/// 5. User instructions + optional privacy-safe experience hints
+/// 5. Installed app list (exact package names so open_app launches directly)
+/// 6. User instructions + optional privacy-safe experience hints
 pub fn system_prompt_for_task(
     enabled: &[String],
     custom_instructions: &str,
     goal: &str,
     package_hint: &str,
     experience_hints: &str,
+    installed_apps_block: &str,
 ) -> String {
     let mut out = String::new();
     out.push_str(
@@ -308,6 +310,12 @@ complete(true, \"concise result\") when done or complete(false, \"reason\") if b
         }
     }
 
+    if !installed_apps_block.trim().is_empty() {
+        out.push_str("\n## Installed apps (use exact package name with open_app)\n");
+        out.push_str(installed_apps_block.trim());
+        out.push('\n');
+    }
+
     if !experience_hints.trim().is_empty() {
         out.push_str(experience_hints);
     }
@@ -322,7 +330,7 @@ complete(true, \"concise result\") when done or complete(false, \"reason\") if b
 }
 
 pub fn system_prompt(enabled: &[String], custom_instructions: &str) -> String {
-    system_prompt_for_task(enabled, custom_instructions, "", "", "")
+    system_prompt_for_task(enabled, custom_instructions, "", "", "", "")
 }
 
 #[cfg(test)]
@@ -361,10 +369,13 @@ mod tests {
             "Send a WhatsApp message to John",
             "com.whatsapp",
             "",
+            "- WhatsApp (com.whatsapp)\n- Contacts (com.google.android.contacts)",
         );
         // Selected domain skill body + real mined episode prior are included
         assert!(prompt.contains("Distinguish the unsent composer input"));
         assert!(prompt.contains("Episode priors (messaging"));
+        // Installed apps block is included for fast direct launch
+        assert!(prompt.contains("WhatsApp (com.whatsapp)"));
         // Unrelated domain skill bodies and priors are NOT included
         assert!(!prompt.contains("Check storage/media permission prompts"));
         assert!(!prompt.contains("Episode priors (search-discovery"));

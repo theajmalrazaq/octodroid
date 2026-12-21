@@ -39,8 +39,9 @@ fn setup(s: &mut State, waker: Waker) {
     if headless_invocation() {
         return;
     }
-    // Kick off an initial health probe and continuous live phone preview for the active device.
+    // Kick off an initial health probe, app list fetch, and continuous live phone preview.
     s.test_active_health();
+    s.refresh_apps();
     s.ensure_live_preview();
 }
 
