@@ -1,6 +1,7 @@
 //! Platform-agnostic core for the Octodroid desktop agent.
 
 pub mod actions;
+pub mod adb;
 pub mod backend;
 pub mod codemode;
 pub mod config;

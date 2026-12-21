@@ -1,6 +1,7 @@
 //! Desktop window layout: sidebar navigation, page content, and overlays.
 
 mod agent;
+mod apps;
 mod devices;
 mod settings;
 mod skills;
@@ -45,6 +46,7 @@ fn nav_glyph(page: Page) -> &'static rune::Icon {
     match page {
         Page::Agent => &oc::PROMPT,
         Page::Devices => &oc::SERVER,
+        Page::Apps => &oc::DOT_GRID,
         Page::Skills => &oc::EXTENSIONS,
         Page::Settings => &oc::SETTINGS_GEAR,
     }
@@ -69,7 +71,12 @@ fn sidebar(s: &State, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(if selected { c.layer_03 } else { Color::TRANSPARENT })
                 .hover(c.hover)
-                .on_press(move |s: &mut State| s.page = page)
+                .on_press(move |s: &mut State| {
+                    s.page = page;
+                    if matches!(page, Page::Apps) && !s.apps_loaded && !s.apps_busy {
+                        s.refresh_apps();
+                    }
+                })
                 .child(
                     icon(nav_glyph(page), 16.0)
                         .key("icon")
@@ -268,6 +275,7 @@ fn content(s: &State, k: &Kit) -> El {
     let page = match s.page {
         Page::Agent => agent::page(s, k),
         Page::Devices => devices::page(s, k),
+        Page::Apps => apps::page(s, k),
         Page::Skills => skills::page(s, k),
         Page::Settings => settings::page(s, k),
     };

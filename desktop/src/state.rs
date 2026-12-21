@@ -1,5 +1,6 @@
 //! Application state, background events, and runtime tasks for the desktop app.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use rune::{Pixels, TextEdit, Waker};
 use serde_json::Value;
 
+use crate::core::adb::{self, InstalledApp};
 use crate::core::backend::{
     check_health, fetch_pending_approval, fetch_snapshot, fetch_snapshot_tier2,
     send_approval_decision, LiveBackend, PendingApproval,
@@ -26,17 +28,25 @@ pub const ICON_PNG: &[u8] = include_bytes!("../assets/octodroid-icon.png");
 pub enum Page {
     Agent,
     Devices,
+    Apps,
     Skills,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Agent, Page::Devices, Page::Skills, Page::Settings];
+    pub const ALL: [Page; 5] = [
+        Page::Agent,
+        Page::Devices,
+        Page::Apps,
+        Page::Skills,
+        Page::Settings,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Agent => "Agent",
             Page::Devices => "Devices",
+            Page::Apps => "Apps",
             Page::Skills => "Skills",
             Page::Settings => "Settings",
         }
@@ -46,6 +56,7 @@ impl Page {
         match self {
             Page::Agent => "agent",
             Page::Devices => "devices",
+            Page::Apps => "apps",
             Page::Skills => "skills",
             Page::Settings => "settings",
         }
@@ -173,6 +184,23 @@ pub enum UiEvent {
         device: String,
         result: Result<Value, String>,
     },
+    AppsList {
+        result: Result<(String, Vec<InstalledApp>, HashMap<String, String>), String>,
+    },
+    AppIcon {
+        package: String,
+        png: Vec<u8>,
+    },
+    AppsInstall {
+        result: Result<String, String>,
+    },
+    AppsPickApk {
+        result: Result<Option<String>, String>,
+    },
+    AppsUninstall {
+        package: String,
+        result: Result<String, String>,
+    },
 }
 
 pub struct State {
@@ -238,6 +266,19 @@ pub struct State {
     pub settings_error: Option<String>,
     pub device_error: Option<String>,
     pub settings_saved: bool,
+
+    // Installed apps (via ADB)
+    pub apps: Vec<InstalledApp>,
+    pub apps_device: Option<String>,
+    pub apps_busy: bool,
+    pub apps_loaded: bool,
+    pub apps_action_busy: Option<String>,
+    pub apps_error: Option<String>,
+    pub apps_show_system: bool,
+    pub apps_search: TextEdit,
+    pub apk_path_edit: TextEdit,
+    pub apps_picking_apk: bool,
+    pub app_icons: HashMap<String, Pixels>,
 
     // Toast
     pub toast: Option<ToastData>,
@@ -342,6 +383,17 @@ impl State {
             settings_error: None,
             device_error: None,
             settings_saved: false,
+            apps: Vec::new(),
+            apps_device: None,
+            apps_busy: false,
+            apps_loaded: false,
+            apps_action_busy: None,
+            apps_error: None,
+            apps_show_system: false,
+            apps_search: TextEdit::default(),
+            apk_path_edit: TextEdit::default(),
+            apps_picking_apk: false,
+            app_icons: HashMap::new(),
             toast: None,
             toast_until: None,
             queue: Arc::new(Mutex::new(Vec::new())),
@@ -627,6 +679,121 @@ impl State {
         if let Some(name) = self.active_device_name() {
             self.test_device(&name);
         }
+    }
+
+    // ---------------------------------------------------------------- apps (ADB)
+
+    pub fn active_adb_serial(&self) -> Option<String> {
+        self.active_device_profile()
+            .and_then(|(_, p)| p.adb_serial)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn refresh_apps(&mut self) {
+        if self.apps_busy {
+            return;
+        }
+        self.apps_busy = true;
+        self.apps_error = None;
+        let serial = self.active_adb_serial();
+        let include_system = self.apps_show_system;
+        let bridge = self.resolve_active().ok();
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("adb-list-apps", move || {
+            let result = adb::list_installed_apps(serial.as_deref(), include_system).map(
+                |(ser, apps)| {
+                    let labels = bridge
+                        .as_ref()
+                        .and_then(|d| adb::fetch_bridge_app_labels(&d.url, &d.token).ok())
+                        .unwrap_or_default();
+                    (ser, apps, labels)
+                },
+            );
+            Self::enqueue(&queue, &waker, UiEvent::AppsList { result });
+        });
+    }
+
+    pub fn fetch_missing_app_icons(&self) {
+        let Ok(device) = self.resolve_active() else {
+            return;
+        };
+        let missing: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| !self.app_icons.contains_key(&a.package))
+            .map(|a| a.package.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("bridge-app-icons", move || {
+            for pkg in missing {
+                if let Ok(png) = adb::fetch_bridge_app_icon_png(&device.url, &device.token, &pkg) {
+                    Self::enqueue(
+                        &queue,
+                        &waker,
+                        UiEvent::AppIcon { package: pkg, png },
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn toggle_apps_show_system(&mut self) {
+        self.apps_show_system = !self.apps_show_system;
+        self.refresh_apps();
+    }
+
+    pub fn pick_apk(&mut self) {
+        if self.apps_picking_apk || self.apps_action_busy.is_some() {
+            return;
+        }
+        self.apps_picking_apk = true;
+        self.apps_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("pick-apk-file", move || {
+            let result = adb::pick_apk_file();
+            Self::enqueue(&queue, &waker, UiEvent::AppsPickApk { result });
+        });
+    }
+
+    pub fn install_apk(&mut self) {
+        if self.apps_action_busy.is_some() {
+            return;
+        }
+        let path = self.apk_path_edit.text.trim().to_string();
+        if path.is_empty() {
+            self.apps_error = Some("Enter a path to a local .apk file first.".into());
+            return;
+        }
+        self.apps_action_busy = Some("install".to_string());
+        self.apps_error = None;
+        let serial = self.active_adb_serial();
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("adb-install-apk", move || {
+            let result = adb::install_apk(serial.as_deref(), &path);
+            Self::enqueue(&queue, &waker, UiEvent::AppsInstall { result });
+        });
+    }
+
+    pub fn uninstall_app(&mut self, package: String) {
+        if self.apps_action_busy.is_some() {
+            return;
+        }
+        self.apps_action_busy = Some(package.clone());
+        self.apps_error = None;
+        let serial = self.active_adb_serial();
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("adb-uninstall-app", move || {
+            let result = adb::uninstall_app(serial.as_deref(), &package);
+            Self::enqueue(&queue, &waker, UiEvent::AppsUninstall { package, result });
+        });
     }
 
     // ---------------------------------------------------------------- preview
@@ -1098,6 +1265,76 @@ impl State {
                     }
                     Err(message) => {
                         self.health = Some(HealthState::Err { device, message });
+                    }
+                }
+            }
+            UiEvent::AppsList { result } => {
+                self.apps_busy = false;
+                self.apps_loaded = true;
+                match result {
+                    Ok((serial, mut apps, labels)) => {
+                        for app in &mut apps {
+                            if let Some(name) = labels.get(&app.package) {
+                                app.label = name.clone();
+                            }
+                        }
+                        apps.sort_by(|a, b| {
+                            let ka = if a.label.is_empty() { &a.package } else { &a.label };
+                            let kb = if b.label.is_empty() { &b.package } else { &b.label };
+                            ka.to_lowercase().cmp(&kb.to_lowercase())
+                        });
+                        self.apps_device = Some(serial);
+                        self.apps = apps;
+                        self.apps_error = None;
+                        self.fetch_missing_app_icons();
+                    }
+                    Err(err) => {
+                        self.apps_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::AppIcon { package, png } => {
+                if let Some((w, h, rgba)) = rune::image::png_rgba_bytes(&png) {
+                    self.app_icons.insert(package, Pixels::from_rgba(w, h, rgba));
+                }
+            }
+            UiEvent::AppsPickApk { result } => {
+                self.apps_picking_apk = false;
+                match result {
+                    Ok(Some(path)) => {
+                        self.apk_path_edit.replace_text(path);
+                        self.apps_error = None;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.apps_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::AppsInstall { result } => {
+                self.apps_action_busy = None;
+                match result {
+                    Ok(msg) => {
+                        self.apk_path_edit.replace_text("");
+                        self.apps_error = None;
+                        self.toast("APK installed", msg);
+                        self.refresh_apps();
+                    }
+                    Err(err) => {
+                        self.apps_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::AppsUninstall { package, result } => {
+                self.apps_action_busy = None;
+                match result {
+                    Ok(msg) => {
+                        self.apps.retain(|a| a.package != package);
+                        self.apps_error = None;
+                        self.toast("App uninstalled", msg);
+                    }
+                    Err(err) => {
+                        self.apps_error = Some(err);
                     }
                 }
             }
