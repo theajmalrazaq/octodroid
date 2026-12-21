@@ -3,6 +3,7 @@
 use std::env;
 use std::io::Read;
 use std::process;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub type RawHttpResult = Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String>;
@@ -56,6 +57,13 @@ pub fn build_agent() -> ureq::Agent {
         builder = builder.timeout_read(Duration::from_secs(secs));
     }
     builder.build()
+}
+
+/// Process-global reusable HTTP agent for keep-alive connection pooling across
+/// observations, actions, screenshots, approvals, and health checks.
+pub fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(build_agent)
 }
 
 pub fn http_request_raw_with_agent(
@@ -122,8 +130,7 @@ pub fn http_request_raw(
     path: &str,
     body: Option<&str>,
 ) -> RawHttpResult {
-    let agent = build_agent();
-    http_request_raw_with_agent(&agent, base_url, token, method, path, body)
+    http_request_raw_with_agent(shared_agent(), base_url, token, method, path, body)
 }
 
 pub fn http_request(
@@ -164,5 +171,12 @@ mod tests {
     fn normalizes_base_urls() {
         assert_eq!(normalize_base_url("192.168.1.5:18999/"), "http://192.168.1.5:18999");
         assert_eq!(normalize_base_url(" https://x.test/ "), "https://x.test");
+    }
+
+    #[test]
+    fn shared_agent_reuses_same_instance() {
+        let a = shared_agent() as *const ureq::Agent;
+        let b = shared_agent() as *const ureq::Agent;
+        assert_eq!(a, b);
     }
 }

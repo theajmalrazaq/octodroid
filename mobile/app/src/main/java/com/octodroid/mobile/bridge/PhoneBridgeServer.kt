@@ -149,6 +149,8 @@ data class BridgeActResponse(
     val outcomes: List<ActionOutcome>,
     val diffText: String,
     val failedIndex: Int? = null,
+    val stateVersion: Long = 0L,
+    val finalState: BridgeNodesResponse? = null,
 )
 
 @Serializable
@@ -1033,10 +1035,32 @@ class PhoneBridgeServer(
                     val lastDiff = outcomes.lastOrNull()?.diffText.orEmpty()
                     val compactOutcomes = if (req.verbose) outcomes else outcomes.map { it.copy(diffText = "") }
                     svc.finishWorkingOverlayStep()
+                    val stateVersion = svc.currentStateVersion()
+                    val finalSnap = svc.lastActionSnapshot()?.let { snap ->
+                        BridgeNodesResponse(
+                            ok = true,
+                            packageName = snap.packageName,
+                            screenWidth = snap.screenWidth,
+                            screenHeight = snap.screenHeight,
+                            nodes = snap.nodes,
+                            truncatedCount = snap.truncatedCount,
+                            tier = 1,
+                        )
+                    }
                     writeJson(
                         output,
                         200,
-                        json.encodeToString(BridgeActResponse(allOk, compactOutcomes, lastDiff, failedIndex)),
+                        json.encodeToString(
+                            BridgeActResponse(
+                                ok = allOk,
+                                outcomes = compactOutcomes,
+                                diffText = lastDiff,
+                                failedIndex = failedIndex,
+                                stateVersion = stateVersion,
+                                finalState = finalSnap,
+                            ),
+                        ),
+                        extraHeaders = mapOf("X-Octodroid-State-Version" to stateVersion.toString()),
                         keepAlive = keepAlive,
                     )
                 }

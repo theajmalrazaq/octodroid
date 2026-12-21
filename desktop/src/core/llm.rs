@@ -1441,16 +1441,30 @@ pub fn run_agent(
             on_event(AgentEvent::Phase {
                 phase: "Observing result".to_string(),
             });
-            let after_result = backend.observe().map(|after| {
-                if options.vision && screen_needs_vision(&after) {
-                    if let Ok(shot) = backend.screenshot() {
-                        pending_shot = Some(shot);
+            // Reuse the structured screen state already returned by /act when available,
+            // falling back to a fresh observe() only when /act did not provide one.
+            let after_result = match backend.take_last_state() {
+                Some(after) => {
+                    if options.vision && screen_needs_vision(&after) {
+                        if let Ok(shot) = backend.screenshot() {
+                            pending_shot = Some(shot);
+                        }
+                    } else {
+                        pending_shot = None;
                     }
-                } else {
-                    pending_shot = None;
+                    Ok(after)
                 }
-                after
-            });
+                None => backend.observe().map(|after| {
+                    if options.vision && screen_needs_vision(&after) {
+                        if let Ok(shot) = backend.screenshot() {
+                            pending_shot = Some(shot);
+                        }
+                    } else {
+                        pending_shot = None;
+                    }
+                    after
+                }),
+            };
             let screen_text = match after_result {
                 Ok(after) => {
                     let diff = format_diff(&state, &after);

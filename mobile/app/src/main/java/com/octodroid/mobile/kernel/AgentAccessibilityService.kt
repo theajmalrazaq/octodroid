@@ -66,6 +66,8 @@ interface ScreenController {
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
     fun getAppIconPng(packageName: String, sizePx: Int = 64): ByteArray? = null
+    fun currentStateVersion(): Long = 0L
+    fun lastActionSnapshot(): ScreenSnapshot? = null
     suspend fun dumpSnapshotWithTier2(forceTier2: Boolean = false): Pair<ScreenSnapshot, Int> =
         dumpSnapshot(interactiveOnly = false, viewportOnly = true) to 1
     suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false, som: Boolean = false): Triple<ByteArray, Int, Int>? = null
@@ -426,6 +428,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }
     }
 
+    @Volatile private var cachedActionSnapshot: ScreenSnapshot? = null
+
+    override fun currentStateVersion(): Long = settler.currentSeq()
+
+    override fun lastActionSnapshot(): ScreenSnapshot? = cachedActionSnapshot
+
     override suspend fun execute(
         type: String,
         selector: String,
@@ -445,6 +453,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         durationMs: Long,
     ): ActionOutcome {
         val totalStart = System.currentTimeMillis()
+        val actionBaselineSeq = settler.currentSeq()
+        cachedActionSnapshot = null
         var resolveMs = 0L
         var dispatchMs = 0L
         var matchedId: Int? = null
@@ -960,9 +970,16 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "hitl", "wait_human", "capture", "scroll_to", "launch", "open_url",
         )
         var settledBy = if (lowerType in setOf("launch", "open_url")) "window_sync" else "skipped"
+        val settleProfile = EventDrivenSettler.profileFor(lowerType)
+        val effectiveQuietMs = minOf(quietWindowMs, settleProfile.quietWindowMs).coerceAtLeast(40L)
+        val effectiveMaxWaitMs = minOf(settleMs, settleProfile.maxWaitMs).coerceAtLeast(effectiveQuietMs)
         val settleElapsed = if (ok && !skipSettle) {
             measureTimeMillis {
-                settledBy = settler.awaitSettle(quietWindowMs = quietWindowMs, maxWaitMs = settleMs)
+                settledBy = settler.awaitSettle(
+                    quietWindowMs = effectiveQuietMs,
+                    maxWaitMs = effectiveMaxWaitMs,
+                    baselineSeq = actionBaselineSeq,
+                )
             }
         } else 0L
 
@@ -975,6 +992,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     diffEngine.reset()
                 }
                 val after = dumpSnapshot(interactiveOnly = true, viewportOnly = true)
+                cachedActionSnapshot = after
                 diffText = diffEngine.formatObservation(after)
                 if (ok && expect.isNotBlank() && !diffText.contains(expect, ignoreCase = true)) {
                     val fullText = after.nodes.joinToString(" ") { "${it.label} ${it.desc}" }

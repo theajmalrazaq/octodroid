@@ -219,6 +219,11 @@ pub trait AgentBackend {
     fn take_timing(&mut self) -> BackendTiming {
         BackendTiming::default()
     }
+    /// Return a structured screen state already produced by the preceding `act` / `act_batch`
+    /// call so the agent loop avoids a redundant post-action observation round-trip.
+    fn take_last_state(&mut self) -> Option<ScreenState> {
+        None
+    }
 }
 
 pub struct LiveBackend {
@@ -226,6 +231,7 @@ pub struct LiveBackend {
     pub token: String,
     empty_observations: u32,
     pending_timing: BackendTiming,
+    last_act_state: Option<ScreenState>,
 }
 
 impl LiveBackend {
@@ -235,6 +241,7 @@ impl LiveBackend {
             token,
             empty_observations: 0,
             pending_timing: BackendTiming::default(),
+            last_act_state: None,
         }
     }
 
@@ -364,7 +371,15 @@ impl AgentBackend for LiveBackend {
     }
 
     fn act_batch(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
+        self.last_act_state = None;
         let value = self.post_act(actions, fast_batch)?;
+        if let Some(final_state) = value.get("finalState").filter(|v| v.is_object()) {
+            if let Ok(raw_state) = serde_json::to_string(final_state) {
+                if let Ok(parsed) = ui::parse_nodes_response(&raw_state) {
+                    self.last_act_state = Some(parsed);
+                }
+            }
+        }
         let mut outcomes = Vec::new();
         if let Some(raw) = value.get("outcomes").and_then(Value::as_array) {
             for outcome in raw {
@@ -401,6 +416,10 @@ impl AgentBackend for LiveBackend {
 
     fn take_timing(&mut self) -> BackendTiming {
         std::mem::take(&mut self.pending_timing)
+    }
+
+    fn take_last_state(&mut self) -> Option<ScreenState> {
+        self.last_act_state.take()
     }
 }
 
