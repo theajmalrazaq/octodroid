@@ -1514,6 +1514,7 @@ impl State {
                     "cancelled" => self.status = RunStatus::Cancelled,
                     _ => self.status = RunStatus::Failed,
                 }
+                let _ = crate::core::timing::save_run_json(&self.run_goal, &summary);
                 self.last_summary = Some(summary);
                 self.run_started = None;
                 self.refresh_preview();

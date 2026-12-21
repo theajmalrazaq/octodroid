@@ -173,9 +173,127 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+/// Directory storing per-run JSON timing logs (`~/.config/octodroid/runs/`).
+pub fn runs_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+            std::path::PathBuf::from(home).join(".config")
+        });
+    base.join("octodroid").join("runs")
+}
+
+fn slugify_goal(goal: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in goal.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "run".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Persist a finished run summary (with per-step timing) to `~/.config/octodroid/runs/`.
+pub fn save_run_json<T: Serialize>(goal: &str, value: &T) -> Result<std::path::PathBuf, String> {
+    let dir = runs_dir();
+    save_run_json_to(&dir, goal, value)
+}
+
+pub fn save_run_json_to<T: Serialize>(
+    dir: &std::path::Path,
+    goal: &str,
+    value: &T,
+) -> Result<std::path::PathBuf, String> {
+    use std::fs;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fs::create_dir_all(dir).map_err(|e| format!("create runs dir: {e}"))?;
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("{ts_ms}-{}.json", slugify_goal(goal)));
+    let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize run log: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("open run log: {e}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("write run log: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, json).map_err(|e| format!("write run log: {e}"))?;
+    }
+
+    // Keep only the latest 50 run logs.
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        if files.len() > 50 {
+            files.sort();
+            let remove_count = files.len() - 50;
+            for old in files.into_iter().take(remove_count) {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
+
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_run_json_with_slug_and_timing() {
+        let dir = std::env::temp_dir().join(format!(
+            "octodroid-timing-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut timing = TaskTiming::default();
+        timing.push(StepTiming {
+            step: 1,
+            llm_ms: 1200,
+            ttft_ms: 300,
+            total_ms: 1500,
+            ..Default::default()
+        });
+        let path = save_run_json_to(&dir, "Save contact Alice!", &timing).unwrap();
+        assert!(path.is_file());
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.ends_with("-save-contact-alice.json"), "got {name}");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"llmMs\": 1200"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn summary_tracks_tokens_per_second_and_ttft() {

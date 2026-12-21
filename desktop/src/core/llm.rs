@@ -1017,6 +1017,37 @@ fn build_goal_message(task: &str, context: Option<&str>) -> Value {
     json!({ "role": "user", "content": content })
 }
 
+/// Return true only when the accessibility tree is empty/sparse or contains a canvas-like view
+/// where a screenshot actually adds information beyond the AX hierarchy.
+fn screen_needs_vision(state: &ScreenState) -> bool {
+    if state.nodes.is_empty() {
+        return true;
+    }
+    let meaningful = state
+        .nodes
+        .iter()
+        .filter(|n| {
+            let has_label = !n.label.trim().is_empty() || !n.desc.trim().is_empty();
+            has_label || n.clickable || n.editable
+        })
+        .count();
+    if meaningful < 4 {
+        return true;
+    }
+    let has_opaque_surface = state.nodes.iter().any(|n| {
+        let cls = n.cls.to_lowercase();
+        cls.contains("surfaceview")
+            || cls.contains("glsurfaceview")
+            || cls.contains("textureview")
+            || cls.contains("flutterview")
+            || cls.contains("unityplayer")
+    });
+    if has_opaque_surface && meaningful < 12 {
+        return true;
+    }
+    false
+}
+
 fn observation_message(step: u32, text: &str, vision_image: Option<String>) -> Value {
     let label = format!("Step {step} UI state:\n{text}");
     match vision_image {
@@ -1068,7 +1099,8 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunSummary {
     pub status: String,
     pub success: Option<bool>,
@@ -1185,25 +1217,18 @@ pub fn run_agent(
 
         let (state, shot_bytes) = if let Some(cached) = pending_state.take() {
             (cached, pending_shot.take().unwrap_or_default())
-        } else if options.vision {
-            match backend.observe_snapshot(options.fast_ocr) {
-                Ok((state, bytes)) => (state, bytes),
-                Err(e) => {
-                    let msg = format!("Observation failed: {e}");
-                    final_error = Some(msg.clone());
-                    final_message = msg.clone();
-                    on_event(AgentEvent::Error { message: msg });
-                    break 'run;
-                }
-            }
         } else {
-            let observed = if options.fast_ocr {
-                backend.observe_ocr()
-            } else {
-                backend.observe()
-            };
-            match observed {
-                Ok(state) => (state, Vec::new()),
+            // AX-first: observe the accessibility tree without grabbing a screenshot,
+            // and only fetch an image when the tree is sparse/opaque and vision is enabled.
+            match backend.observe() {
+                Ok(state) => {
+                    let bytes = if options.vision && screen_needs_vision(&state) {
+                        backend.screenshot().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (state, bytes)
+                }
                 Err(e) => {
                     let msg = format!("Observation failed: {e}");
                     final_error = Some(msg.clone());
@@ -1228,7 +1253,8 @@ pub fn run_agent(
             });
         }
 
-        let vision_image = if options.vision && !shot_bytes.is_empty() {
+        let vision_image = if options.vision && screen_needs_vision(&state) && !shot_bytes.is_empty()
+        {
             let encoded = base64::engine::general_purpose::STANDARD.encode(&shot_bytes);
             Some(format!("data:image/jpeg;base64,{encoded}"))
         } else {
@@ -1415,17 +1441,16 @@ pub fn run_agent(
             on_event(AgentEvent::Phase {
                 phase: "Observing result".to_string(),
             });
-            let after_result = if options.vision {
-                match backend.observe_snapshot(options.fast_ocr) {
-                    Ok((after, shot)) => {
+            let after_result = backend.observe().map(|after| {
+                if options.vision && screen_needs_vision(&after) {
+                    if let Ok(shot) = backend.screenshot() {
                         pending_shot = Some(shot);
-                        Ok(after)
                     }
-                    Err(e) => Err(e),
+                } else {
+                    pending_shot = None;
                 }
-            } else {
-                backend.observe()
-            };
+                after
+            });
             let screen_text = match after_result {
                 Ok(after) => {
                     let diff = format_diff(&state, &after);
@@ -1786,6 +1811,57 @@ mod tests {
         assert_eq!(backend.batches[0][0]["type"], "click");
         assert_eq!(backend.batches[0][0]["selector"], "Battery");
         assert_eq!(backend.batches[0][1]["type"], "back");
+    }
+
+    #[test]
+    fn screen_needs_vision_only_for_sparse_or_opaque_screens() {
+        use crate::core::ui::{NodeBounds, UiNode};
+
+        let make_node = |id: u32, cls: &str, label: &str| UiNode {
+            id,
+            cls: cls.to_string(),
+            label: label.to_string(),
+            bounds: NodeBounds {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            },
+            clickable: true,
+            ..UiNode::default()
+        };
+
+        let rich = ScreenState {
+            package_name: "com.android.contacts".to_string(),
+            screen_width: 1080,
+            screen_height: 2400,
+            truncated_count: 0,
+            nodes: (1..=6)
+                .map(|i| make_node(i, "android.widget.TextView", &format!("Item {i}")))
+                .collect(),
+        };
+        assert!(!screen_needs_vision(&rich));
+
+        let empty = ScreenState {
+            package_name: "com.example.game".to_string(),
+            screen_width: 1080,
+            screen_height: 2400,
+            truncated_count: 0,
+            nodes: Vec::new(),
+        };
+        assert!(screen_needs_vision(&empty));
+
+        let canvas = ScreenState {
+            package_name: "com.example.canvas".to_string(),
+            screen_width: 1080,
+            screen_height: 2400,
+            truncated_count: 0,
+            nodes: vec![
+                make_node(1, "android.view.SurfaceView", ""),
+                make_node(2, "android.widget.Button", "Pause"),
+            ],
+        };
+        assert!(screen_needs_vision(&canvas));
     }
 
     #[test]
