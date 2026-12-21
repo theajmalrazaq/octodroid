@@ -52,8 +52,15 @@ data class BridgeAction(
     val yPct: Float = 0f,
     val direction: String = "down",
     val expect: String = "",
+    val expectGone: String = "",
+    val expectNotIn: String = "",
     val pattern: String = "",
     val ifVisible: String = "",
+    val ifAbsent: String = "",
+    val altSelectors: List<String> = emptyList(),
+    val onFailure: String = "abort",
+    val maxRetries: Int = 0,
+    val scrollFallback: Boolean = false,
     val settleMs: Long? = null,
     val quietWindowMs: Long? = null,
     val fast: Boolean = false,
@@ -68,6 +75,7 @@ data class BridgeActRequest(
     val verbose: Boolean = false,
     val settleMs: Long? = null,
     val quietWindowMs: Long? = null,
+    val deadlineMs: Long? = null,
 )
 
 internal const val DEFAULT_SETTLE_MS = 400L
@@ -440,7 +448,7 @@ class PhoneBridgeServer(
                     writeJson(
                         output,
                         200,
-                        """{"ok":true,"service":"octodroid-mobile","started":${st.started},"mode":"${st.mode.label}","paused":${paused != null},"needsHuman":${paused != null},"pausedReason":${if (safeReason != null) "\"$safeReason\"" else "null"}}""",
+                        """{"ok":true,"service":"octodroid-mobile","adaptiveBatch":1,"started":${st.started},"mode":"${st.mode.label}","paused":${paused != null},"needsHuman":${paused != null},"pausedReason":${if (safeReason != null) "\"$safeReason\"" else "null"}}""",
                         keepAlive = keepAlive,
                     )
                 }
@@ -916,8 +924,15 @@ class PhoneBridgeServer(
                     }
                     val outcomes = mutableListOf<ActionOutcome>()
                     runBlocking {
+                        var batchDeadlineMs = req.deadlineMs?.let {
+                            (System.nanoTime() / 1_000_000L) + it.coerceIn(500L, 60_000L)
+                        }
                         for ((idx, act) in req.actions.withIndex()) {
                             if (userCancelled) break
+                            if (batchDeadlineMs != null && (System.nanoTime() / 1_000_000L) >= batchDeadlineMs) {
+                                BridgeState.appendLog("batch deadline reached before step $idx")
+                                break
+                            }
                             val isLast = idx == req.actions.lastIndex
                             val isFast = act.fast || req.fastBatch
                             val fastSettle = act.fast || (req.fastBatch && !isLast)
@@ -965,6 +980,7 @@ class PhoneBridgeServer(
                             var confirmedRisk: String? = null
                             if (verdict.requiresConfirmation) {
                                 val prompt = security.safetyGate.promptFor(verdict)
+                                val approvalStartedMs = System.nanoTime() / 1_000_000L
                                 val approved = awaitDesktopApproval(
                                     prompt = prompt,
                                     category = verdict.category,
@@ -972,6 +988,10 @@ class PhoneBridgeServer(
                                     act = act,
                                     currentPackage = currentPkg,
                                 )
+                                // Pause the batch monotonic deadline while waiting for human approval.
+                                if (batchDeadlineMs != null) {
+                                    batchDeadlineMs += ((System.nanoTime() / 1_000_000L) - approvalStartedMs).coerceAtLeast(0L)
+                                }
                                 if (!approved) {
                                     val err = "Action rejected or approval timed out on desktop: ${verdict.reason}"
                                     val out = blockedOutcome(act.type, err)
@@ -991,7 +1011,8 @@ class PhoneBridgeServer(
                                 }
                                 confirmedRisk = verdict.category
                             }
-                            val out = svc.execute(
+                            val maxRetries = com.octodroid.mobile.kernel.BatchStepPolicy.allowedRetries(act.type, act.maxRetries)
+                            var out = svc.execute(
                                 type = act.type,
                                 selector = act.selector,
                                 text = act.text,
@@ -1003,14 +1024,72 @@ class PhoneBridgeServer(
                                 expect = act.expect,
                                 pattern = act.pattern,
                                 ifVisible = act.ifVisible,
-                                settleMs = act.settleMs ?: req.settleMs
-                                    ?: if (fastSettle) FAST_SETTLE_MS else DEFAULT_SETTLE_MS,
+                                settleMs = (act.settleMs ?: req.settleMs
+                                    ?: if (fastSettle) FAST_SETTLE_MS else DEFAULT_SETTLE_MS)
+                                    .let { base ->
+                                        if (batchDeadlineMs != null) {
+                                            minOf(base, (batchDeadlineMs - (System.nanoTime() / 1_000_000L)).coerceAtLeast(40L))
+                                        } else {
+                                            base
+                                        }
+                                    },
                                 quietWindowMs = act.quietWindowMs ?: req.quietWindowMs
                                     ?: if (fastSettle) FAST_QUIET_WINDOW_MS else DEFAULT_QUIET_WINDOW_MS,
-                                skipDiff = skipDiff,
+                                skipDiff = skipDiff && act.expectGone.isBlank() && act.expectNotIn.isBlank(),
                                 path = act.path,
                                 durationMs = act.durationMs ?: 0L,
                             )
+                            var attempt = 0
+                            while (!out.ok && attempt < maxRetries && !userCancelled) {
+                                if (batchDeadlineMs != null && (System.nanoTime() / 1_000_000L) >= batchDeadlineMs) break
+                                attempt++
+                                out = svc.execute(
+                                    type = act.type,
+                                    selector = act.selector,
+                                    text = act.text,
+                                    x = act.x,
+                                    y = act.y,
+                                    xPct = act.xPct,
+                                    yPct = act.yPct,
+                                    direction = act.direction,
+                                    expect = act.expect,
+                                    pattern = act.pattern,
+                                    ifVisible = act.ifVisible,
+                                    settleMs = (act.settleMs ?: req.settleMs ?: DEFAULT_SETTLE_MS),
+                                    quietWindowMs = act.quietWindowMs ?: req.quietWindowMs ?: DEFAULT_QUIET_WINDOW_MS,
+                                    skipDiff = skipDiff && act.expectGone.isBlank() && act.expectNotIn.isBlank(),
+                                    path = act.path,
+                                    durationMs = act.durationMs ?: 0L,
+                                )
+                            }
+                            if (out.ok && (act.expectGone.isNotBlank() || act.expectNotIn.isNotBlank())) {
+                                val afterSnap = svc.lastActionSnapshot()
+                                val check = if (afterSnap != null) {
+                                    com.octodroid.mobile.kernel.BatchStepPolicy.evaluatePostconditions(
+                                        expect = act.expect,
+                                        expectGone = act.expectGone,
+                                        expectNotIn = act.expectNotIn,
+                                        afterNodes = afterSnap.nodes,
+                                        diffText = out.diffText,
+                                    )
+                                } else {
+                                    com.octodroid.mobile.kernel.PostconditionCheck(
+                                        com.octodroid.mobile.kernel.PostconditionVerdict.UNCERTAIN,
+                                        "No post-action snapshot available to verify postcondition",
+                                    )
+                                }
+                                if (check.verdict != com.octodroid.mobile.kernel.PostconditionVerdict.VERIFIED) {
+                                    out = out.copy(
+                                        ok = false,
+                                        code = if (check.verdict == com.octodroid.mobile.kernel.PostconditionVerdict.UNCERTAIN) {
+                                            "postcondition_uncertain"
+                                        } else {
+                                            "postcondition_failed"
+                                        },
+                                        error = check.reason,
+                                    )
+                                }
+                            }
                             outcomes += out
                             security.audit.record(
                                 tokenRecord.id,
@@ -1027,7 +1106,7 @@ class PhoneBridgeServer(
                                 },
                             )
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
-                            if (!out.ok) break
+                            if (!out.ok && !act.onFailure.equals("skip", ignoreCase = true)) break
                         }
                     }
                     val failedIndex = outcomes.indexOfFirst { !it.ok }.takeIf { it >= 0 }

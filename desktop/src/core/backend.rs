@@ -63,11 +63,49 @@ fn compact_outcome(value: &Value) -> Value {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
-    json!({
-        "ok": ok,
-        "error": error,
-        "diffText": truncate(diff, 300),
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".to_string(), json!(ok));
+    obj.insert("error".to_string(), json!(error));
+    obj.insert("diffText".to_string(), json!(truncate(diff, 300)));
+    if let Some(status) = value
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "success")
+    {
+        obj.insert("status".to_string(), json!(status));
+    }
+    if let Some(code) = value
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "ok")
+    {
+        obj.insert("code".to_string(), json!(code));
+    }
+    if let Some(settled) = value
+        .get("settledBy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("settledBy".to_string(), json!(settled));
+    }
+    if let Some(used) = value
+        .get("usedSelector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("usedSelector".to_string(), json!(used));
+    }
+    if let Some(attempts) = value.get("attempts").and_then(Value::as_u64).filter(|n| *n > 1) {
+        obj.insert("attempts".to_string(), json!(attempts));
+    }
+    if let Some(auto) = value
+        .get("autoDismissed")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        obj.insert("autoDismissed".to_string(), Value::Array(auto.clone()));
+    }
+    Value::Object(obj)
 }
 
 fn field_u64(value: &Value, camel: &str, snake: &str) -> Option<u64> {
@@ -483,7 +521,7 @@ pub fn send_approval_decision(
     Ok(())
 }
 
-/// Check `/health` for a paired device and return the raw health payload.
+    /// Check `/health` for a paired device and return the raw health payload.
 pub fn check_health(url: &str, token: &str) -> Result<Value, String> {
     let (status, body) = http_request(url, token, "GET", "/health", None)?;
     if status >= 400 {
@@ -547,4 +585,49 @@ pub fn fetch_snapshot(
     som: bool,
 ) -> Result<(ScreenState, u64, Vec<u8>), String> {
     fetch_snapshot_tier2(url, token, grid, som, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_outcome_preserves_non_default_trace_fields() {
+        let raw = json!({
+            "ok": false,
+            "status": "uncertain",
+            "code": "postcondition_uncertain",
+            "error": "Container not visible",
+            "settledBy": "deadline_after:CONTENT_CHANGED",
+            "usedSelector": "Continue",
+            "attempts": 2,
+            "autoDismissed": ["Allow"],
+            "diffText": "some diff",
+        });
+        let compact = compact_outcome(&raw);
+        assert_eq!(compact["ok"], false);
+        assert_eq!(compact["status"], "uncertain");
+        assert_eq!(compact["code"], "postcondition_uncertain");
+        assert_eq!(compact["usedSelector"], "Continue");
+        assert_eq!(compact["attempts"], 2);
+        assert_eq!(compact["autoDismissed"][0], "Allow");
+    }
+
+    #[test]
+    fn compact_outcome_omits_default_success_metadata() {
+        let raw = json!({
+            "ok": true,
+            "status": "success",
+            "code": "ok",
+            "attempts": 1,
+            "autoDismissed": [],
+            "diffText": "",
+        });
+        let compact = compact_outcome(&raw);
+        assert_eq!(compact["ok"], true);
+        assert!(compact.get("status").is_none());
+        assert!(compact.get("code").is_none());
+        assert!(compact.get("attempts").is_none());
+        assert!(compact.get("autoDismissed").is_none());
+    }
 }

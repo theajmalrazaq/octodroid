@@ -6,13 +6,28 @@ import kotlin.math.hypot
  * Resolves compact selectors (#idx, #res_id, id:res_id, btn:Text, edit:Text, exact:Text,
  * substring, and spatial selectors like edit:below:Email or btn:right-of:Total) against UiNodes.
  */
+data class ResolutionResult(
+    val node: UiNode?,
+    val matchKind: String = "none",
+    val ambiguousCount: Int = 0,
+) {
+    val isAmbiguous: Boolean get() = ambiguousCount >= 2
+}
+
 object SelectorResolver {
 
     private val SPATIAL_OPS = listOf("below:", "above:", "left-of:", "right-of:", "near:")
 
-    fun resolve(selector: String, nodes: List<UiNode>): UiNode? {
+    fun resolve(selector: String, nodes: List<UiNode>): UiNode? =
+        resolveDetailed(selector, nodes).node
+
+    /**
+     * Resolve a selector with match metadata and ambiguity detection so adaptive
+     * recovery can fail closed when multiple interactive controls tie.
+     */
+    fun resolveDetailed(selector: String, nodes: List<UiNode>): ResolutionResult {
         val raw = selector.trim()
-        if (raw.isEmpty() || nodes.isEmpty()) return null
+        if (raw.isEmpty() || nodes.isEmpty()) return ResolutionResult(null)
 
         // 1. Spatial selector: e.g. "edit:below:Email" or "below:Email"
         for (op in SPATIAL_OPS) {
@@ -20,13 +35,62 @@ object SelectorResolver {
             if (idx >= 0) {
                 val prefix = raw.substring(0, idx).trim().trimEnd(':')
                 val anchorQuery = raw.substring(idx + op.length).trim()
-                val anchor = resolveBasic(anchorQuery, nodes) ?: return null
+                val anchor = resolveBasic(anchorQuery, nodes) ?: return ResolutionResult(null)
                 val candidates = filterByRole(prefix, nodes).filter { it.id != anchor.id }
-                return pickSpatial(op.lowercase(), anchor, candidates)
+                val hit = pickSpatial(op.lowercase(), anchor, candidates)
+                return ResolutionResult(hit, matchKind = if (hit != null) "spatial" else "none", ambiguousCount = if (hit != null) 1 else 0)
             }
         }
 
-        return resolveBasic(raw, nodes)
+        // Fast exact metadata checks before general fallback matching.
+        val isIndex = raw.startsWith("#") && raw.drop(1).all { it.isDigit() } && raw.length > 1
+        val isResId = raw.startsWith("id:", ignoreCase = true) || (raw.startsWith("#") && !isIndex)
+        val isExact = raw.startsWith("exact:", ignoreCase = true)
+        val isImg = raw.startsWith("img:", ignoreCase = true)
+        val isOcr = raw.startsWith("ocr:", ignoreCase = true)
+
+        val node = resolveBasic(raw, nodes) ?: return ResolutionResult(null)
+        val matchKind = when {
+            isIndex -> "index"
+            isResId -> "resource_id"
+            isExact -> "exact"
+            isImg -> "template"
+            isOcr -> "ocr"
+            else -> "text"
+        }
+
+        val ambiguousCount = if (isIndex || isResId || isImg) {
+            1
+        } else {
+            val query = when {
+                isExact -> raw.drop(6).trim()
+                isOcr -> raw.drop(4).trim().trim('"')
+                raw.contains(':') && raw.substringBefore(':').trim().lowercase() in setOf("btn", "button", "edit", "input", "text") ->
+                    raw.substringAfter(':').trim()
+                else -> raw
+            }
+            val q = query.lowercase()
+            val pool = if (raw.contains(':') && !isExact && !isOcr) {
+                filterByRole(raw.substringBefore(':').trim(), nodes)
+            } else {
+                nodes
+            }
+            val exactInteractive = pool.count {
+                it.isInteractive && (it.label.lowercase() == q || it.desc.lowercase() == q)
+            }
+            if (exactInteractive >= 2) {
+                exactInteractive
+            } else if (exactInteractive == 1) {
+                1
+            } else {
+                val subInteractive = pool.count {
+                    it.isInteractive && (it.label.lowercase().contains(q) || it.desc.lowercase().contains(q))
+                }
+                subInteractive.coerceAtLeast(1)
+            }
+        }
+
+        return ResolutionResult(node = node, matchKind = matchKind, ambiguousCount = ambiguousCount)
     }
 
     private fun resolveBasic(raw: String, nodes: List<UiNode>): UiNode? {

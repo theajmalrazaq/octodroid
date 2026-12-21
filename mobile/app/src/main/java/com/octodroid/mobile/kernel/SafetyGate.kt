@@ -50,6 +50,11 @@ class SafetyGate {
             "install", "install now", "uninstall", "remove app", "update app",
             "upgrade", "accept and install", "confirm install",
         )
+        private val deletePhrases = listOf(
+            "delete", "delete all", "delete forever", "delete account", "erase",
+            "factory reset", "reset phone", "remove account", "wipe", "clear data",
+            "clear storage", "permanently delete",
+        )
         private val paymentPackageHints = listOf(
             "wallet", "bank", "paypal", "venmo", "cashapp", "phonepe", "paytm",
             "gpay", "paisa", "braintree", "stripe", "revolut", "wise",
@@ -168,6 +173,14 @@ class SafetyGate {
                     "clicking send/submit '$rawLabel'",
                 )
             }
+            val deleteHit = containsPhrase(normalized, deletePhrases)
+            if (deleteHit != null) {
+                return SafetyVerdict(
+                    SafetyDecision.CONFIRM,
+                    "delete",
+                    "clicking destructive '$rawLabel'",
+                )
+            }
             return SafetyVerdict.ALLOWED
         }
 
@@ -208,6 +221,23 @@ class SafetyGate {
         }
 
         return SafetyVerdict.ALLOWED
+    }
+
+    /**
+     * Re-evaluate safety on the actual resolved [UiNode] immediately before dispatch,
+     * preventing alternative/fallback selectors or scroll recovery from bypassing confirmation.
+     */
+    fun evaluateNode(actionType: String, node: UiNode, currentPackage: String): SafetyVerdict {
+        val combined = listOf(node.label, node.desc, node.resId.substringAfterLast('/'))
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        return evaluate(
+            SafetyAction(
+                type = actionType,
+                selector = combined,
+                currentPackage = currentPackage,
+            ),
+        )
     }
 
     fun promptFor(verdict: SafetyVerdict): String {
