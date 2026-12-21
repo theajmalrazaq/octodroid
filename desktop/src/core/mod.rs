@@ -6,6 +6,7 @@ pub mod backend;
 pub mod codemode;
 pub mod config;
 pub mod devices;
+pub mod experience;
 pub mod http;
 pub mod llm;
 pub mod providers;

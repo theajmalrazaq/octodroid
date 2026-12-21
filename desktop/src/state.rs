@@ -1036,7 +1036,21 @@ impl State {
         if self.config.confirm_actions && !enabled.iter().any(|s| s == "safe-automation") {
             enabled.push("safe-automation".to_string());
         }
-        let system_prompt = skills::system_prompt(&enabled, &self.config.custom_instructions);
+        let pkg_hint = self
+            .preview
+            .as_ref()
+            .map(|p| p.package.as_str())
+            .unwrap_or("");
+        let exp_store =
+            crate::core::experience::ExperienceStore::load_from(&crate::core::experience::store_path());
+        let exp_hints = exp_store.format_hints_for_prompt(pkg_hint, &goal, 5);
+        let system_prompt = skills::system_prompt_for_task(
+            &enabled,
+            &self.config.custom_instructions,
+            &goal,
+            pkg_hint,
+            &exp_hints,
+        );
         let mut options = RunOptions::default();
         options.system_prompt = system_prompt;
         options.max_steps = if self.config.llm.max_steps == 0 {
