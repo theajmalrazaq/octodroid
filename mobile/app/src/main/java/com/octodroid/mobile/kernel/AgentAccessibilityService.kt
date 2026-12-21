@@ -122,8 +122,34 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private var cachedApps: List<Pair<String, String>> = emptyList()
     private var tier2FrameHash: Long = 0L
     private var tier2HasCache: Boolean = false
+    private var tier2CacheSeq: Long = -1L
+    private var tier2CachePkg: String = ""
     private var tier2CachedOcr: List<UiNode> = emptyList()
     private var tier2CachedDetector: List<UiNode> = emptyList()
+    private var tier2CachedMerged: ScreenSnapshot? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val watchSnapshotPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var pendingWatchPkg: String = ""
+    @Volatile private var pendingWatchEventType: String = ""
+    @Volatile private var pendingWatchTexts: List<String> = emptyList()
+    private val watchSnapshotRunnable = Runnable {
+        watchSnapshotPending.set(false)
+        val now = System.currentTimeMillis()
+        if (!watchRegistry.hasActive(now) || !watchRegistry.needsNodes(now)) return@Runnable
+        lastWatchSnapshotMs = now
+        runCatching {
+            val nodes = dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+            watchRegistry.observe(
+                WatchObservation(
+                    packageName = pendingWatchPkg,
+                    eventType = pendingWatchEventType,
+                    texts = pendingWatchTexts,
+                    nodes = nodes,
+                    timestampMs = now,
+                ),
+            )
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -227,21 +253,27 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val texts = mutableListOf<String>()
                 event.text?.forEach { t -> if (t != null) texts.add(t.toString()) }
                 event.contentDescription?.let { texts.add(it.toString()) }
-                val nodes = if (watchRegistry.needsNodes(now) && now - lastWatchSnapshotMs >= 150L) {
-                    lastWatchSnapshotMs = now
-                    dumpSnapshot(interactiveOnly = false, viewportOnly = true).nodes
+                // Keep onAccessibilityEvent() lightweight: evaluate text/package rules
+                // immediately and coalesce selector-based AX tree dumps on the main handler.
+                if (watchRegistry.needsNodes(now)) {
+                    pendingWatchPkg = pkg.orEmpty()
+                    pendingWatchEventType = typeName
+                    pendingWatchTexts = texts
+                    if (watchSnapshotPending.compareAndSet(false, true)) {
+                        val delayMs = (180L - (now - lastWatchSnapshotMs)).coerceAtLeast(16L)
+                        mainHandler.postDelayed(watchSnapshotRunnable, delayMs)
+                    }
                 } else {
-                    emptyList()
-                }
-                watchRegistry.observe(
-                    WatchObservation(
-                        packageName = pkg.orEmpty(),
-                        eventType = typeName,
-                        texts = texts,
-                        nodes = nodes,
-                        timestampMs = now,
+                    watchRegistry.observe(
+                        WatchObservation(
+                            packageName = pkg.orEmpty(),
+                            eventType = typeName,
+                            texts = texts,
+                            nodes = emptyList(),
+                            timestampMs = now,
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -453,7 +485,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         durationMs: Long,
     ): ActionOutcome {
         val totalStart = System.currentTimeMillis()
-        val actionBaselineSeq = settler.currentSeq()
+        var actionBaselineSeq = settler.currentSeq()
         cachedActionSnapshot = null
         var resolveMs = 0L
         var dispatchMs = 0L
@@ -487,6 +519,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             )
         }
 
+        // Capture the baseline immediately before action dispatch (after pre-action
+        // snapshots, selector resolution, and guards) so earlier events are not
+        // misattributed to this action.
+        actionBaselineSeq = settler.currentSeq()
+
         when (type.lowercase()) {
             "click" -> {
                 var target: UiNode? = null
@@ -496,6 +533,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 } else {
                     matchedId = target!!.id
                     val rawNode = lastRawNodes.firstOrNull { it.first.id == target!!.id }?.second
+                    actionBaselineSeq = settler.currentSeq()
                     dispatchMs = measureTimeMillis { ok = clickNodeOrTap(rawNode, target!!) }
                     if (!ok) err = "Click dispatch failed for $selector"
                 }
@@ -1148,9 +1186,16 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override suspend fun dumpSnapshotWithTier2(forceTier2: Boolean): Pair<ScreenSnapshot, Int> {
+        val seq = settler.currentSeq()
         val snap = dumpSnapshot(interactiveOnly = false, viewportOnly = true)
         if (!forceTier2 && !Tier2VisionEngine.isOpaqueOrSparse(snap)) {
             return snap to 1
+        }
+        // Version-aware fast path: skip screenshot capture and frame hashing completely
+        // when no relevant accessibility event or package change occurred since last analysis.
+        val cachedMerged = tier2CachedMerged
+        if (!forceTier2 && tier2HasCache && cachedMerged != null && tier2CacheSeq == seq && tier2CachePkg == snap.packageName) {
+            return cachedMerged to 2
         }
         val bmp = captureRawBitmap(maxWidth = 540, mutable = false) ?: return snap to 1
         return try {
@@ -1159,27 +1204,26 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 tier2CachedOcr to tier2CachedDetector
             } else {
                 val nextId = (snap.nodes.maxOfOrNull { it.id } ?: 0) + 1
-                val analyzed = coroutineScope {
-                    val ocrDef = async {
-                        Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
-                    }
-                    val cnnDef = async(Dispatchers.Default) {
-                        OnnxUiDetector.detectIcons(
-                            context = this@AgentAccessibilityService,
-                            bmp = bmp,
-                            screenW = snap.screenWidth,
-                            screenH = snap.screenHeight,
-                            existingBoxes = snap.nodes.map { it.bounds },
-                            startId = nextId,
-                        )
-                    }
-                    ocrDef.await() to cnnDef.await()
+                // Run OCR first; only invoke ONNX icon detection when OCR + AX still leave
+                // a sparse perception gap (or when explicitly forced).
+                val ocr = Tier2VisionEngine.recognizeTextNodes(bmp, snap.screenWidth, snap.screenHeight, nextId)
+                val icons = if (forceTier2 || snap.nodes.size + ocr.size < 4) {
+                    OnnxUiDetector.detectIcons(
+                        context = this@AgentAccessibilityService,
+                        bmp = bmp,
+                        screenW = snap.screenWidth,
+                        screenH = snap.screenHeight,
+                        existingBoxes = (snap.nodes + ocr).map { it.bounds },
+                        startId = nextId + ocr.size,
+                    )
+                } else {
+                    emptyList()
                 }
                 tier2FrameHash = frameHash
                 tier2HasCache = true
-                tier2CachedOcr = analyzed.first
-                tier2CachedDetector = analyzed.second
-                analyzed
+                tier2CachedOcr = ocr
+                tier2CachedDetector = icons
+                ocr to icons
             }
             val merged = Tier2VisionEngine.mergeVisionNodes(snap.nodes, ocrNodes, rawIcons)
             val fallbackNextId = (merged.maxOfOrNull { it.id } ?: 0) + 1
@@ -1230,7 +1274,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     )
                 }
             }
-            snap.copy(nodes = withFallback + templateNodes) to 2
+            val finalSnap = snap.copy(nodes = withFallback + templateNodes)
+            tier2CacheSeq = seq
+            tier2CachePkg = snap.packageName
+            tier2CachedMerged = finalSnap
+            finalSnap to 2
         } finally {
             bmp.recycle()
         }

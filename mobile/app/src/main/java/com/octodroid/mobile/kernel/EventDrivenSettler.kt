@@ -46,7 +46,7 @@ class EventDrivenSettler(
 
     /**
      * Wait for at least one UI event after [baselineSeq] followed by [quietWindowMs] of
-     * quiescence, bounded by [maxWaitMs].
+     * quiescence, strictly bounded by a single absolute monotonic deadline (`start + maxWaitMs`).
      */
     suspend fun awaitSettle(
         quietWindowMs: Long = 100L,
@@ -54,10 +54,17 @@ class EventDrivenSettler(
         baselineSeq: Long = currentSeq(),
     ): String {
         val start = clockMs()
+        val budgetMs = maxWaitMs.coerceAtLeast(20L)
+        val deadline = start + budgetMs
+
         val firstEvent: String = if (eventSeq.get() > baselineSeq) {
             // An event already arrived after the baseline captured before dispatch.
             lastEventType.get().ifBlank { "EVENT" }
         } else {
+            val remaining = deadline - clockMs()
+            if (remaining <= 0L) {
+                return "deadline_no_event"
+            }
             val deferred = CompletableDeferred<String>()
             waiter.set(deferred)
             // Re-check after registering the waiter to close the dispatch/register race window.
@@ -65,7 +72,7 @@ class EventDrivenSettler(
                 waiter.compareAndSet(deferred, null)
                 lastEventType.get().ifBlank { "EVENT" }
             } else {
-                val got = withTimeoutOrNull(maxWaitMs.coerceAtLeast(20L)) {
+                val got = withTimeoutOrNull(remaining) {
                     deferred.await()
                 }
                 if (got == null) {
@@ -76,9 +83,15 @@ class EventDrivenSettler(
             }
         }
 
-        // Wait for quiescence (no further structural events for quietWindowMs) up to maxWaitMs.
-        while (clockMs() - start < maxWaitMs) {
-            val sinceLast = clockMs() - lastEventMs.get()
+        // Wait for quiescence (no further structural events for quietWindowMs),
+        // bounding every wait strictly by the remaining absolute deadline.
+        while (true) {
+            val now = clockMs()
+            val remainingDeadline = deadline - now
+            if (remainingDeadline <= 0L) {
+                return "deadline_after:$firstEvent"
+            }
+            val sinceLast = now - lastEventMs.get()
             if (sinceLast >= quietWindowMs) {
                 return "event:$firstEvent"
             }
@@ -89,14 +102,17 @@ class EventDrivenSettler(
                 waiter.compareAndSet(next, null)
                 continue
             }
-            val remaining = (quietWindowMs - sinceLast).coerceAtLeast(20L)
-            val gotMore = withTimeoutOrNull(remaining) { next.await() }
+            val waitMs = minOf((quietWindowMs - sinceLast).coerceAtLeast(1L), remainingDeadline)
+            val gotMore = withTimeoutOrNull(waitMs) { next.await() }
             if (gotMore == null) {
                 waiter.compareAndSet(next, null)
-                return "event:$firstEvent"
+                return if (clockMs() >= deadline) {
+                    "deadline_after:$firstEvent"
+                } else {
+                    "event:$firstEvent"
+                }
             }
         }
-        return "deadline_after:$firstEvent"
     }
 
     companion object {

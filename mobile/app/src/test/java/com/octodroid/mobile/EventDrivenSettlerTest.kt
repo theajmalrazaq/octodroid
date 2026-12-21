@@ -48,4 +48,17 @@ class EventDrivenSettlerTest {
         assertTrue(fill.quietWindowMs < launch.quietWindowMs)
         assertTrue(fill.maxWaitMs < launch.maxWaitMs)
     }
+
+    @Test
+    fun absoluteDeadlineDoesNotOvershootMaxWaitMs() = runBlocking {
+        val settler = EventDrivenSettler()
+        val baseline = settler.currentSeq()
+        // Trigger an event immediately, then let the quiet window exceed maxWaitMs.
+        settler.onAccessibilityEvent("com.example.app", "CONTENT_CHANGED")
+        val t0 = System.nanoTime() / 1_000_000L
+        val result = settler.awaitSettle(quietWindowMs = 300L, maxWaitMs = 50L, baselineSeq = baseline)
+        val elapsed = (System.nanoTime() / 1_000_000L) - t0
+        assertEquals("deadline_after:CONTENT_CHANGED", result)
+        assertTrue("Expected elapsed < 150ms, got ${elapsed}ms", elapsed < 150L)
+    }
 }
