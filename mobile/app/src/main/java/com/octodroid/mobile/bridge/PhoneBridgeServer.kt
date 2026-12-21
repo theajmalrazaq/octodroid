@@ -18,12 +18,14 @@ import com.octodroid.mobile.kernel.WatchListResponse
 import com.octodroid.mobile.kernel.WatchRegisterResponse
 import com.octodroid.mobile.kernel.WatchRequest
 import com.octodroid.mobile.tokens.ScreenDiffEngine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -34,6 +36,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
 data class BridgeAction(
@@ -145,6 +149,41 @@ data class BridgeActResponse(
     val failedIndex: Int? = null,
 )
 
+@Serializable
+data class PendingApprovalInfo(
+    val id: String,
+    val prompt: String,
+    val category: String = "",
+    val reason: String = "",
+    val action: String = "",
+    val packageName: String = "",
+    val createdAt: Long = 0L,
+)
+
+@Serializable
+data class PendingApprovalsResponse(
+    val ok: Boolean,
+    val pending: List<PendingApprovalInfo>,
+)
+
+@Serializable
+data class ApprovalDecisionRequest(
+    val id: String = "",
+    val approve: Boolean = false,
+)
+
+@Serializable
+data class ApprovalDecisionResponse(
+    val ok: Boolean,
+    val resolved: Boolean,
+    val error: String? = null,
+)
+
+private data class ApprovalEntry(
+    val info: PendingApprovalInfo,
+    val deferred: CompletableDeferred<Boolean>,
+)
+
 /**
  * Lightweight token-authenticated HTTP/JSON server running inside the mobile app
  * so a laptop AI brain (Claude Code, Antigravity, Cursor, Codex) can drive
@@ -178,6 +217,45 @@ class PhoneBridgeServer(
     private val diffEngine = ScreenDiffEngine()
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
+    private val approvals = ConcurrentHashMap<String, ApprovalEntry>()
+    private val approvalSeq = AtomicLong(0L)
+
+    private suspend fun awaitDesktopApproval(
+        prompt: String,
+        category: String,
+        reason: String,
+        act: BridgeAction,
+        currentPackage: String,
+    ): Boolean {
+        val id = "apr-${System.currentTimeMillis()}-${approvalSeq.incrementAndGet()}"
+        val selector = act.selector.trim().take(80)
+        val actionLabel = if (selector.isEmpty()) act.type else "${act.type}($selector)"
+        val info = PendingApprovalInfo(
+            id = id,
+            prompt = prompt,
+            category = category,
+            reason = reason,
+            action = actionLabel,
+            packageName = currentPackage,
+            createdAt = System.currentTimeMillis(),
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        approvals[id] = ApprovalEntry(info, deferred)
+        val svc = AgentAccessibilityService.instance
+        val pausedText = "Waiting for desktop approval: $category"
+        val prevPaused = svc?.pausedReason
+        svc?.pausedReason = pausedText
+        svc?.updateWorkingOverlay("Approve on desktop: $prompt")
+        try {
+            return withTimeoutOrNull(120_000L) { deferred.await() } ?: false
+        } finally {
+            approvals.remove(id)
+            if (svc != null && svc.pausedReason == pausedText) {
+                svc.pausedReason = prevPaused
+            }
+            svc?.updateWorkingOverlay("Octodroid is working…")
+        }
+    }
 
     val token: String
         get() = security.tokens.primaryToken().orEmpty()
@@ -364,6 +442,50 @@ class PhoneBridgeServer(
                 }
                 !BridgeState.state.value.started && path != "/unlock" && !isAdminPath(path) -> {
                     writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
+                }
+                method == "GET" && path == "/approvals/pending" -> {
+                    val pending = approvals.values.map { it.info }.sortedBy { it.createdAt }
+                    writeJson(
+                        output,
+                        200,
+                        json.encodeToString(PendingApprovalsResponse(ok = true, pending = pending)),
+                        keepAlive = keepAlive,
+                    )
+                }
+                method == "POST" && path == "/approvals/decision" -> {
+                    val req = runCatching { json.decodeFromString<ApprovalDecisionRequest>(body) }.getOrNull()
+                    if (req == null || req.id.isBlank()) {
+                        writeJson(output, 400, """{"ok":false,"error":"Expected {id, approve}"}""", keepAlive = keepAlive)
+                    } else {
+                        val entry = approvals[req.id]
+                        if (entry == null) {
+                            writeJson(
+                                output,
+                                404,
+                                json.encodeToString(ApprovalDecisionResponse(ok = false, resolved = false, error = "Approval expired or already resolved")),
+                                keepAlive = keepAlive,
+                            )
+                        } else {
+                            val resolved = entry.deferred.complete(req.approve)
+                            security.audit.record(
+                                tokenRecord.id,
+                                tokenRecord.label,
+                                method,
+                                path,
+                                action = entry.info.category,
+                                selector = entry.info.action,
+                                status = if (req.approve) "approved" else "rejected",
+                                detail = "desktop decision",
+                            )
+                            BridgeState.appendLog("desktop ${if (req.approve) "approved" else "rejected"} ${entry.info.action}")
+                            writeJson(
+                                output,
+                                200,
+                                json.encodeToString(ApprovalDecisionResponse(ok = true, resolved = resolved)),
+                                keepAlive = keepAlive,
+                            )
+                        }
+                    }
                 }
                 method == "GET" && path == "/watch/rules" -> {
                     writeJson(
@@ -810,10 +932,15 @@ class PhoneBridgeServer(
                             var confirmedRisk: String? = null
                             if (verdict.requiresConfirmation) {
                                 val prompt = security.safetyGate.promptFor(verdict)
-                                svc.updateWorkingOverlay(prompt)
-                                val approved = svc.confirmRisk(prompt)
+                                val approved = awaitDesktopApproval(
+                                    prompt = prompt,
+                                    category = verdict.category,
+                                    reason = verdict.reason,
+                                    act = act,
+                                    currentPackage = currentPkg,
+                                )
                                 if (!approved) {
-                                    val err = "Safety confirmation not granted: ${verdict.reason}"
+                                    val err = "Action rejected or approval timed out on desktop: ${verdict.reason}"
                                     val out = blockedOutcome(act.type, err)
                                     outcomes += out
                                     security.audit.record(
@@ -826,7 +953,7 @@ class PhoneBridgeServer(
                                         status = "safety_denied",
                                         detail = "${verdict.category}: ${verdict.reason}",
                                     )
-                                    BridgeState.appendLog("safety denied ${act.type}(${act.selector})")
+                                    BridgeState.appendLog("desktop approval denied ${act.type}(${act.selector})")
                                     break
                                 }
                                 confirmedRisk = verdict.category
