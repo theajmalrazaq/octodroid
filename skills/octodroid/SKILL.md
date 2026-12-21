@@ -8,8 +8,9 @@ description: Control any Android app via the single `octodroid do` CLI command. 
 Use `octodroid do "<code>"` to run 1–5 complete steps on the phone via OctoScript and get `{ok, error, failedStatement, logs, actions, screen}` in **one** call (compact screen/diff included).
 
 - Skip `dump` when the target label is obvious: `click("Display")`, `fill("Search", "wifi")`, and `scroll_to("About")` resolve at runtime on the device.
-- Only call `octodroid dump` on an unknown screen, and `octodroid ui --tier2` / `octodroid screenshot --grid` when the accessibility tree is sparse (games, canvas, heavy WebViews).
-- Use `octodroid do --batch "..."` to group consecutive taps/fills into one `/act` request.
+- Only call `octodroid dump` on an unknown screen, and `octodroid snapshot [path] [--grid] [--som] [--tier2]` (atomic screen + JPEG in one call) when the accessibility tree is sparse (games, canvas, heavy WebViews).
+- Use `octodroid do --batch "..."` to group consecutive taps/fills into one `/act` request, and `--timeout-ms N` to override the 20s script deadline.
+- Every action log includes `code` (`ok`, `not_found`, `timeout`, `scroll_failed`, `security_blocked`, `device_error`, `skipped`); scripts abort after 2 consecutive failed actions unless handled (`if (!click("A")) { click("B"); }`).
 
 ## Universal UI patterns (works on any app)
 

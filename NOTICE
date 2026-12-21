@@ -42,3 +42,11 @@ Third-Party Components and Attribution
    not covered by Octodroid's Apache-2.0 licence. OmniParser also publishes an
    MIT-licensed detector (`icon_detect_v3`), but it uses a different
    architecture and is not compatible with the current ONNX decoder.
+
+5. Google ARTEMIS
+   Source:   https://github.com/google/artemis
+   License:  Apache-2.0
+   Techniques adapted into `mobile/` and `cli/`: API 33+ batched node prefetch
+   (`FLAG_PREFETCH_DESCENDANTS_HYBRID`), visibility and viewport-bounds clipping,
+   recursion depth cap, `TYPE_WINDOW_STATE_CHANGED` package caching, atomic
+   `/snapshot` (tree + screenshot), and structured action error codes.

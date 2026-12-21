@@ -25,8 +25,10 @@ const CHEATSHEET: &str = r#"Octodroid CLI:
   octodroid audit [--since <seq>] [--limit <n>]
                                         Read the on-device bridge audit log
   octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
-  octodroid do [--batch] [--max-actions N] <code | ->
+  octodroid do [--batch] [--max-actions N] [--timeout-ms N] <code | ->
                                         Run short OctoScript/actions and return compact screen in one call
+  octodroid snapshot [--grid] [--som] [--tier2] [path]
+                                        Atomic screen tree + screenshot in one round trip
   octodroid status                      Check active phone modes (started, mode)
   octodroid daemon [stop|status]        Manage local keep-alive connection daemon
   octodroid apps                        List all installed apps on phone
@@ -89,6 +91,9 @@ pub(crate) fn run() -> Result<(), String> {
         }
         "do" | "run" => {
             runner::cmd_do(&args[1..], dev_opt)?;
+        }
+        "snapshot" => {
+            runner::cmd_snapshot(&args[1..], dev_opt)?;
         }
         "tokens" | "token" => {
             security::cmd_tokens(&args[1..], dev_opt)?;

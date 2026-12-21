@@ -1,14 +1,18 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use crate::backend::{AgentBackend, LiveBackend};
 use crate::codemode;
-use crate::http::resolve_connection_for;
-use crate::ui::ScreenState;
+use crate::http::{http_request, resolve_connection_for};
+use crate::ui::{parse_nodes_response, ScreenState};
 use serde_json::json;
 use std::collections::HashMap;
+use std::fs;
 use std::io::Read;
 use std::time::Instant;
 
 pub const DEFAULT_MAX_ACTIONS: u32 = 20;
-const DO_USAGE: &str = "Usage: octodroid do [--batch] [--max-actions N] <code | ->";
+const DO_USAGE: &str = "Usage: octodroid do [--batch] [--max-actions N] [--timeout-ms N] <code | ->";
+const SNAPSHOT_USAGE: &str = "Usage: octodroid snapshot [--grid] [--som] [--tier2] [path]";
+const DEFAULT_SNAPSHOT_PATH: &str = "/tmp/octodroid_snapshot.jpg";
 const COMPACT_NODE_CAP: usize = 60;
 const MAX_LABEL_CHARS: usize = 60;
 
@@ -234,6 +238,7 @@ pub fn format_compact_diff(before: &ScreenState, after: &ScreenState) -> String 
 pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), String> {
     let mut batch = false;
     let mut max_actions = DEFAULT_MAX_ACTIONS;
+    let mut timeout_ms = codemode::MAX_SCRIPT_MS;
     let mut code_parts = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -248,6 +253,16 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
                     .parse::<u32>()
                     .map_err(|_| "--max-actions expects a positive number".to_string())?
                     .clamp(1, 100);
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--timeout-ms requires a number".to_string())?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| "--timeout-ms expects a positive number".to_string())?
+                    .clamp(50, 300_000);
             }
             "-h" | "--help" => {
                 println!("{DO_USAGE}");
@@ -285,12 +300,13 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
     } else {
         backend.observe()?
     };
-    let outcome = codemode::execute_code_with_limits(
+    let outcome = codemode::execute_code_with_options(
         &mut backend,
         &before,
         &code,
         max_actions,
         codemode::MAX_OBSERVATIONS,
+        timeout_ms,
         batch,
     );
     let had_nav_action = outcome.actions.iter().any(|a| {
@@ -352,6 +368,89 @@ pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), Stri
             .error
             .unwrap_or_else(|| "octodroid do failed".to_string()));
     }
+    Ok(())
+}
+
+fn decode_snapshot_body(body: &str) -> Result<(ScreenState, u64, Vec<u8>), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid /snapshot JSON from phone: {e}"))?;
+    let state = parse_nodes_response(body)?;
+    let tier = v.get("tier").and_then(serde_json::Value::as_u64).unwrap_or(1);
+    let b64 = v
+        .get("screenshotBase64")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let bytes = if b64.is_empty() {
+        Vec::new()
+    } else {
+        BASE64_STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Invalid screenshotBase64 in /snapshot response: {e}"))?
+    };
+    Ok((state, tier, bytes))
+}
+
+pub fn cmd_snapshot(args: &[String], device_override: Option<&str>) -> Result<(), String> {
+    let mut grid = false;
+    let mut som = false;
+    let mut tier2 = false;
+    let mut out_path = DEFAULT_SNAPSHOT_PATH.to_string();
+    for arg in args {
+        match arg.as_str() {
+            "--grid" => grid = true,
+            "--som" => som = true,
+            "--tier2" => tier2 = true,
+            "-h" | "--help" => {
+                println!("{SNAPSHOT_USAGE}");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown flag '{other}'. {SNAPSHOT_USAGE}"));
+            }
+            other => out_path = other.to_string(),
+        }
+    }
+    let mut qp = Vec::new();
+    if grid {
+        qp.push("grid=1");
+    }
+    if som {
+        qp.push("som=1");
+    }
+    if tier2 {
+        qp.push("tier2=1");
+    }
+    let endpoint = if qp.is_empty() {
+        "/snapshot".to_string()
+    } else {
+        format!("/snapshot?{}", qp.join("&"))
+    };
+    let (url, token) = resolve_connection_for(device_override)?;
+    let (status, body) = http_request(&url, &token, "GET", &endpoint, None)?;
+    if status >= 400 {
+        return Err(format!("Snapshot failed (HTTP {status}): {body}"));
+    }
+    let (state, tier, bytes) = decode_snapshot_body(&body)?;
+    let saved_path = if bytes.is_empty() {
+        String::new()
+    } else {
+        fs::write(&out_path, &bytes).map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+        out_path
+    };
+    let payload = json!({
+        "ok": true,
+        "path": saved_path,
+        "packageName": state.package_name,
+        "width": state.screen_width,
+        "height": state.screen_height,
+        "tier": tier,
+        "bytes": bytes.len(),
+        "screen": format_compact_screen(&state),
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&payload).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -435,5 +534,19 @@ mod tests {
         assert!(out.contains('…'), "expected truncated label: {out}");
         assert!(out.contains("... x 3"), "expected collapsed siblings: {out}");
         assert!(!out.contains("4:00 AM"), "status bar should be stripped: {out}");
+    }
+
+    #[test]
+    fn decode_snapshot_body_parses_nodes_tier_and_base64_image() {
+        let raw_img = b"\xff\xd8\xff\xe0test";
+        let b64 = BASE64_STANDARD.encode(raw_img);
+        let body = format!(
+            r#"{{"ok":true,"packageName":"com.android.settings","screenWidth":1080,"screenHeight":2400,"nodes":[{{"id":1,"cls":"android.widget.TextView","label":"Display","clickable":true}}],"truncatedCount":0,"tier":2,"screenshotBase64":"{b64}"}}"#
+        );
+        let (state, tier, bytes) = decode_snapshot_body(&body).unwrap();
+        assert_eq!(state.package_name, "com.android.settings");
+        assert_eq!(tier, 2);
+        assert_eq!(bytes, raw_img);
+        assert!(format_compact_screen(&state).contains("Display"));
     }
 }

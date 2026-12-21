@@ -114,6 +114,18 @@ data class BridgeNodesResponse(
 )
 
 @Serializable
+data class BridgeSnapshotResponse(
+    val ok: Boolean,
+    val packageName: String,
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val nodes: List<UiNode>,
+    val truncatedCount: Int,
+    val tier: Int = 1,
+    val screenshotBase64: String = "",
+)
+
+@Serializable
 data class BridgeAppEntry(
     val name: String,
     val packageName: String,
@@ -310,7 +322,7 @@ class PhoneBridgeServer(
                 }
 
                 val restrictedScreenRead = method == "GET" &&
-                    (path == "/nodes" || path == "/dump" || path == "/screenshot" || path == "/pixel" || path == "/region") &&
+                    (path == "/nodes" || path == "/dump" || path == "/screenshot" || path == "/snapshot" || path == "/pixel" || path == "/region") &&
                     security.scope.isRestricted(tokenRecord.allowedPackages)
                 if (restrictedScreenRead) {
                     val activePkg = svc.currentPackageName()
@@ -515,6 +527,27 @@ class PhoneBridgeServer(
                         truncatedCount = snap.truncatedCount,
                         tier = tier,
                         cnnStatus = if (tier == 2) com.octodroid.mobile.kernel.OnnxUiDetector.lastStatus else "",
+                    )
+                    writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
+                }
+                method == "GET" && path == "/snapshot" -> {
+                    val forceTier2 = rawTarget.contains("tier2=1") || rawTarget.contains("tier2=true")
+                    val grid = rawTarget.contains("grid=1") || rawTarget.contains("grid=true")
+                    val som = rawTarget.contains("som=1") || rawTarget.contains("som=true")
+                    val (snap, tier) = runBlocking { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
+                    val shot = runBlocking { svc.captureLazyScreenshot(grid = grid, som = som) }
+                    val shotB64 = shot?.let { (bytes, _, _) ->
+                        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                    }.orEmpty()
+                    val resp = BridgeSnapshotResponse(
+                        ok = true,
+                        packageName = snap.packageName,
+                        screenWidth = snap.screenWidth,
+                        screenHeight = snap.screenHeight,
+                        nodes = snap.nodes,
+                        truncatedCount = snap.truncatedCount,
+                        tier = tier,
+                        screenshotBase64 = shotB64,
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }
@@ -872,6 +905,7 @@ class PhoneBridgeServer(
     private fun blockedOutcome(type: String, error: String): ActionOutcome = ActionOutcome(
         ok = false,
         action = type,
+        code = "security_blocked",
         error = error,
         settledBy = "security_blocked",
         timings = ActionTimings(0, 0, 0, 0, 0),

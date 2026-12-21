@@ -1005,6 +1005,8 @@ struct Runtime<'a> {
     ticks: u64,
     max_ticks: u64,
     deadline: Instant,
+    timeout_ms: u64,
+    consecutive_failures: u32,
     batch: bool,
     pending: Vec<PendingAction>,
     defer_action: bool,
@@ -1014,7 +1016,8 @@ struct Runtime<'a> {
 const MAX_TICKS: u64 = 50_000;
 const MAX_LOOP_ITERS: u64 = 200;
 pub const MAX_OBSERVATIONS: u32 = 40;
-pub const MAX_SCRIPT_MS: u64 = 60_000;
+pub const MAX_SCRIPT_MS: u64 = 20_000;
+const MAX_CONSECUTIVE_FAILURES: u32 = 2;
 
 impl<'a> Runtime<'a> {
     fn tick(&mut self) -> Result<(), String> {
@@ -1028,7 +1031,7 @@ impl<'a> Runtime<'a> {
         if Instant::now() >= self.deadline {
             return Err(format!(
                 "Script timed out after {} ms",
-                MAX_SCRIPT_MS
+                self.timeout_ms
             ));
         }
         Ok(())
@@ -1098,20 +1101,33 @@ impl<'a> Runtime<'a> {
         for (index, item) in pending.into_iter().enumerate() {
             let mut result = if let Some(outcome) = outcomes.get(index) {
                 let ok = outcome.get("ok").and_then(Json::as_bool).unwrap_or(false);
+                let code = outcome
+                    .get("code")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if ok {
+                            "ok".to_string()
+                        } else {
+                            "device_error".to_string()
+                        }
+                    });
                 let error = outcome.get("error").cloned().unwrap_or(Json::Null);
                 let diff = outcome.get("diffText").and_then(Json::as_str).unwrap_or("");
-                json!({ "ok": ok, "error": error, "diffText": diff })
+                json!({ "ok": ok, "code": code, "error": error, "diffText": diff })
             } else if failed_index.map(|failed| index > failed).unwrap_or(false) {
                 let failed = failed_index.unwrap_or(0);
                 json!({
                     "ok": false,
+                    "code": "skipped",
                     "error": format!("Skipped after batch failure at index {failed}"),
                     "diffText": "",
                 })
             } else if response_ok {
-                json!({ "ok": true, "error": null, "diffText": "" })
+                json!({ "ok": true, "code": "ok", "error": null, "diffText": "" })
             } else {
-                json!({ "ok": false, "error": response_error.clone(), "diffText": "" })
+                json!({ "ok": false, "code": "device_error", "error": response_error.clone(), "diffText": "" })
             };
             if index + 1 == total {
                 let has_diff = result
@@ -1124,6 +1140,11 @@ impl<'a> Runtime<'a> {
                 }
             }
             let ok = result.get("ok").and_then(Json::as_bool).unwrap_or(false);
+            let code = result
+                .get("code")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if ok { "ok" } else { "device_error" });
             let err = result
                 .get("error")
                 .and_then(Json::as_str)
@@ -1136,6 +1157,7 @@ impl<'a> Runtime<'a> {
             self.logs.push(json!({
                 "action": item.tool,
                 "ok": ok,
+                "code": code,
                 "error": err,
                 "diffText": diff,
             }));
@@ -1255,6 +1277,12 @@ impl<'a> Runtime<'a> {
             Err(e) => json!({ "ok": false, "error": e }),
         };
         let ok = result.get("ok").and_then(Json::as_bool).unwrap_or(false);
+        let code = result
+            .get("code")
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| if ok { "ok".to_string() } else { "device_error".to_string() });
         let mut err = result
             .get("error")
             .and_then(Json::as_str)
@@ -1264,14 +1292,14 @@ impl<'a> Runtime<'a> {
             let reason = err.as_deref().unwrap_or("no_change");
             let needs_format = !reason.contains("scroll_failed reason=");
             if needs_format {
-                let code = match reason.to_lowercase().as_str() {
+                let s_code = match reason.to_lowercase().as_str() {
                     r if r.contains("no_scrollable") || r.contains("no scrollable") => "no_scrollable_node",
                     r if r.contains("end_of_list") || r.contains("end of list") => "end_of_list",
                     r if r.contains("gesture") => "gesture_failed",
                     _ => "no_change",
                 };
                 if let Some(st) = &self.state {
-                    err = Some(format_scroll_failure(code, st));
+                    err = Some(format_scroll_failure(s_code, st));
                 }
             }
         }
@@ -1282,6 +1310,7 @@ impl<'a> Runtime<'a> {
         self.logs.push(json!({
             "action": tool,
             "ok": ok,
+            "code": code,
             "error": err,
             "diffText": diff,
         }));
@@ -1293,6 +1322,16 @@ impl<'a> Runtime<'a> {
             target,
         });
         self.dirty = true;
+        if ok {
+            self.consecutive_failures = 0;
+        } else {
+            self.consecutive_failures += 1;
+            if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                return Err(err.unwrap_or_else(|| {
+                    format!("Stopped after {MAX_CONSECUTIVE_FAILURES} consecutive failed actions")
+                }));
+            }
+        }
         Ok(ok)
     }
 
@@ -1353,6 +1392,7 @@ impl<'a> Runtime<'a> {
             self.logs.push(json!({
                 "action": tool,
                 "ok": false,
+                "code": "not_found",
                 "error": format!("Index {idx} is not present in the latest UI state; call ui() or find() again"),
             }));
             return Ok(false);
@@ -1644,17 +1684,15 @@ impl<'a> Runtime<'a> {
                     .and_then(|v| v.as_num().ok())
                     .unwrap_or(1000.0)
                     .clamp(50.0, 10_000.0) as u64;
-                let remaining = self
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64;
-                if remaining == 0 {
-                    return Err(format!("Script timed out after {} ms", MAX_SCRIPT_MS));
+                let remaining_dur = self.deadline.saturating_duration_since(Instant::now());
+                if remaining_dur.is_zero() {
+                    return Err(format!("Script timed out after {} ms", self.timeout_ms));
                 }
-                let sleep_for = ms.min(remaining);
+                let remaining_ms = ((remaining_dur.as_nanos() + 999_999) / 1_000_000) as u64;
+                let sleep_for = ms.min(remaining_ms);
                 self.backend.sleep_ms(sleep_for);
                 if Instant::now() >= self.deadline {
-                    return Err(format!("Script timed out after {} ms", MAX_SCRIPT_MS));
+                    return Err(format!("Script timed out after {} ms", self.timeout_ms));
                 }
                 Ok(SVal::Bool(true))
             }
@@ -2244,6 +2282,8 @@ impl<'a> CodeSession<'a> {
             ticks: 0,
             max_ticks: MAX_TICKS,
             deadline: Instant::now() + Duration::from_millis(MAX_SCRIPT_MS),
+            timeout_ms: MAX_SCRIPT_MS,
+            consecutive_failures: 0,
             batch,
             pending: Vec::new(),
             defer_action: false,
@@ -2371,6 +2411,7 @@ pub fn execute_code_opts(
     )
 }
 
+#[cfg(test)]
 pub fn execute_code_with_limits(
     backend: &mut dyn AgentBackend,
     initial_state: &ScreenState,
@@ -2379,6 +2420,27 @@ pub fn execute_code_with_limits(
     max_observations: u32,
     batch: bool,
 ) -> CodeOutcome {
+    execute_code_with_options(
+        backend,
+        initial_state,
+        code,
+        max_actions,
+        max_observations,
+        MAX_SCRIPT_MS,
+        batch,
+    )
+}
+
+pub fn execute_code_with_options(
+    backend: &mut dyn AgentBackend,
+    initial_state: &ScreenState,
+    code: &str,
+    max_actions: u32,
+    max_observations: u32,
+    timeout_ms: u64,
+    batch: bool,
+) -> CodeOutcome {
+    let clamped = timeout_ms.clamp(50, 300_000);
     let mut session = CodeSession::new(
         backend,
         initial_state,
@@ -2386,6 +2448,8 @@ pub fn execute_code_with_limits(
         max_observations,
         batch,
     );
+    session.rt.timeout_ms = clamped;
+    session.rt.deadline = Instant::now() + Duration::from_millis(clamped);
     let _ = session.exec_source(code);
     session.finish()
 }
@@ -2870,5 +2934,110 @@ mod tests {
         session.rt.deadline = Instant::now();
         let err = session.exec_source("while (true) { wait(10000); }").unwrap_err();
         assert!(err.contains("timed out"), "got: {err}");
+    }
+
+    #[test]
+    fn two_consecutive_failures_abort_and_single_failure_recovers() {
+        struct SeqFake {
+            results: VecDeque<(bool, &'static str, &'static str)>,
+        }
+        impl AgentBackend for SeqFake {
+            fn observe(&mut self) -> Result<ScreenState, String> {
+                Ok(screen(&["A", "B", "C"]))
+            }
+            fn act(&mut self, _action: &Json) -> Result<Json, String> {
+                let (ok, code, err) = self
+                    .results
+                    .pop_front()
+                    .unwrap_or((true, "ok", ""));
+                Ok(json!({
+                    "ok": ok,
+                    "code": code,
+                    "error": if err.is_empty() { Json::Null } else { json!(err) },
+                    "diffText": "",
+                }))
+            }
+            fn sleep_ms(&mut self, _ms: u64) {}
+        }
+
+        let st = screen(&["A", "B", "C"]);
+        let mut abort_backend = SeqFake {
+            results: VecDeque::from([
+                (false, "not_found", "missing A"),
+                (false, "timeout", "timed out B"),
+                (true, "ok", ""),
+            ]),
+        };
+        let out = execute_code_with_options(
+            &mut abort_backend,
+            &st,
+            "click(\"A\"); click(\"B\"); click(\"C\");",
+            10,
+            10,
+            5_000,
+            false,
+        );
+        assert!(!out.ok);
+        assert_eq!(out.actions.len(), 2);
+        assert_eq!(out.logs[0]["code"], "not_found");
+        assert_eq!(out.logs[1]["code"], "timeout");
+        assert!(out.error.unwrap_or_default().contains("timed out B"));
+
+        let mut recover_backend = SeqFake {
+            results: VecDeque::from([
+                (false, "not_found", "missing A"),
+                (true, "ok", ""),
+                (false, "scroll_failed", "scroll_failed reason=end_of_list"),
+                (true, "ok", ""),
+            ]),
+        };
+        let recovered = execute_code_with_options(
+            &mut recover_backend,
+            &st,
+            "if (!click(\"A\")) { click(\"B\"); } if (!scroll(\"down\")) { click(\"C\"); }",
+            10,
+            10,
+            5_000,
+            false,
+        );
+        assert!(recovered.ok, "{:?}", recovered.error);
+        assert_eq!(recovered.actions.len(), 4);
+        assert_eq!(recovered.logs[0]["code"], "not_found");
+        assert_eq!(recovered.logs[1]["code"], "ok");
+        assert_eq!(recovered.logs[2]["code"], "scroll_failed");
+        assert_eq!(recovered.logs[3]["code"], "ok");
+    }
+
+    #[test]
+    fn execute_code_with_options_respects_custom_timeout() {
+        struct SleepingFake;
+        impl AgentBackend for SleepingFake {
+            fn observe(&mut self) -> Result<ScreenState, String> {
+                Ok(screen(&["Go"]))
+            }
+            fn act(&mut self, _action: &Json) -> Result<Json, String> {
+                Ok(json!({ "ok": true, "code": "ok", "error": null, "diffText": "" }))
+            }
+            fn sleep_ms(&mut self, ms: u64) {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        let st = screen(&["Go"]);
+        let mut backend = SleepingFake;
+        let out = execute_code_with_options(
+            &mut backend,
+            &st,
+            "wait(10000);",
+            10,
+            10,
+            50,
+            false,
+        );
+        assert!(!out.ok);
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("50 ms"),
+            "expected custom timeout message: {:?}",
+            out.error
+        );
     }
 }

@@ -154,6 +154,34 @@ impl LiveBackend {
     }
 }
 
+fn act_code(value: &Value, ok: bool, error: Option<&str>) -> String {
+    if let Some(code) = value
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find(|o| o.get("ok").and_then(Value::as_bool) != Some(true)).or_else(|| arr.last()))
+        .and_then(|o| o.get("code"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return code.to_string();
+    }
+    if ok {
+        return "ok".to_string();
+    }
+    let e = error.unwrap_or("").to_lowercase();
+    if e.contains("scroll_failed") {
+        "scroll_failed".to_string()
+    } else if e.contains("not found") {
+        "not_found".to_string()
+    } else if e.contains("timed out") {
+        "timeout".to_string()
+    } else if e.contains("scope") || e.contains("safety confirmation") {
+        "security_blocked".to_string()
+    } else {
+        "device_error".to_string()
+    }
+}
+
 impl AgentBackend for LiveBackend {
     fn observe(&mut self) -> Result<ScreenState, String> {
         let state = ui::fetch_state_opts(&self.url, &self.token, false)?;
@@ -198,9 +226,11 @@ impl AgentBackend for LiveBackend {
         let value = self.post_act(std::slice::from_ref(action), false)?;
         let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
         let error = act_error(&value);
+        let code = act_code(&value, ok, error.as_deref());
         let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
         Ok(json!({
             "ok": ok,
+            "code": code,
             "error": error,
             "diffText": truncate(diff, 600),
         }))

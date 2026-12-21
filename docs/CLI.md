@@ -18,8 +18,10 @@ octodroid audit [--since <seq>] [--limit <n>]
                                       # Read the on-device bridge audit log (JSON)
 octodroid adb <devices|install|uninstall|grant|clear|push|pull|logcat|forward|setup>
                                       # Optional ADB helpers for setup/debugging
-octodroid do [--batch] [--max-actions N] <code | ->
+octodroid do [--batch] [--max-actions N] [--timeout-ms N] <code | ->
                                       # Run short OctoScript/actions and return compact screen in one call
+octodroid snapshot [--grid] [--som] [--tier2] [path]
+                                      # Atomic UI tree + JPEG screenshot in one round trip (default /tmp/octodroid_snapshot.jpg)
 octodroid status                      # Health, started state, and mode (alias: health)
 octodroid daemon [status|stop]        # Manage local keep-alive connection daemon
 octodroid apps [--refresh]            # List installed apps (JSON: name, packageName)
@@ -48,12 +50,14 @@ octodroid sdk                         # Print the built-in CLI cheatsheet
 ## Executing actions (`octodroid do`)
 
 ```text
-octodroid do [--batch] [--max-actions N] <code | ->
+octodroid do [--batch] [--max-actions N] [--timeout-ms N] <code | ->
 ```
 
 - Runs 1–5 complete OctoScript steps against the phone in one call (pass `-` to read from stdin).
 - Resolves string targets (`click("Display")`, `long_click("...")`, `fill("Search", "wifi")`, `scroll_to("About", "down")`) at runtime against the live screen so agents skip unnecessary `dump` → `find` → `click` turns.
-- Returns `{ok, error, failedStatement, logs, actions, screen}` in the same response.
+- Returns `{ok, error, failedStatement, logs, actions, observations, elapsedMs, screen}` in the same response.
+- Each action log entry includes a structured `code` (`ok`, `not_found`, `timeout`, `scroll_failed`, `security_blocked`, `device_error`, or `skipped` in batch mode).
+- Fails fast with a `20000 ms` default deadline (`--timeout-ms N` to override, clamped `50..=300000`) and aborts after 2 consecutive failed actions (handled single failures like `if (!click("A")) { click("B"); }` reset the counter on success).
 - After `launch` / `open_url` or on failure, returns the full compact screen; after normal in-app actions, returns the compact diff.
 - On scroll failure, returns `scroll_failed reason=<no_scrollable_node|end_of_list|no_change|gesture_failed> hint="..." visible=[...]` with up to 20 visible labels.
 - `--batch` groups consecutive standalone actions into one `/act` request.
@@ -98,7 +102,7 @@ When the accessibility tree is sparse or empty, `/nodes?tier2=1` merges:
 2. OCR text blocks from ML Kit (`source: "ocr"`, `confidence: 0.85`).
 3. Detector boxes from the optional ONNX icon detector, gradient visual boxes, or templates (`source: "detector"` with confidence).
 
-Synthetic nodes overlapping a real tree node above IoU 0.5 are dropped. `octodroid canvas` and `octodroid ui --tier2` inspect the merged view; `octodroid screenshot --grid --som` produces annotated captures.
+Synthetic nodes overlapping a real tree node above IoU 0.5 are dropped. `octodroid snapshot [--grid] [--som] [--tier2] [path]` fetches the UI tree and JPEG screenshot in one round trip; `octodroid canvas` and `octodroid ui --tier2` inspect the merged view; `octodroid screenshot --grid --som` produces standalone annotated captures.
 
 ## On-device watchers
 

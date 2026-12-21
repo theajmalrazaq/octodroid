@@ -111,6 +111,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     var pausedReason: String? = null
     @Volatile
     private var lastWatchSnapshotMs: Long = 0L
+    @Volatile
+    private var lastEventPackage: String = ""
     private val overlay by lazy { WorkingOverlay(this) }
     private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
     @Volatile
@@ -204,6 +206,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !pkg.isNullOrBlank()) {
+            lastEventPackage = pkg
+        }
         val typeName = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WINDOW_CHANGED"
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "CONTENT_CHANGED"
@@ -296,9 +301,20 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         var nextId = 1
         var truncated = 0
 
+        fun childAt(node: AccessibilityNodeInfo, idx: Int): AccessibilityNodeInfo? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                node.getChild(idx, AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_HYBRID)
+            } else {
+                node.getChild(idx)
+            }
+
         fun collectNode(node: AccessibilityNodeInfo, target: MutableList<Pair<UiNode, AccessibilityNodeInfo>>, cap: Int): Boolean {
+            if (!node.isVisibleToUser) return false
             val rect = Rect()
             node.getBoundsInScreen(rect)
+            if (viewportOnly) {
+                if (!rect.intersect(0, 0, w, h) || rect.isEmpty) return false
+            }
             val bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
             val label = node.text?.toString().orEmpty().trim()
             val desc = node.contentDescription?.toString().orEmpty().trim()
@@ -332,8 +348,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             return false
         }
 
-        fun walkNative(node: AccessibilityNodeInfo?) {
-            if (node == null) return
+        fun walkNative(node: AccessibilityNodeInfo?, depth: Int = 0) {
+            if (node == null || depth > 75) return
             val cls = node.className?.toString().orEmpty()
             if (cls.contains("WebView", ignoreCase = true)) {
                 webViewRoots += node
@@ -341,15 +357,15 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             }
             collectNode(node, nativeNodes, 120)
             for (i in 0 until node.childCount) {
-                walkNative(node.getChild(i))
+                walkNative(childAt(node, i), depth + 1)
             }
         }
 
-        fun walkWeb(node: AccessibilityNodeInfo?) {
-            if (node == null) return
+        fun walkWeb(node: AccessibilityNodeInfo?, depth: Int = 0) {
+            if (node == null || depth > 75) return
             collectNode(node, nativeNodes, 120)
             for (i in 0 until node.childCount) {
-                walkWeb(node.getChild(i))
+                walkWeb(childAt(node, i), depth + 1)
             }
         }
 
@@ -674,8 +690,29 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     val deadline = launchStart + maxOf(settleMs, 15000L)
                     while (System.currentTimeMillis() < deadline) {
                         checks++
+                        val evPkg = lastEventPackage
+                        val evMatches = if (targetPkg != null) {
+                            evPkg.equals(targetPkg, ignoreCase = true) ||
+                                evPkg.startsWith("$targetPkg.", ignoreCase = true) ||
+                                evPkg == "com.google.android.permissioncontroller" ||
+                                evPkg == "com.android.permissioncontroller" ||
+                                evPkg == "android"
+                        } else {
+                            evPkg.isNotBlank() && !evPkg.contains("launcher")
+                        }
+                        if (!evMatches) {
+                            val nowWait = System.currentTimeMillis()
+                            if (checks == 1 || checks % 10 == 0) {
+                                Log.d(
+                                    "OctodroidLaunch",
+                                    "iter=$checks elapsedMs=${nowWait - launchStart} target=${targetPkg ?: query} evPkg=$evPkg waiting=waiting_for_window_event",
+                                )
+                            }
+                            delay(40L)
+                            continue
+                        }
                         val root = rootInActiveWindow
-                        val curPkg = root?.packageName?.toString().orEmpty()
+                        val curPkg = root?.packageName?.toString().orEmpty().ifBlank { evPkg }
                         val now = System.currentTimeMillis()
                         val pkgReady = if (targetPkg != null) {
                             curPkg.equals(targetPkg, ignoreCase = true) ||
@@ -708,7 +745,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         } else {
                             activeSince = 0L
                         }
-                        delay(50L)
+                        delay(40L)
                     }
                     BridgeState.appendLog(
                         "launch '$query' -> ${targetPkg ?: query} ready=$ready checks=$checks waitMs=${System.currentTimeMillis() - launchStart}",
@@ -746,8 +783,21 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     val deadline = dispatchStart + maxOf(settleMs, 6000L)
                     while (System.currentTimeMillis() < deadline) {
                         checks++
+                        val evPkg = lastEventPackage
+                        val evChanged = evPkg.isNotBlank() && !evPkg.equals(prevPkg, ignoreCase = true)
+                        if (!evChanged && !prevInBrowser && !isBrowserPackage(evPkg)) {
+                            val nowWait = System.currentTimeMillis()
+                            if (checks == 1 || checks % 10 == 0) {
+                                Log.d(
+                                    "OctodroidOpenUrl",
+                                    "iter=$checks elapsedMs=${nowWait - dispatchStart} prevPkg=$prevPkg evPkg=$evPkg waiting=waiting_for_window_event",
+                                )
+                            }
+                            delay(40L)
+                            continue
+                        }
                         val root = rootInActiveWindow
-                        val curPkg = root?.packageName?.toString().orEmpty()
+                        val curPkg = root?.packageName?.toString().orEmpty().ifBlank { evPkg }
                         val now = System.currentTimeMillis()
                         val changedApp = curPkg.isNotBlank() && !curPkg.equals(prevPkg, ignoreCase = true)
                         val curInBrowser = isBrowserPackage(curPkg)
@@ -935,9 +985,18 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             }
         }
 
+        val actionCode = when {
+            ok -> "ok"
+            err.orEmpty().contains("scroll_failed") -> "scroll_failed"
+            err.orEmpty().contains("not found", ignoreCase = true) -> "not_found"
+            err.orEmpty().contains("timed out", ignoreCase = true) -> "timeout"
+            else -> "device_error"
+        }
+
         return ActionOutcome(
             ok = ok,
             action = type,
+            code = actionCode,
             error = err,
             matchedNodeId = matchedId,
             settledBy = settledBy,

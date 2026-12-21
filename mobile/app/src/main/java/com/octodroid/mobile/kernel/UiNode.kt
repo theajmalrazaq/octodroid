@@ -66,6 +66,7 @@ data class ActionTimings(
 data class ActionOutcome(
     val ok: Boolean,
     val action: String,
+    val code: String = "",
     val error: String? = null,
     val matchedNodeId: Int? = null,
     val settledBy: String = "none",
