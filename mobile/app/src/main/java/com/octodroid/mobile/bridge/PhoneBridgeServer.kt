@@ -22,7 +22,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -672,8 +674,21 @@ class PhoneBridgeServer(
                     val forceTier2 = rawTarget.contains("tier2=1") || rawTarget.contains("tier2=true")
                     val grid = rawTarget.contains("grid=1") || rawTarget.contains("grid=true")
                     val som = rawTarget.contains("som=1") || rawTarget.contains("som=true")
-                    val (snap, tier) = runBlocking { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
-                    val shot = runBlocking { svc.captureLazyScreenshot(grid = grid, som = som) }
+                    val (snapPair, shot) = runBlocking {
+                        coroutineScope {
+                            val snapJob = async(Dispatchers.IO) { svc.dumpSnapshotWithTier2(forceTier2 = forceTier2) }
+                            val shotJob = async(Dispatchers.IO) {
+                                svc.captureLazyScreenshot(
+                                    maxWidth = if (grid || som) 720 else 540,
+                                    quality = if (grid || som) 70 else 60,
+                                    grid = grid,
+                                    som = som,
+                                )
+                            }
+                            snapJob.await() to shotJob.await()
+                        }
+                    }
+                    val (snap, tier) = snapPair
                     val shotB64 = shot?.let { (bytes, _, _) ->
                         android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                     }.orEmpty()

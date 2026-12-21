@@ -1058,18 +1058,25 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }.getOrNull()
     }
 
+    private val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val screenshotLock = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var lastShotBytes: ByteArray? = null
+    @Volatile private var lastShotAtMs: Long = 0L
+    @Volatile private var lastShotW: Int = 0
+    @Volatile private var lastShotH: Int = 0
+    @Volatile private var lastShotKey: String = ""
+
     private suspend fun captureRawBitmap(maxWidth: Int = 720, mutable: Boolean = false): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         var raw: Bitmap? = null
-        // AccessibilityService.takeScreenshot is rate-limited (calling it again
-        // too soon fails with ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT). Retry
-        // briefly so repeated pixel/template/OCR probes don't silently lose
-        // canvas perception.
-        for (attempt in 0 until 4) {
+        // AccessibilityService.takeScreenshot is rate-limited (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT).
+        // Use a dedicated background executor so ARGB_8888 copy doesn't block the UI thread, and retry
+        // briefly only once on rate-limit errors.
+        for (attempt in 0 until 2) {
             val deferred = CompletableDeferred<Bitmap?>()
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                mainExecutor,
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val hw = screenshot.hardwareBuffer
@@ -1084,19 +1091,19 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     }
                 },
             )
-            val got = withTimeoutOrNull(1200L) { deferred.await() }
+            val got = withTimeoutOrNull(800L) { deferred.await() }
             if (got != null) {
                 raw = got
                 break
             }
-            if (attempt < 3) {
-                delay(200L)
+            if (attempt == 0) {
+                delay(120L)
             }
         }
         val captured = raw ?: return null
         return if (captured.width > maxWidth && maxWidth > 0) {
             val targetH = ((captured.height.toFloat() / captured.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(captured, maxWidth, targetH, true).also { captured.recycle() }
+            Bitmap.createScaledBitmap(captured, maxWidth, targetH, false).also { captured.recycle() }
         } else {
             captured
         }
@@ -1302,25 +1309,53 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     override suspend fun captureLazyScreenshot(maxWidth: Int, quality: Int, grid: Boolean, som: Boolean): Triple<ByteArray, Int, Int>? {
-        val (screenW, screenH) = getDisplaySize()
-        val needsMutable = grid || som
-        val scaled = captureRawBitmap(maxWidth = maxWidth, mutable = needsMutable) ?: return null
-        val finalBmp = if (needsMutable && !scaled.isMutable) {
-            scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
-        } else {
-            scaled
+        val cacheKey = "$maxWidth:$quality:$grid:$som"
+        val now = System.currentTimeMillis()
+        val cachedBytes = lastShotBytes
+        if (cachedBytes != null && lastShotKey == cacheKey && now - lastShotAtMs < 250L) {
+            return Triple(cachedBytes, lastShotW, lastShotH)
         }
-        if (grid) {
-            drawNormalizedGrid(finalBmp)
+        return screenshotLock.lock().let {
+            try {
+                val again = System.currentTimeMillis()
+                val fresh = lastShotBytes
+                if (fresh != null && lastShotKey == cacheKey && again - lastShotAtMs < 250L) {
+                    return@let Triple(fresh, lastShotW, lastShotH)
+                }
+                val (screenW, screenH) = getDisplaySize()
+                val needsMutable = grid || som
+                val scaled = captureRawBitmap(maxWidth = maxWidth, mutable = needsMutable)
+                    ?: return@let if (fresh != null && lastShotKey == cacheKey && again - lastShotAtMs < 2000L) {
+                        Triple(fresh, lastShotW, lastShotH)
+                    } else {
+                        null
+                    }
+                val finalBmp = if (needsMutable && !scaled.isMutable) {
+                    scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+                } else {
+                    scaled
+                }
+                if (grid) {
+                    drawNormalizedGrid(finalBmp)
+                }
+                if (som) {
+                    val nodes = if (lastRawNodes.isNotEmpty()) lastRawNodes.map { it.first } else dumpSnapshot().nodes
+                    drawSetOfMarks(finalBmp, nodes, screenW, screenH)
+                }
+                val out = ByteArrayOutputStream()
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
+                finalBmp.recycle()
+                val bytes = out.toByteArray()
+                lastShotBytes = bytes
+                lastShotAtMs = System.currentTimeMillis()
+                lastShotW = screenW
+                lastShotH = screenH
+                lastShotKey = cacheKey
+                Triple(bytes, screenW, screenH)
+            } finally {
+                screenshotLock.unlock()
+            }
         }
-        if (som) {
-            val nodes = if (lastRawNodes.isNotEmpty()) lastRawNodes.map { it.first } else dumpSnapshot().nodes
-            drawSetOfMarks(finalBmp, nodes, screenW, screenH)
-        }
-        val out = ByteArrayOutputStream()
-        finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
-        finalBmp.recycle()
-        return Triple(out.toByteArray(), screenW, screenH)
     }
 
     private fun drawSetOfMarks(bmp: Bitmap, nodes: List<UiNode>, screenW: Int, screenH: Int) {

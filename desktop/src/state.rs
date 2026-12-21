@@ -833,30 +833,38 @@ impl State {
         let p_stop = preview_stop;
         let p_fast = self.preview_fast.clone();
         let spawn_result = rune::task::spawn("live-screen", move || {
+            let mut tick: u32 = 0;
             loop {
                 if p_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let result = fetch_snapshot_tier2(&p_url, &p_token, false, false, false)
-                    .map(|(state, tier, bytes)| preview_data_from(state, tier, &bytes));
-                let failed = result.is_err();
-                Self::enqueue(
-                    &p_queue,
-                    &p_waker,
-                    UiEvent::Preview {
-                        device: p_name.clone(),
-                        result,
-                    },
-                );
                 let fast = p_fast.load(Ordering::Relaxed);
+                let mut failed = false;
+                // Keep approval polling snappy (every ~330ms while running), while spacing
+                // /snapshot requests (~990ms) so live preview never contends with the agent
+                // for Android's rate-limited takeScreenshot() API.
+                if !fast || tick % 3 == 0 {
+                    let result = fetch_snapshot_tier2(&p_url, &p_token, false, false, false)
+                        .map(|(state, tier, bytes)| preview_data_from(state, tier, &bytes));
+                    failed = result.is_err();
+                    Self::enqueue(
+                        &p_queue,
+                        &p_waker,
+                        UiEvent::Preview {
+                            device: p_name.clone(),
+                            result,
+                        },
+                    );
+                }
                 if fast {
                     let approval = fetch_pending_approval(&p_url, &p_token);
                     Self::enqueue(&p_queue, &p_waker, UiEvent::Approval { result: approval });
                 }
+                tick = tick.wrapping_add(1);
                 let sleep_slices = if failed {
-                    20 // ~2.0s backoff when offline / unreachable
+                    20 // ~2.2s backoff when offline / unreachable
                 } else if fast {
-                    3 // ~330ms while the agent is actively running
+                    3 // ~330ms loop tick (approvals every tick, preview every 3rd tick)
                 } else {
                     9 // ~990ms gentle live refresh while idle
                 };
