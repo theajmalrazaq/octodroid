@@ -1,0 +1,107 @@
+{
+  "source": "smolagents/android-control",
+  "split": "train",
+  "totalEpisodes": 25,
+  "domains": {
+    "messaging": {
+      "episodes": 2,
+      "medianSteps": 4.0,
+      "avgSteps": 4.0,
+      "actionShare": {
+        "click": 0.875,
+        "input_text": 0.125
+      },
+      "topBigrams": [
+        "click -> click",
+        "click -> input_text",
+        "input_text -> click"
+      ],
+      "topTrigrams": [
+        "click -> click -> click",
+        "click -> click -> input_text",
+        "click -> input_text -> click"
+      ],
+      "commonApps": []
+    },
+    "search-discovery": {
+      "episodes": 11,
+      "medianSteps": 5.0,
+      "avgSteps": 6.0,
+      "actionShare": {
+        "click": 0.5,
+        "open_app": 0.136,
+        "scroll": 0.136,
+        "input_text": 0.121,
+        "wait": 0.076,
+        "navigate_back": 0.03
+      },
+      "topBigrams": [
+        "click -> click",
+        "open_app -> click",
+        "input_text -> click",
+        "click -> input_text"
+      ],
+      "topTrigrams": [
+        "click -> click -> click",
+        "click -> input_text -> click",
+        "open_app -> click -> input_text"
+      ],
+      "commonApps": [
+        "CruiseDeals",
+        "Pinterest",
+        "Expedia",
+        "Evernote",
+        "Simple Habit"
+      ]
+    },
+    "text-input-forms": {
+      "episodes": 4,
+      "medianSteps": 5.5,
+      "avgSteps": 5.8,
+      "actionShare": {
+        "click": 0.87,
+        "wait": 0.087,
+        "input_text": 0.043
+      },
+      "topBigrams": [
+        "click -> click",
+        "click -> wait",
+        "wait -> click",
+        "click -> input_text"
+      ],
+      "topTrigrams": [
+        "click -> click -> click",
+        "click -> click -> wait",
+        "click -> wait -> click"
+      ],
+      "commonApps": []
+    },
+    "universal-navigation": {
+      "episodes": 8,
+      "medianSteps": 3.5,
+      "avgSteps": 5.8,
+      "actionShare": {
+        "click": 0.587,
+        "scroll": 0.304,
+        "wait": 0.043,
+        "open_app": 0.022,
+        "navigate_back": 0.022,
+        "input_text": 0.022
+      },
+      "topBigrams": [
+        "click -> click",
+        "scroll -> scroll",
+        "click -> scroll",
+        "scroll -> click"
+      ],
+      "topTrigrams": [
+        "click -> click -> click",
+        "scroll -> scroll -> scroll",
+        "click -> scroll -> scroll"
+      ],
+      "commonApps": [
+        "DeviantArt"
+      ]
+    }
+  }
+}

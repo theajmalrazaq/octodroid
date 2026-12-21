@@ -2,7 +2,58 @@
 //! (notably Google AndroidControl's accessibility-tree + action-space design), fast
 //! on-device OCR, and deterministic JSON action batches.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+const SKILL_PRIORS_JSON: &str = include_str!("../../assets/android_control_skill_priors.json");
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct DomainPrior {
+    episodes: u32,
+    median_steps: f64,
+    avg_steps: f64,
+    action_share: BTreeMap<String, f64>,
+    top_bigrams: Vec<String>,
+    top_trigrams: Vec<String>,
+    common_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SkillPriorsFile {
+    source: String,
+    split: String,
+    total_episodes: u32,
+    domains: BTreeMap<String, DomainPrior>,
+}
+
+fn loaded_priors() -> &'static SkillPriorsFile {
+    static PRIORS: OnceLock<SkillPriorsFile> = OnceLock::new();
+    PRIORS.get_or_init(|| serde_json::from_str(SKILL_PRIORS_JSON).unwrap_or_default())
+}
+
+fn format_domain_prior(skill_id: &str) -> Option<String> {
+    let file = loaded_priors();
+    let p = file.domains.get(skill_id)?;
+    let mut actions: Vec<(&String, &f64)> = p.action_share.iter().collect();
+    actions.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let action_str = actions
+        .into_iter()
+        .take(5)
+        .map(|(k, v)| format!("{k} {:.0}%", v * 100.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut lines = vec![format!(
+        "Episode priors ({} n={} of {} total from {}): median {:.1} steps, avg {:.1} steps; actions: {}.",
+        skill_id, p.episodes, file.total_episodes, file.source, p.median_steps, p.avg_steps, action_str
+    )];
+    if !p.top_trigrams.is_empty() {
+        lines.push(format!("Common patterns: {}.", p.top_trigrams.join(" | ")));
+    }
+    Some(lines.join("\n"))
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Skill {
@@ -244,13 +295,17 @@ complete(true, \"concise result\") when done or complete(false, \"reason\") if b
         }
     }
 
-    // Full content only for retrieved domain skills
+    // Full content only for retrieved domain skills (plus mined episode priors if present)
     for s in domain_selected {
         out.push_str("\n## ");
         out.push_str(s.name);
         out.push('\n');
         out.push_str(s.body);
         out.push('\n');
+        if let Some(prior) = format_domain_prior(s.id) {
+            out.push_str(&prior);
+            out.push('\n');
+        }
     }
 
     if !experience_hints.trim().is_empty() {
@@ -307,10 +362,12 @@ mod tests {
             "com.whatsapp",
             "",
         );
-        // Selected domain skill body is included
+        // Selected domain skill body + real mined episode prior are included
         assert!(prompt.contains("Distinguish the unsent composer input"));
-        // Unrelated domain skill bodies are NOT included
+        assert!(prompt.contains("Episode priors (messaging"));
+        // Unrelated domain skill bodies and priors are NOT included
         assert!(!prompt.contains("Check storage/media permission prompts"));
+        assert!(!prompt.contains("Episode priors (search-discovery"));
         // Compact index stays present
         assert!(prompt.contains("Available domain skills (loaded on demand)"));
     }
