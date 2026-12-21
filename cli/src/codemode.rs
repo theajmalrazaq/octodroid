@@ -1004,6 +1004,7 @@ struct Runtime<'a> {
     max_observations: u32,
     ticks: u64,
     max_ticks: u64,
+    deadline: Instant,
     batch: bool,
     pending: Vec<PendingAction>,
     defer_action: bool,
@@ -1013,6 +1014,7 @@ struct Runtime<'a> {
 const MAX_TICKS: u64 = 50_000;
 const MAX_LOOP_ITERS: u64 = 200;
 pub const MAX_OBSERVATIONS: u32 = 40;
+pub const MAX_SCRIPT_MS: u64 = 60_000;
 
 impl<'a> Runtime<'a> {
     fn tick(&mut self) -> Result<(), String> {
@@ -1021,6 +1023,12 @@ impl<'a> Runtime<'a> {
             return Err(format!(
                 "Script exceeded execution limit ({})",
                 self.max_ticks
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(format!(
+                "Script timed out after {} ms",
+                MAX_SCRIPT_MS
             ));
         }
         Ok(())
@@ -1469,39 +1477,55 @@ impl<'a> Runtime<'a> {
                     .unwrap_or_default();
                 Ok(SVal::Array(ids))
             }
-            "click" => {
-                let idx = match args.first() {
-                    Some(SVal::Str(label)) => self.find_index(label)?,
-                    _ => num_arg(0)?,
-                };
-                if idx <= 0.0 {
-                    let target = args.first().map(|v| v.display()).unwrap_or_default();
-                    return Err(format!("click target '{target}' not found"));
+            "click" => match args.first() {
+                Some(SVal::Str(label)) => {
+                    let sel = label.trim().to_string();
+                    if sel.is_empty() {
+                        return Err("click requires non-empty selector".to_string());
+                    }
+                    Ok(SVal::Bool(
+                        self.action("click", json!({ "type": "click", "selector": sel }))?,
+                    ))
                 }
-                Ok(SVal::Bool(self.indexed_action("click", idx, None)?))
-            }
-            "long_click" => {
-                let idx = match args.first() {
-                    Some(SVal::Str(label)) => self.find_index(label)?,
-                    _ => num_arg(0)?,
-                };
-                if idx <= 0.0 {
-                    let target = args.first().map(|v| v.display()).unwrap_or_default();
-                    return Err(format!("long_click target '{target}' not found"));
+                _ => {
+                    let idx = num_arg(0)?;
+                    Ok(SVal::Bool(self.indexed_action("click", idx, None)?))
                 }
-                Ok(SVal::Bool(self.indexed_action("long_click", idx, None)?))
-            }
+            },
+            "long_click" => match args.first() {
+                Some(SVal::Str(label)) => {
+                    let sel = label.trim().to_string();
+                    if sel.is_empty() {
+                        return Err("long_click requires non-empty selector".to_string());
+                    }
+                    Ok(SVal::Bool(self.action(
+                        "long_click",
+                        json!({ "type": "long_click", "selector": sel }),
+                    )?))
+                }
+                _ => {
+                    let idx = num_arg(0)?;
+                    Ok(SVal::Bool(self.indexed_action("long_click", idx, None)?))
+                }
+            },
             "fill" => {
-                let idx = match args.first() {
-                    Some(SVal::Str(label)) => self.find_index(label)?,
-                    _ => num_arg(0)?,
-                };
-                if idx <= 0.0 {
-                    let target = args.first().map(|v| v.display()).unwrap_or_default();
-                    return Err(format!("fill target '{target}' not found"));
-                }
                 let text = str_arg(1)?;
-                Ok(SVal::Bool(self.indexed_action("fill", idx, Some(&text))?))
+                match args.first() {
+                    Some(SVal::Str(label)) => {
+                        let sel = label.trim().to_string();
+                        if sel.is_empty() {
+                            return Err("fill requires non-empty selector".to_string());
+                        }
+                        Ok(SVal::Bool(self.action(
+                            "fill",
+                            json!({ "type": "fill", "selector": sel, "text": text }),
+                        )?))
+                    }
+                    _ => {
+                        let idx = num_arg(0)?;
+                        Ok(SVal::Bool(self.indexed_action("fill", idx, Some(&text))?))
+                    }
+                }
             }
             "scroll_to" => {
                 let target = str_arg(0)?;
@@ -1619,8 +1643,19 @@ impl<'a> Runtime<'a> {
                     .first()
                     .and_then(|v| v.as_num().ok())
                     .unwrap_or(1000.0)
-                    .clamp(50.0, 10_000.0);
-                self.backend.sleep_ms(ms as u64);
+                    .clamp(50.0, 10_000.0) as u64;
+                let remaining = self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if remaining == 0 {
+                    return Err(format!("Script timed out after {} ms", MAX_SCRIPT_MS));
+                }
+                let sleep_for = ms.min(remaining);
+                self.backend.sleep_ms(sleep_for);
+                if Instant::now() >= self.deadline {
+                    return Err(format!("Script timed out after {} ms", MAX_SCRIPT_MS));
+                }
                 Ok(SVal::Bool(true))
             }
             "wait_for_text" => {
@@ -2208,6 +2243,7 @@ impl<'a> CodeSession<'a> {
             max_observations: max_observations.max(1),
             ticks: 0,
             max_ticks: MAX_TICKS,
+            deadline: Instant::now() + Duration::from_millis(MAX_SCRIPT_MS),
             batch,
             pending: Vec::new(),
             defer_action: false,
@@ -2787,24 +2823,52 @@ mod tests {
     }
 
     #[test]
-    fn string_selectors_and_scroll_to_resolve_at_runtime() {
-        let st = screen(&["Display", "Search"]);
-        let mut backend = fake(vec![st.clone(), st.clone(), st.clone()]);
+    fn string_selectors_send_directly_to_act_with_zero_observes() {
+        struct CountingFake {
+            observes: usize,
+            acts: Vec<Json>,
+        }
+        impl AgentBackend for CountingFake {
+            fn observe(&mut self) -> Result<ScreenState, String> {
+                self.observes += 1;
+                Ok(screen(&[]))
+            }
+            fn act(&mut self, action: &Json) -> Result<Json, String> {
+                self.acts.push(action.clone());
+                Ok(json!({ "ok": true, "error": null, "diffText": "" }))
+            }
+            fn sleep_ms(&mut self, _ms: u64) {}
+        }
+        let st = screen(&[]);
+        let mut backend = CountingFake {
+            observes: 0,
+            acts: Vec::new(),
+        };
         let code = r#"
-            click("Display");
+            click("A");
+            click("B");
             fill("Search", "wifi");
+            long_click("Item");
             scroll_to("About", "down");
         "#;
         let out = execute_code_opts(&mut backend, &st, code, 10, false);
         assert!(out.ok, "{:?}", out.error);
-        assert_eq!(out.actions.len(), 3);
-        assert_eq!(out.actions[0].tool, "click");
-        assert_eq!(out.actions[1].tool, "fill");
-        assert_eq!(out.actions[2].tool, "scroll_to");
-        assert_eq!(out.actions[2].action["selector"], "About");
+        assert_eq!(backend.observes, 0, "string selectors must not fetch /nodes");
+        assert_eq!(backend.acts.len(), 5);
+        assert_eq!(backend.acts[0]["selector"], "A");
+        assert_eq!(backend.acts[2]["selector"], "Search");
+        assert_eq!(backend.acts[2]["text"], "wifi");
+        assert_eq!(backend.acts[3]["type"], "long_click");
+        assert_eq!(backend.acts[4]["type"], "scroll_to");
+    }
 
-        let miss = execute_code_opts(&mut backend, &st, r#"click("Nope");"#, 10, false);
-        assert!(!miss.ok);
-        assert!(miss.error.unwrap_or_default().contains("not found"));
+    #[test]
+    fn script_timeout_stops_execution_cleanly() {
+        let st = screen(&["Go"]);
+        let mut backend = fake(vec![st.clone()]);
+        let mut session = CodeSession::new(&mut backend, &st, 10, 10, false);
+        session.rt.deadline = Instant::now();
+        let err = session.exec_source("while (true) { wait(10000); }").unwrap_err();
+        assert!(err.contains("timed out"), "got: {err}");
     }
 }

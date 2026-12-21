@@ -743,7 +743,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     var ready = false
                     var checks = 0
                     var lastSignalAt = 0L
-                    val deadline = dispatchStart + maxOf(settleMs, 10000L)
+                    val deadline = dispatchStart + maxOf(settleMs, 6000L)
                     while (System.currentTimeMillis() < deadline) {
                         checks++
                         val root = rootInActiveWindow
