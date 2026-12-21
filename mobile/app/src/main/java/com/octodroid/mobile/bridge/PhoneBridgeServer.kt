@@ -628,6 +628,22 @@ class PhoneBridgeServer(
                         .map { (name, pkg) -> BridgeAppEntry(name = name, packageName = pkg) }
                     writeJson(output, 200, json.encodeToString(BridgeAppsResponse(ok = true, apps = apps)), keepAlive = keepAlive)
                 }
+                method == "GET" && path == "/apps/icon" -> {
+                    val pkg = parseQueryParam(rawTarget, "pkg")?.trim().orEmpty()
+                    val png = if (pkg.isEmpty()) null else svc.getAppIconPng(pkg, 64)
+                    if (png == null || png.isEmpty()) {
+                        writeJson(output, 404, """{"ok":false,"error":"Icon not found"}""", keepAlive = keepAlive)
+                    } else {
+                        writeBytes(
+                            output,
+                            200,
+                            "image/png",
+                            png,
+                            extraHeaders = mapOf("Cache-Control" to "max-age=3600"),
+                            keepAlive = keepAlive,
+                        )
+                    }
+                }
                 method == "GET" && path == "/nodes" -> {
                     val forceTier2 = rawTarget.contains("tier2=1") || rawTarget.contains("tier2=true")
                     val textFilter = parseQueryParam(rawTarget, "text")?.trim().orEmpty()

@@ -65,6 +65,7 @@ interface ScreenController {
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
+    fun getAppIconPng(packageName: String, sizePx: Int = 64): ByteArray? = null
     suspend fun dumpSnapshotWithTier2(forceTier2: Boolean = false): Pair<ScreenSnapshot, Int> =
         dumpSnapshot(interactiveOnly = false, viewportOnly = true) to 1
     suspend fun captureLazyScreenshot(maxWidth: Int = 720, quality: Int = 75, grid: Boolean = false, som: Boolean = false): Triple<ByteArray, Int, Int>? = null
@@ -1028,6 +1029,33 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
         cachedApps = list
         return list
+    }
+
+    private val appIconCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+
+    override fun getAppIconPng(packageName: String, sizePx: Int): ByteArray? {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return null
+        appIconCache[pkg]?.let { return it }
+        return runCatching {
+            val drawable = packageManager.getApplicationIcon(pkg)
+            val bitmap = android.graphics.Bitmap.createBitmap(
+                sizePx,
+                sizePx,
+                android.graphics.Bitmap.Config.ARGB_8888,
+            )
+            val canvas = android.graphics.Canvas(bitmap)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            val out = java.io.ByteArrayOutputStream()
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            bitmap.recycle()
+            val bytes = out.toByteArray()
+            if (bytes.isNotEmpty() && appIconCache.size < 256) {
+                appIconCache[pkg] = bytes
+            }
+            bytes
+        }.getOrNull()
     }
 
     private suspend fun captureRawBitmap(maxWidth: Int = 720, mutable: Boolean = false): Bitmap? {
