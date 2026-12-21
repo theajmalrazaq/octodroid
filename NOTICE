@@ -14,39 +14,52 @@ Third-Party Components and Attribution
    Source:   https://github.com/mnotgod96/AppAgent
    License:  MIT
    Copyright (c) 2023 Jiaxuan Liu.
-   `cli/src/ui.rs` adopts the ranked candidate elements with rich failure
+   `desktop/src/core/ui.rs` adopts the ranked candidate elements with rich failure
    diagnostics approach instead of a bare "element not found" error (MIT).
 
 2. Mobile-Agent
    Source:   https://github.com/X-PLUG/MobileAgent
    License:  MIT
    Copyright (c) 2022 mPLUG.
-   `cli/src/ui.rs` adopts the ranked candidate elements and rich failure
+   `desktop/src/core/ui.rs` adopts the ranked candidate elements and rich failure
    diagnostics approach (MIT).
 
 3. DroidRun / MobileRun
    Source:   https://github.com/droidrun/mobilerun
    License:  MIT
    Copyright (c) 2025 Niels Schmidt.
-   `cli/src/ui.rs` adopts the structured accessibility tree view and 0-1000
+   `desktop/src/core/ui.rs` adopts the structured accessibility tree view and 0-1000
    normalized coordinate convention for UI state representation (MIT).
 
-4. OmniParser icon detector (optional, NOT bundled)
+4. Google AndroidControl
+   Source:   https://github.com/google-research/google-research/tree/master/android_control
+   License:  Apache-2.0
+   Octodroid's built-in skills (`desktop/src/core/skills.rs` and
+   `skills/octodroid/SKILL.md`) are inspired by the public AndroidControl action space
+   (click, long_press, scroll, open_app, input_text, navigate_home, navigate_back, wait)
+   and its accessibility-tree + screenshot observation design.
+
+5. Rune (desktop UI runtime)
+   Source:   https://github.com/anomalyco/rune
+   License:  Apache-2.0 / MIT (see upstream repository)
+   Octodroid Desktop is built with Rune, rune-kit, and the OpenCode theme.
+
+6. OmniParser icon detector (optional, NOT bundled)
    Source:   https://huggingface.co/microsoft/OmniParser-v2.0/tree/main/icon_detect
    Project:  https://github.com/microsoft/OmniParser
    License:  AGPL-3.0 (YOLOv8 based `icon_detect` weights)
    Copyright Microsoft Corporation.
    Octodroid does not ship these weights. `mobile/scripts/fetch-icon-detect.sh`
-   downloads them only when the user explicitly opts in, for use by
-   `octodroid ui --tier2`. The downloaded model remains under AGPL-3.0 and is
-   not covered by Octodroid's Apache-2.0 licence. OmniParser also publishes an
-   MIT-licensed detector (`icon_detect_v3`), but it uses a different
-   architecture and is not compatible with the current ONNX decoder.
+   downloads them only when the user explicitly opts in, for Android tier-2 vision.
+   The downloaded model remains under AGPL-3.0 and is not covered by Octodroid's
+   Apache-2.0 licence. OmniParser also publishes an MIT-licensed detector
+   (`icon_detect_v3`), but it uses a different architecture and is not compatible with
+   the current ONNX decoder.
 
-5. Google ARTEMIS
+7. Google ARTEMIS
    Source:   https://github.com/google/artemis
    License:  Apache-2.0
-   Techniques adapted into `mobile/` and `cli/`: API 33+ batched node prefetch
-   (`FLAG_PREFETCH_DESCENDANTS_HYBRID`), visibility and viewport-bounds clipping,
-   recursion depth cap, `TYPE_WINDOW_STATE_CHANGED` package caching, atomic
+   Techniques adapted into `mobile/` and `desktop/src/core/`: API 33+ batched node
+   prefetch (`FLAG_PREFETCH_DESCENDANTS_HYBRID`), visibility and viewport-bounds
+   clipping, recursion depth cap, `TYPE_WINDOW_STATE_CHANGED` package caching, atomic
    `/snapshot` (tree + screenshot), and structured action error codes.

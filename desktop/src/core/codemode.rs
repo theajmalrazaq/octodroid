@@ -3,8 +3,8 @@
 // The model emits a small JavaScript-like program per turn. Programs can call
 // device tools directly, inspect the fresh indexed UI tree, loop, branch and
 // complete the task without returning to the model for every action.
-use crate::backend::AgentBackend;
-use crate::ui::ScreenState;
+use super::backend::AgentBackend;
+use super::ui::ScreenState;
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -315,6 +315,224 @@ fn stmt_source(stmt: &Stmt) -> String {
         Stmt::Empty => ";".to_string(),
     };
     text.chars().take(140).collect()
+}
+
+pub fn is_side_effect_free_statement(source: &str) -> bool {
+    let Ok(tokens) = tokenize(source) else {
+        return true;
+    };
+    for token in tokens {
+        if let Tok::Ident(name) = token {
+            match name.as_str() {
+                "click" | "long_click" | "fill" | "tap" | "tap_pct" | "drag" | "swipe"
+                | "launch" | "open_url" | "press" | "press_key" | "ask_human" | "complete" => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn is_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn lookahead_after_brace(src: &str, from: usize) -> Option<bool> {
+    let bytes = src.as_bytes();
+    let mut index = from;
+    let mut in_line = false;
+    let mut in_block = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_line {
+            if byte == b'\n' {
+                in_line = false;
+            }
+            index += 1;
+            continue;
+        }
+        if in_block {
+            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+                in_block = false;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            in_line = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            in_block = true;
+            index += 2;
+            continue;
+        }
+        if byte == b';' {
+            return Some(false);
+        }
+        if is_ident_char(byte) {
+            let start = index;
+            while index < bytes.len() && is_ident_char(bytes[index]) {
+                index += 1;
+            }
+            let token = &src[start..index];
+            if token == "else" {
+                return Some(true);
+            }
+            if "else".starts_with(token) && index == bytes.len() {
+                return None;
+            }
+            return Some(false);
+        }
+        return Some(false);
+    }
+    None
+}
+
+fn next_statement_end(src: &str, final_chunk: bool) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut index = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if line_comment {
+            if byte == b'\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            if byte == b'*' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+                block_comment = false;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(active) = quote {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            line_comment = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            block_comment = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' || byte == b'`' {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            b'[' => brackets += 1,
+            b']' => brackets -= 1,
+            b'{' => braces += 1,
+            b'}' => {
+                braces -= 1;
+                if parens <= 0 && brackets <= 0 && braces <= 0 {
+                    parens = 0;
+                    brackets = 0;
+                    braces = 0;
+                    match lookahead_after_brace(src, index + 1) {
+                        Some(true) => {}
+                        Some(false) => return Some(index + 1),
+                        None => {
+                            if final_chunk {
+                                return Some(index + 1);
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            b';' => {
+                if parens <= 0 && brackets <= 0 && braces <= 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if final_chunk && !src.trim().is_empty() {
+        return Some(src.len());
+    }
+    None
+}
+
+#[derive(Default)]
+pub struct StatementSplitter {
+    buffer: String,
+}
+
+impl StatementSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn drain(&mut self, final_chunk: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            let trimmed = self.buffer.trim_start();
+            if trimmed.len() != self.buffer.len() {
+                self.buffer = trimmed.to_string();
+            }
+            if self.buffer.trim().is_empty() {
+                self.buffer.clear();
+                break;
+            }
+            let Some(end) = next_statement_end(&self.buffer, final_chunk) else {
+                break;
+            };
+            let statement = self.buffer[..end].trim().to_string();
+            let rest = self.buffer[end..].trim_start().to_string();
+            self.buffer = rest;
+            if !statement.is_empty() && statement != ";" {
+                out.push(statement);
+            }
+        }
+        out
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.buffer.push_str(chunk);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        self.drain(true)
+    }
 }
 
 struct Parser {
@@ -1172,7 +1390,7 @@ impl<'a> Runtime<'a> {
         self.dirty = true;
     }
 
-    fn node_value(n: &crate::ui::UiNode) -> SVal {
+    fn node_value(n: &super::ui::UiNode) -> SVal {
         let mut map = BTreeMap::new();
         map.insert("index".into(), SVal::Num(n.id as f64));
         map.insert("label".into(), SVal::Str(n.label.clone()));
@@ -1217,8 +1435,8 @@ impl<'a> Runtime<'a> {
         SVal::Object(map)
     }
 
-    fn label_matches(node: &crate::ui::UiNode, needle_lower: &str) -> bool {
-        crate::ui::node_matches_text(node, needle_lower)
+    fn label_matches(node: &super::ui::UiNode, needle_lower: &str) -> bool {
+        super::ui::node_matches_text(node, needle_lower)
     }
 
     fn find_index(&mut self, needle: &str) -> Result<f64, String> {
@@ -1498,12 +1716,12 @@ impl<'a> Runtime<'a> {
                     .state
                     .as_ref()
                     .map(|st| {
-                        let matches: Vec<&crate::ui::UiNode> = st
+                        let matches: Vec<&super::ui::UiNode> = st
                             .nodes
                             .iter()
                             .filter(|n| Self::label_matches(n, &needle))
                             .collect();
-                        let mut ordered: Vec<&crate::ui::UiNode> = matches
+                        let mut ordered: Vec<&super::ui::UiNode> = matches
                             .iter()
                             .copied()
                             .filter(|n| !n.editable)
@@ -2330,6 +2548,27 @@ impl<'a> CodeSession<'a> {
         }
     }
 
+    pub fn exec_stream_statement(&mut self, source: &str) -> Result<bool, String> {
+        let value = self.exec_source(source)?;
+        match value {
+            SVal::Bool(false) => Ok(false),
+            _ => Ok(true),
+        }
+    }
+
+    pub fn fail(&mut self, error: String, statement: Option<String>) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+        if self.rt.failed_statement.is_none() {
+            self.rt.failed_statement = statement;
+        }
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.rt.completion.is_some()
+    }
+
     pub fn finish(mut self) -> CodeOutcome {
         if self.error.is_none() {
             if let Some(value) = self.vars.get("result") {
@@ -2411,7 +2650,6 @@ pub fn execute_code_opts(
     )
 }
 
-#[cfg(test)]
 pub fn execute_code_with_limits(
     backend: &mut dyn AgentBackend,
     initial_state: &ScreenState,
@@ -2457,7 +2695,7 @@ pub fn execute_code_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{NodeBounds, UiNode};
+    use crate::core::ui::{NodeBounds, UiNode};
     use std::collections::VecDeque;
 
     fn node(id: u32, cls: &str, label: &str, clickable: bool) -> UiNode {

@@ -1,63 +1,77 @@
 # Octodroid Quick Start
 
-Get the Android app running, pair the Rust CLI, and give any AI agent (Claude Code, Codex, Antigravity, Cursor) one fast command to drive the phone. Zero LLM API keys, zero MCP tool bloat, zero hardcoded app recipes. For all commands and flags, see [CLI Reference](CLI.md).
+Get the Android app running, pair it with the Octodroid desktop app, add your own model key, and let the agent drive the phone.
 
 ## 1. Install the Android app
 
-Download `octodroid-mobile.apk` from [GitHub Releases](https://github.com/theajmalrazaq/octodroid/releases), install it on your Android phone, and enable **Octodroid** under **Settings → Accessibility**.
+Build `mobile/app/build/outputs/apk/debug/app-debug.apk` (or download a release APK if published), install it on your Android phone, and enable **Octodroid** under **Settings → Accessibility**.
 
 On Android 13+, open **App Info → ⋮ → Allow restricted settings** before enabling the accessibility service.
 
-## 2. Build & pair the CLI
+Start the bridge in the app and note the **bridge URL** (`http://127.0.0.1:8765` over `adb reverse` / USB forwarding, or the phone's Wi-Fi URL) and the **pairing token**.
+
+## 2. Build and launch the desktop app
+
+Requirements: Rust 1.99.1+ and a Linux desktop with X11 and/or Wayland.
 
 ```bash
-cargo install --path cli
-octodroid pair http://<PHONE_IP>:18999 <TOKEN>   # or paste the pair command shown in the app
-octodroid status
+cd desktop
+cargo run --release
 ```
 
-The app displays the pair command after you tap **Start**. Pairing is saved to `~/.octodroid_bridge.json` (permissions `0600` on Unix), and the CLI auto-starts a local keep-alive daemon on first use.
-
-Pairing tokens are per-device and managed from the CLI: `octodroid tokens list`, `octodroid tokens create <label> --app <pkg>`, `octodroid tokens rotate`, `octodroid tokens revoke <id>`; `octodroid scope set <pkg>...` restricts which apps the bridge may act in; `octodroid audit` inspects the on-device audit log. Payment, send/publish, and install actions show a **Deny / Allow** prompt on the phone before running.
-
-## 3. Drive the phone
+Headless/Qt-free UI snapshots for development:
 
 ```bash
-octodroid do 'launch("Settings"); scroll_to("Display", "down"); click("Display");'
-octodroid dump
-octodroid ui --json
+cargo run -- --snap /tmp/octodroid-agent.png --scene agent --size 1180x800
+cargo run -- --snap /tmp/octodroid-devices.png --scene devices --size 1180x800
+cargo run -- --tree /tmp/octodroid-tree.txt --scene agent
 ```
 
-Each `octodroid do` call executes 1–5 complete OctoScript steps on the phone, resolves labels like `"Display"` or `"Search"` at runtime, and returns `{ok, error, failedStatement, logs, actions, screen}` in **one** response (compact screen after `launch`/`open_url` or failure, compact diff otherwise).
+## 3. Pair your phone
 
-For canvas/game screens use `octodroid ui --tier2` or `octodroid canvas`; for sparse screens the app merges OCR/detector nodes tagged with source and confidence.
+Open **Devices** in the desktop app and fill in:
 
-## 4. Use with an AI agent
+- **Name** — e.g. `Pixel 9`
+- **Bridge URL** — e.g. `http://127.0.0.1:8765`
+- **Pairing token** — from the Android app
+- **ADB serial (optional)** — only needed for multi-device USB forwarding
 
-Copy the skill into your agent's skills directory:
+Press **Add device**, then **Test**. Devices are stored in `~/.octodroid_bridge.json` with permissions `0600`.
 
-```bash
-mkdir -p ~/.agents/skills/octodroid
-cp skills/octodroid/SKILL.md ~/.agents/skills/octodroid/SKILL.md
-```
+## 4. Add your LLM key
 
-Use `~/.agents/skills` for OpenCode/Antigravity, `~/.claude/skills` for Claude Code, or `~/.codex/skills` for Codex.
+Open **Settings** and pick a provider preset (OpenAI, Groq, Google Gemini, OpenRouter, TokenRouter, DeepSeek, Mistral, xAI, Together AI, Ollama, LM Studio, or a custom endpoint). Paste your API key and press **Save changes**.
 
-## Build & test from source
+- Keys are stored locally in `~/.config/octodroid/config.json` with mode `0600`.
+- Hosted providers also read standard environment variables (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TOKENROUTER_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`).
+- Local/custom providers can run without a key.
+- Adjust model, vision screenshots, fast on-device OCR, max steps, temperature, custom instructions, and safe-automation guardrails on the same page.
 
-```bash
-# Rust CLI
-cd cli && cargo test && cargo build --release
+## 5. Drive the phone
 
-# Android app (JDK 17, Android SDK 35, Gradle 8.10+)
-cd mobile && gradle testDebugUnitTest assembleDebug
-```
+On **Agent**, you get a chat-style workspace: type a message such as:
+
+> Open Settings, scroll to Battery, turn on Battery Saver, then go back home.
+
+Press **Send** (or Enter). The chat thread shows your message, then Octodroid's thinking and deterministic action batches with expandable details. The right sidebar streams the phone screen live while the agent works, alongside timing metrics (TTFT, tokens/s, steps, actions, elapsed). Use **New chat** to start a fresh conversation.
+
+Built-in skills on the **Skills** page shape the agent's behavior and can be toggled on or off at any time.
 
 ## Repository layout
 
 ```text
 mobile/     Android app: accessibility kernel, bridge server, overlay, tier-2 vision, tests
-cli/        Native Rust CLI: `octodroid do` runner, OctoScript interpreter, bridge HTTP client, UI commands
-skills/     Minimal generic agent skill (`skills/octodroid/SKILL.md`)
-docs/       Quick start and CLI reference
+desktop/    Native Linux desktop app (Rust + Rune): GUI, deterministic agent loop, fast OCR, live screen preview, bridge client
+skills/     AndroidControl-inspired skill reference used by the desktop app
+docs/       Quick start guide
+```
+
+## Tests
+
+```bash
+# Desktop core (config, devices, deterministic actions, skills, providers, streaming)
+cd desktop && cargo test
+
+# Android app (JDK 17, Android SDK 35, Gradle 8.10+)
+cd mobile && gradle testDebugUnitTest assembleDebug
 ```

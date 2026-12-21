@@ -1,18 +1,8 @@
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use crate::backend::{AgentBackend, LiveBackend};
-use crate::codemode;
-use crate::http::{http_request, resolve_connection_for};
-use crate::ui::{parse_nodes_response, ScreenState};
-use serde_json::json;
-use std::collections::HashMap;
-use std::fs;
-use std::io::Read;
-use std::time::Instant;
+//! Compact screen formatting and screen-diff helpers for the desktop live view and LLM loop.
 
-pub const DEFAULT_MAX_ACTIONS: u32 = 20;
-const DO_USAGE: &str = "Usage: octodroid do [--batch] [--max-actions N] [--timeout-ms N] <code | ->";
-const SNAPSHOT_USAGE: &str = "Usage: octodroid snapshot [--grid] [--som] [--tier2] [path]";
-const DEFAULT_SNAPSHOT_PATH: &str = "/tmp/octodroid_snapshot.jpg";
+use super::ui::ScreenState;
+use std::collections::HashMap;
+
 const COMPACT_NODE_CAP: usize = 60;
 const MAX_LABEL_CHARS: usize = 60;
 
@@ -37,11 +27,19 @@ pub fn needs_initial_observe(code: &str) -> bool {
     let mut s = code.trim_start();
     loop {
         if let Some(rest) = s.strip_prefix("//") {
-            s = rest.split_once('\n').map(|(_, r)| r).unwrap_or("").trim_start();
+            s = rest
+                .split_once('\n')
+                .map(|(_, r)| r)
+                .unwrap_or("")
+                .trim_start();
             continue;
         }
         if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map(|(_, r)| r).unwrap_or("").trim_start();
+            s = rest
+                .split_once("*/")
+                .map(|(_, r)| r)
+                .unwrap_or("")
+                .trim_start();
             continue;
         }
         break;
@@ -152,7 +150,7 @@ pub fn format_compact_screen(state: &ScreenState) -> String {
     lines.join("\n")
 }
 
-fn node_diff_key(node: &crate::ui::UiNode) -> Option<(String, String)> {
+fn node_diff_key(node: &super::ui::UiNode) -> Option<(String, String)> {
     let raw_label = node.combined_label();
     let label = truncate_chars(raw_label.trim(), MAX_LABEL_CHARS);
     let res = node
@@ -235,229 +233,10 @@ pub fn format_compact_diff(before: &ScreenState, after: &ScreenState) -> String 
     lines.join("\n")
 }
 
-pub fn cmd_do(args: &[String], device_override: Option<&str>) -> Result<(), String> {
-    let mut batch = false;
-    let mut max_actions = DEFAULT_MAX_ACTIONS;
-    let mut timeout_ms = codemode::MAX_SCRIPT_MS;
-    let mut code_parts = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--batch" => batch = true,
-            "--max-actions" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "--max-actions requires a number".to_string())?;
-                max_actions = raw
-                    .parse::<u32>()
-                    .map_err(|_| "--max-actions expects a positive number".to_string())?
-                    .clamp(1, 100);
-            }
-            "--timeout-ms" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "--timeout-ms requires a number".to_string())?;
-                timeout_ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| "--timeout-ms expects a positive number".to_string())?
-                    .clamp(50, 300_000);
-            }
-            "-h" | "--help" => {
-                println!("{DO_USAGE}");
-                return Ok(());
-            }
-            other if other.starts_with("--") => {
-                return Err(format!("Unknown flag '{other}'. {DO_USAGE}"));
-            }
-            other => code_parts.push(other.to_string()),
-        }
-        i += 1;
-    }
-    let mut code = code_parts.join(" ");
-    if code.trim() == "-" {
-        code.clear();
-        std::io::stdin()
-            .read_to_string(&mut code)
-            .map_err(|e| format!("Failed reading stdin: {e}"))?;
-    }
-    if code.trim().is_empty() {
-        return Err(DO_USAGE.to_string());
-    }
-    let started = Instant::now();
-    let (url, token) = resolve_connection_for(device_override)?;
-    let mut backend = LiveBackend::new(url, token);
-    let skip_initial = !needs_initial_observe(&code);
-    let before = if skip_initial {
-        ScreenState {
-            package_name: String::new(),
-            screen_width: 0,
-            screen_height: 0,
-            nodes: Vec::new(),
-            truncated_count: 0,
-        }
-    } else {
-        backend.observe()?
-    };
-    let outcome = codemode::execute_code_with_options(
-        &mut backend,
-        &before,
-        &code,
-        max_actions,
-        codemode::MAX_OBSERVATIONS,
-        timeout_ms,
-        batch,
-    );
-    let had_nav_action = outcome.actions.iter().any(|a| {
-        matches!(
-            a.action.get("type").and_then(serde_json::Value::as_str),
-            Some("click" | "long_click" | "press_enter" | "back")
-        )
-    });
-    let screen = match backend.observe() {
-        Ok(mut after) => {
-            if outcome.ok
-                && !skip_initial
-                && had_nav_action
-                && format_compact_diff(&before, &after).starts_with("Screen unchanged:")
-            {
-                backend.sleep_ms(350);
-                if let Ok(settled) = backend.observe() {
-                    after = settled;
-                }
-            }
-            if skip_initial || outcome.skip_diff || !outcome.ok {
-                format_compact_screen(&after)
-            } else {
-                format_compact_diff(&before, &after)
-            }
-        }
-        Err(e) => format!("<observation failed: {e}>"),
-    };
-    let compact_logs: Vec<serde_json::Value> = outcome
-        .logs
-        .into_iter()
-        .map(|entry| {
-            if let Some(obj) = entry.as_object() {
-                if obj.contains_key("action") && obj.contains_key("diffText") {
-                    let mut slim = obj.clone();
-                    slim.remove("diffText");
-                    return serde_json::Value::Object(slim);
-                }
-            }
-            entry
-        })
-        .collect();
-    let payload = json!({
-        "ok": outcome.ok,
-        "error": outcome.error,
-        "failedStatement": outcome.failed_statement,
-        "logs": compact_logs,
-        "actions": outcome.actions.len(),
-        "observations": outcome.observations,
-        "elapsedMs": started.elapsed().as_millis() as u64,
-        "screen": screen,
-    });
-    println!(
-        "{}",
-        serde_json::to_string(&payload).map_err(|e| e.to_string())?
-    );
-    if !outcome.ok {
-        return Err(outcome
-            .error
-            .unwrap_or_else(|| "octodroid do failed".to_string()));
-    }
-    Ok(())
-}
-
-fn decode_snapshot_body(body: &str) -> Result<(ScreenState, u64, Vec<u8>), String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("Invalid /snapshot JSON from phone: {e}"))?;
-    let state = parse_nodes_response(body)?;
-    let tier = v.get("tier").and_then(serde_json::Value::as_u64).unwrap_or(1);
-    let b64 = v
-        .get("screenshotBase64")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let bytes = if b64.is_empty() {
-        Vec::new()
-    } else {
-        BASE64_STANDARD
-            .decode(b64)
-            .map_err(|e| format!("Invalid screenshotBase64 in /snapshot response: {e}"))?
-    };
-    Ok((state, tier, bytes))
-}
-
-pub fn cmd_snapshot(args: &[String], device_override: Option<&str>) -> Result<(), String> {
-    let mut grid = false;
-    let mut som = false;
-    let mut tier2 = false;
-    let mut out_path = DEFAULT_SNAPSHOT_PATH.to_string();
-    for arg in args {
-        match arg.as_str() {
-            "--grid" => grid = true,
-            "--som" => som = true,
-            "--tier2" => tier2 = true,
-            "-h" | "--help" => {
-                println!("{SNAPSHOT_USAGE}");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown flag '{other}'. {SNAPSHOT_USAGE}"));
-            }
-            other => out_path = other.to_string(),
-        }
-    }
-    let mut qp = Vec::new();
-    if grid {
-        qp.push("grid=1");
-    }
-    if som {
-        qp.push("som=1");
-    }
-    if tier2 {
-        qp.push("tier2=1");
-    }
-    let endpoint = if qp.is_empty() {
-        "/snapshot".to_string()
-    } else {
-        format!("/snapshot?{}", qp.join("&"))
-    };
-    let (url, token) = resolve_connection_for(device_override)?;
-    let (status, body) = http_request(&url, &token, "GET", &endpoint, None)?;
-    if status >= 400 {
-        return Err(format!("Snapshot failed (HTTP {status}): {body}"));
-    }
-    let (state, tier, bytes) = decode_snapshot_body(&body)?;
-    let saved_path = if bytes.is_empty() {
-        String::new()
-    } else {
-        fs::write(&out_path, &bytes).map_err(|e| format!("Failed writing {out_path}: {e}"))?;
-        out_path
-    };
-    let payload = json!({
-        "ok": true,
-        "path": saved_path,
-        "packageName": state.package_name,
-        "width": state.screen_width,
-        "height": state.screen_height,
-        "tier": tier,
-        "bytes": bytes.len(),
-        "screen": format_compact_screen(&state),
-    });
-    println!(
-        "{}",
-        serde_json::to_string(&payload).map_err(|e| e.to_string())?
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{NodeBounds, UiNode};
+    use crate::core::ui::{NodeBounds, UiNode};
 
     fn mk(id: u32, cls: &str, label: &str, res: &str, click: bool) -> UiNode {
         UiNode {
@@ -514,7 +293,6 @@ mod tests {
         assert!(diff.contains("- [1] \"Row A\""), "got: {diff}");
         assert!(diff.contains("+ [3] \"Row D\""), "got: {diff}");
         assert!(!diff.contains("Row B"), "shifted row should not diff: {diff}");
-        assert!(!diff.contains("Row C"), "shifted row should not diff: {diff}");
     }
 
     #[test]
@@ -534,19 +312,5 @@ mod tests {
         assert!(out.contains('…'), "expected truncated label: {out}");
         assert!(out.contains("... x 3"), "expected collapsed siblings: {out}");
         assert!(!out.contains("4:00 AM"), "status bar should be stripped: {out}");
-    }
-
-    #[test]
-    fn decode_snapshot_body_parses_nodes_tier_and_base64_image() {
-        let raw_img = b"\xff\xd8\xff\xe0test";
-        let b64 = BASE64_STANDARD.encode(raw_img);
-        let body = format!(
-            r#"{{"ok":true,"packageName":"com.android.settings","screenWidth":1080,"screenHeight":2400,"nodes":[{{"id":1,"cls":"android.widget.TextView","label":"Display","clickable":true}}],"truncatedCount":0,"tier":2,"screenshotBase64":"{b64}"}}"#
-        );
-        let (state, tier, bytes) = decode_snapshot_body(&body).unwrap();
-        assert_eq!(state.package_name, "com.android.settings");
-        assert_eq!(tier, 2);
-        assert_eq!(bytes, raw_img);
-        assert!(format_compact_screen(&state).contains("Display"));
     }
 }

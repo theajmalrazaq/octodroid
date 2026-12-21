@@ -1,0 +1,531 @@
+//! Phone bridge backend: observation, batched actions and screenshot capture.
+
+use super::http::{http_request, http_request_raw};
+use super::timing::BackendTiming;
+use super::ui::{self, ScreenState};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn act_error(value: &Value) -> Option<String> {
+    if let Some(err) = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    if let Some(outcomes) = value.get("outcomes").and_then(Value::as_array) {
+        for outcome in outcomes {
+            if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
+                return outcome
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+fn act_failed_index(value: &Value) -> Option<u64> {
+    if let Some(index) = value
+        .get("failedIndex")
+        .or_else(|| value.get("failed_index"))
+        .and_then(Value::as_u64)
+    {
+        return Some(index);
+    }
+    let outcomes = value.get("outcomes").and_then(Value::as_array)?;
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Some(index as u64);
+        }
+    }
+    None
+}
+
+fn compact_outcome(value: &Value) -> Value {
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "ok": ok,
+        "error": error,
+        "diffText": truncate(diff, 300),
+    })
+}
+
+fn field_u64(value: &Value, camel: &str, snake: &str) -> Option<u64> {
+    value
+        .get(camel)
+        .and_then(Value::as_u64)
+        .or_else(|| value.get(snake).and_then(Value::as_u64))
+}
+
+fn act_timings(value: &Value) -> (u64, u64) {
+    let mut settle = field_u64(value, "settleMs", "settle_ms");
+    let mut diff = field_u64(value, "diffMs", "diff_ms");
+    if let Some(timings) = value.get("timings") {
+        if settle.is_none() {
+            settle = field_u64(timings, "settleMs", "settle_ms");
+        }
+        if diff.is_none() {
+            diff = field_u64(timings, "diffMs", "diff_ms");
+        }
+    }
+    if settle.is_none() || diff.is_none() {
+        let mut total_settle = 0u64;
+        let mut total_diff = 0u64;
+        if let Some(outcomes) = value.get("outcomes").and_then(Value::as_array) {
+            for outcome in outcomes {
+                if let Some(timings) = outcome.get("timings") {
+                    if let Some(ms) = field_u64(timings, "settleMs", "settle_ms") {
+                        total_settle = total_settle.saturating_add(ms);
+                    }
+                    if let Some(ms) = field_u64(timings, "diffMs", "diff_ms") {
+                        total_diff = total_diff.saturating_add(ms);
+                    }
+                }
+            }
+        }
+        if settle.is_none() {
+            settle = Some(total_settle);
+        }
+        if diff.is_none() {
+            diff = Some(total_diff);
+        }
+    }
+    (settle.unwrap_or(0), diff.unwrap_or(0))
+}
+
+fn act_code(value: &Value, ok: bool, error: Option<&str>) -> String {
+    if let Some(code) = value
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| o.get("ok").and_then(Value::as_bool) != Some(true))
+                .or_else(|| arr.last())
+        })
+        .and_then(|o| o.get("code"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return code.to_string();
+    }
+    if ok {
+        return "ok".to_string();
+    }
+    let e = error.unwrap_or("").to_lowercase();
+    if e.contains("scroll_failed") {
+        "scroll_failed".to_string()
+    } else if e.contains("not found") {
+        "not_found".to_string()
+    } else if e.contains("timed out") {
+        "timeout".to_string()
+    } else if e.contains("scope") || e.contains("safety confirmation") {
+        "security_blocked".to_string()
+    } else {
+        "device_error".to_string()
+    }
+}
+
+pub trait AgentBackend {
+    fn observe(&mut self) -> Result<ScreenState, String>;
+    fn observe_ocr(&mut self) -> Result<ScreenState, String> {
+        self.observe()
+    }
+    fn observe_snapshot(&mut self, force_ocr: bool) -> Result<(ScreenState, Vec<u8>), String> {
+        let state = if force_ocr {
+            self.observe_ocr()?
+        } else {
+            self.observe()?
+        };
+        let bytes = self.screenshot().unwrap_or_default();
+        Ok((state, bytes))
+    }
+    fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let state = self.observe()?;
+        let needle_lower = needle.to_lowercase();
+        if state
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            Ok(Some(state))
+        } else {
+            Ok(None)
+        }
+    }
+    fn act(&mut self, action: &Value) -> Result<Value, String>;
+    fn act_batch(&mut self, actions: &[Value], _fast_batch: bool) -> Result<Value, String> {
+        let mut outcomes = Vec::new();
+        let mut failed_index = Value::Null;
+        let mut error: Option<String> = None;
+        let mut last_diff = String::new();
+        for (index, action) in actions.iter().enumerate() {
+            let result = match self.act(action) {
+                Ok(value) => value,
+                Err(e) => json!({ "ok": false, "error": e, "diffText": "" }),
+            };
+            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(diff) = result.get("diffText").and_then(Value::as_str) {
+                last_diff = diff.to_string();
+            }
+            if !ok {
+                if error.is_none() {
+                    error = result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                failed_index = json!(index);
+            }
+            outcomes.push(result);
+            if !ok {
+                break;
+            }
+        }
+        Ok(json!({
+            "ok": failed_index.is_null(),
+            "error": error,
+            "outcomes": outcomes,
+            "failedIndex": failed_index,
+            "diffText": last_diff,
+        }))
+    }
+    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
+        Err("screenshots are not supported by this backend".to_string())
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn take_timing(&mut self) -> BackendTiming {
+        BackendTiming::default()
+    }
+}
+
+pub struct LiveBackend {
+    pub url: String,
+    pub token: String,
+    empty_observations: u32,
+    pending_timing: BackendTiming,
+}
+
+impl LiveBackend {
+    pub fn new(url: String, token: String) -> Self {
+        Self {
+            url,
+            token,
+            empty_observations: 0,
+            pending_timing: BackendTiming::default(),
+        }
+    }
+
+    fn observe_untimed(&mut self, force_ocr: bool) -> Result<ScreenState, String> {
+        let state = ui::fetch_state_opts(&self.url, &self.token, force_ocr)?;
+        if force_ocr || !state.nodes.is_empty() {
+            self.empty_observations = 0;
+            return Ok(state);
+        }
+        self.empty_observations = self.empty_observations.saturating_add(1);
+        if self.empty_observations >= 2 {
+            if let Ok(tier2) = ui::fetch_state_opts(&self.url, &self.token, true) {
+                if !tier2.nodes.is_empty() {
+                    return Ok(tier2);
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    fn observe_text_untimed(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let needle_lower = needle.to_lowercase();
+        let filtered = ui::fetch_state_filtered(&self.url, &self.token, needle)?;
+        if !filtered
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            return Ok(None);
+        }
+        let full = self.observe_untimed(false)?;
+        if full
+            .nodes
+            .iter()
+            .any(|n| ui::node_matches_text(n, &needle_lower))
+        {
+            Ok(Some(full))
+        } else {
+            Ok(Some(filtered))
+        }
+    }
+
+    fn post_act(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
+        let payload = json!({
+            "actions": actions,
+            "fastBatch": fast_batch,
+            "verbose": false,
+        })
+        .to_string();
+        let started = Instant::now();
+        let http_result = http_request(&self.url, &self.token, "POST", "/act", Some(&payload));
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.act_http_ms = self.pending_timing.act_http_ms.saturating_add(elapsed);
+        self.pending_timing.act_requests = self.pending_timing.act_requests.saturating_add(1);
+        let (status, body) = http_result?;
+        if status >= 400 {
+            return Err(format!("HTTP {status}: {}", truncate(&body, 300)));
+        }
+        let value: Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid /act response: {e}"))?;
+        let (settle_ms, diff_ms) = act_timings(&value);
+        self.pending_timing.settle_ms = self.pending_timing.settle_ms.saturating_add(settle_ms);
+        self.pending_timing.diff_ms = self.pending_timing.diff_ms.saturating_add(diff_ms);
+        let executed = value
+            .get("outcomes")
+            .and_then(Value::as_array)
+            .map(|outcomes| outcomes.len() as u32)
+            .unwrap_or(actions.len() as u32);
+        self.pending_timing.actions = self.pending_timing.actions.saturating_add(executed);
+        Ok(value)
+    }
+}
+
+impl AgentBackend for LiveBackend {
+    fn observe(&mut self) -> Result<ScreenState, String> {
+        let started = Instant::now();
+        let result = self.observe_untimed(false);
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        result
+    }
+
+    fn observe_ocr(&mut self) -> Result<ScreenState, String> {
+        let started = Instant::now();
+        let result = self.observe_untimed(true);
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        result
+    }
+
+    fn observe_snapshot(&mut self, force_ocr: bool) -> Result<(ScreenState, Vec<u8>), String> {
+        let started = Instant::now();
+        let result = fetch_snapshot_tier2(&self.url, &self.token, false, false, force_ocr)
+            .map(|(state, _tier, bytes)| (state, bytes));
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        if let Ok((ref state, _)) = result {
+            if state.nodes.is_empty() {
+                self.empty_observations = self.empty_observations.saturating_add(1);
+            } else {
+                self.empty_observations = 0;
+            }
+        }
+        result
+    }
+
+    fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
+        let started = Instant::now();
+        let result = self.observe_text_untimed(needle);
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        result
+    }
+
+    fn act(&mut self, action: &Value) -> Result<Value, String> {
+        let value = self.post_act(std::slice::from_ref(action), false)?;
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = act_error(&value);
+        let code = act_code(&value, ok, error.as_deref());
+        let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
+        Ok(json!({
+            "ok": ok,
+            "code": code,
+            "error": error,
+            "diffText": truncate(diff, 600),
+        }))
+    }
+
+    fn act_batch(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
+        let value = self.post_act(actions, fast_batch)?;
+        let mut outcomes = Vec::new();
+        if let Some(raw) = value.get("outcomes").and_then(Value::as_array) {
+            for outcome in raw {
+                outcomes.push(compact_outcome(outcome));
+            }
+        }
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = act_error(&value);
+        let failed_index = match act_failed_index(&value) {
+            Some(index) => json!(index),
+            None => Value::Null,
+        };
+        let diff = value.get("diffText").and_then(Value::as_str).unwrap_or("");
+        Ok(json!({
+            "ok": ok,
+            "error": error,
+            "outcomes": outcomes,
+            "failedIndex": failed_index,
+            "diffText": truncate(diff, 600),
+        }))
+    }
+
+    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
+        let (status, _w, _h, bytes) =
+            http_request_raw(&self.url, &self.token, "GET", "/screenshot?grid=1", None)?;
+        if status >= 400 {
+            return Err(format!(
+                "Screenshot failed (HTTP {status}): {}",
+                truncate(&String::from_utf8_lossy(&bytes), 200)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn take_timing(&mut self) -> BackendTiming {
+        std::mem::take(&mut self.pending_timing)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PendingApproval {
+    pub id: String,
+    pub prompt: String,
+    pub category: String,
+    pub reason: String,
+    pub action: String,
+    pub package_name: String,
+    pub created_at: u64,
+}
+
+/// Fetch the oldest pending HITL approval from the phone bridge, if the agent is paused on one.
+pub fn fetch_pending_approval(url: &str, token: &str) -> Result<Option<PendingApproval>, String> {
+    let (status, body) = http_request(url, token, "GET", "/approvals/pending", None)?;
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", truncate(&body, 200)));
+    }
+    let value: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid /approvals/pending response: {e}"))?;
+    let first = value
+        .get("pending")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .cloned();
+    match first {
+        Some(item) => serde_json::from_value::<PendingApproval>(item)
+            .map(Some)
+            .map_err(|e| format!("Invalid pending approval: {e}")),
+        None => Ok(None),
+    }
+}
+
+/// Send the desktop Approve/Reject decision for a pending HITL approval.
+pub fn send_approval_decision(
+    url: &str,
+    token: &str,
+    id: &str,
+    approve: bool,
+) -> Result<(), String> {
+    let payload = json!({ "id": id, "approve": approve }).to_string();
+    let (status, body) = http_request(url, token, "POST", "/approvals/decision", Some(&payload))?;
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", truncate(&body, 220)));
+    }
+    let value: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid approval response: {e}"))?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Approval could not be resolved")
+            .to_string());
+    }
+    if value.get("resolved").and_then(Value::as_bool) == Some(false) {
+        return Err("Approval expired or was already resolved".to_string());
+    }
+    Ok(())
+}
+
+/// Check `/health` for a paired device and return the raw health payload.
+pub fn check_health(url: &str, token: &str) -> Result<Value, String> {
+    let (status, body) = http_request(url, token, "GET", "/health", None)?;
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", truncate(&body, 200)));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid /health response: {e}"))
+}
+
+/// Fetch a fresh `/snapshot` (nodes + screenshot bytes). When `force_tier2` is set, the
+/// phone's on-device ML Kit OCR is merged into the accessibility tree in the same round trip.
+pub fn fetch_snapshot_tier2(
+    url: &str,
+    token: &str,
+    grid: bool,
+    som: bool,
+    force_tier2: bool,
+) -> Result<(ScreenState, u64, Vec<u8>), String> {
+    use base64::Engine as _;
+    let mut qp = Vec::new();
+    if grid {
+        qp.push("grid=1");
+    }
+    if som {
+        qp.push("som=1");
+    }
+    if force_tier2 {
+        qp.push("tier2=1");
+    }
+    let endpoint = if qp.is_empty() {
+        "/snapshot".to_string()
+    } else {
+        format!("/snapshot?{}", qp.join("&"))
+    };
+    let (status, body) = http_request(url, token, "GET", &endpoint, None)?;
+    if status >= 400 {
+        return Err(format!("Snapshot failed (HTTP {status}): {body}"));
+    }
+    let v: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid /snapshot JSON from phone: {e}"))?;
+    let state = ui::parse_nodes_response(&body)?;
+    let tier = v.get("tier").and_then(Value::as_u64).unwrap_or(1);
+    let b64 = v
+        .get("screenshotBase64")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let bytes = if b64.is_empty() {
+        Vec::new()
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Invalid screenshotBase64 in /snapshot response: {e}"))?
+    };
+    Ok((state, tier, bytes))
+}
+
+/// Fetch a fresh `/snapshot` (nodes + screenshot bytes).
+pub fn fetch_snapshot(
+    url: &str,
+    token: &str,
+    grid: bool,
+    som: bool,
+) -> Result<(ScreenState, u64, Vec<u8>), String> {
+    fetch_snapshot_tier2(url, token, grid, som, false)
+}

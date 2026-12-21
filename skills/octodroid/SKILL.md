@@ -1,43 +1,63 @@
 ---
-name: octodroid
-description: Control any Android app via the single `octodroid do` CLI command. Zero LLM keys, zero MCP tool bloat, zero per-app skills.
+name: octodroid-android-control
+description: AndroidControl-inspired deterministic actions, fast OCR, and live screen reading for Octodroid Desktop.
 ---
 
-# Octodroid
+# Octodroid AndroidControl skill
 
-Use `octodroid do "<code>"` to run 1–5 complete steps on the phone via OctoScript and get `{ok, error, failedStatement, logs, actions, screen}` in **one** call (compact screen/diff included).
+This reference mirrors the **AndroidControl deterministic actions** built into Octodroid
+Desktop (`Skills → AndroidControl deterministic actions`). It is based on Google's public
+AndroidControl research: reason from an accessibility tree plus OCR/screen observations,
+emit a short deterministic action batch, and verify the resulting screen before continuing.
 
-- Skip `dump` when the target label is obvious: `click("Display")`, `fill("Search", "wifi")`, and `scroll_to("About")` resolve at runtime on the device.
-- Only call `octodroid dump` on an unknown screen, and `octodroid snapshot [path] [--grid] [--som] [--tier2]` (atomic screen + JPEG in one call) when the accessibility tree is sparse (games, canvas, heavy WebViews).
-- Use `octodroid do --batch "..."` to group consecutive taps/fills into one `/act` request, and `--timeout-ms N` to override the 20s script deadline.
-- Every action log includes `code` (`ok`, `not_found`, `timeout`, `scroll_failed`, `security_blocked`, `device_error`, `skipped`); scripts abort after 2 consecutive failed actions unless handled (`if (!click("A")) { click("B"); }`).
+## Observations
 
-## Universal UI patterns (works on any app)
+- `/snapshot` returns the accessibility tree and a screenshot in one round trip; the desktop
+  sidebar streams phone frames live while the agent runs.
+- The phone's fast on-device ML Kit OCR (`tier2=1`) adds OCR text nodes when the tree is
+  sparse or fast OCR is enabled. OCR nodes look like `[14] TextView "Sign in" [ocr 0.85]`.
+- Prefer accessibility labels, resource ids, and OCR text over coordinates. Node ids change
+  after every action — never reuse old ids after the tree changes.
+- Call the `look` tool for a fresh full-screen/OCR observation whenever a diff is unclear.
 
-- **Search beats scrolling:** look for a Search icon/field before scrolling long lists.
-- **Lists:** use `scroll_to("Target", "down")`; on `scroll_failed reason=end_of_list|no_change`, read `visible=[...]` and try the opposite direction, search, or a different tab.
-- **Forms:** fill visible fields, check the returned `screen` for `Save`/`Done`/`OK`, and use `press("hide_keyboard")` if the button is covered.
-- **Dialogs & popups:** dismiss benign banners (`Not now`, `Stay on web`); call `ask_human(reason)` for login, CAPTCHA, 2FA, permissions, payments, sends, or deletes.
-- **Unknown screens:** check `octodroid apps` to find package/app names, and `press("back")` to recover from dead ends.
+## Action space → `actions` tool
 
-## Examples
+Call `actions` with a JSON array of 1–5 actions (max 8). Batches run fail-fast in one
+batched `/act` request.
 
-```bash
-octodroid do 'launch("Settings"); click("Display");'
-octodroid do 'fill("Search", "wifi"); press("enter");'
-octodroid do 'for (const t of ["Save", "Done", "OK"]) { const id = find(t); if (id) { click(id); break; } }'
-octodroid do 'let tries = 0; while (tries < 3) { tries++; if (find("OK")) { click("OK"); break; } wait(300); }'
-octodroid do 'scroll_to("About", "down"); log(`opened screen`);'
-```
+| AndroidControl | `actions` JSON |
+| --- | --- |
+| CLICK | `{"action":"click","target":"#12"}` or `{"action":"click","target":"Display"}` |
+| LONG_PRESS | `{"action":"long_press","target":"#12"}` |
+| SCROLL | `{"action":"scroll","direction":"down"}` / `{"action":"scroll_to","target":"About"}` |
+| OPEN_APP | `{"action":"open_app","target":"Settings"}` |
+| INPUT_TEXT | `{"action":"input_text","target":"Search","text":"wifi"}` |
+| NAVIGATE_HOME | `{"action":"navigate_home"}` |
+| NAVIGATE_BACK | `{"action":"navigate_back"}` |
+| WAIT | `{"action":"wait","timeout_ms":500}` / `{"action":"wait_for_text","target":"Save"}` |
 
-## Builtins
+Extra deterministic helpers: `press` (`enter`/`back`/`home`/`recents`/`hide_keyboard`),
+`wait_gone`, `open_url`, `tap` (`x`/`y`/`percent`), `drag` (`path`/`duration_ms`),
+`dismiss`, and `ask_human` (`reason`). Selectors accept node indices (`#12`), labels,
+resource ids (`id:search`), OCR text (`ocr:Sign in`), and spatial forms
+(`edit:below:Email`).
 
-- `launch(app)`, `open_url(url)`, `press("back"|"home"|"recents"|"enter"|"hide_keyboard")`
-- `click(label_or_id)`, `long_click(label_or_id)`, `fill(label_or_id, text)`
-- `scroll("up"|"down")`, `scroll_to(label, "up"|"down"?)`, `tap(x, y)`, `tap_pct(x, y)`, `drag(x1, y1, x2, y2, ms?)`
-- `find(label)`, `find_all(label)`, `ui()`/`observe()`, `wait(ms)`, `wait_for_text(text, timeoutMs?)`, `log(val)`, `ask_human(reason)`
-- Syntax: `let`/`const`, `if`/`else`, `for`, `for...of`, `for...in`, `while`, `break`/`continue`, template strings `` `${x}` ``, `.length`/`.push`/`.includes`/`.indexOf`/`.slice`/`.join`/`.toLowerCase`/`.trim` (no closures/arrows).
+## Agent loop
 
-## Safety
+1. Read the observation/diff (accessibility tree + fast OCR nodes).
+2. Pick one small, verifiable next goal.
+3. Call `actions` with the deterministic action list.
+4. Verify the returned screen diff; call `look` if something is unexpected.
+5. Call `complete(true, "concise result")` when done, or `complete(false, "reason")` /
+   `{"action":"ask_human","reason":"..."}` if blocked.
 
-Never bypass phone-side prompts. Use `ask_human(reason)` before payments, sends, deletes, installs, logins, or permission grants.
+## Safe automation
+
+- Never confirm payments, purchases, money transfers, or subscription checkouts.
+- Never send messages/emails/posts or submit third-party forms without explicit user
+  instruction in the current task.
+- Never install apps, accept unknown APKs, or change account/security settings without
+  asking a human.
+- Read system dialogs before dismissing or accepting them.
+- If an action fails twice for the same reason, stop, report what you see, and ask for help.
+- Never print API keys or pairing tokens in messages.

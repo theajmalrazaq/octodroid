@@ -252,14 +252,14 @@ fn fetch_state_endpoint(
     token: &str,
     endpoint: &str,
 ) -> Result<ScreenState, String> {
-    let (status, body) = crate::http_request(base_url, token, "GET", endpoint, None)?;
+    let (status, body) = super::http::http_request(base_url, token, "GET", endpoint, None)?;
     if status == 200 {
         if let Ok(state) = parse_nodes_response(&body) {
             return Ok(state);
         }
     }
     // Older mobile builds don't have /nodes yet; fall back to /dump parsing.
-    let (dump_status, dump_body) = crate::http_request(base_url, token, "GET", "/dump", None)?;
+    let (dump_status, dump_body) = super::http::http_request(base_url, token, "GET", "/dump", None)?;
     if dump_status >= 400 {
         return Err(format!(
             "Could not read UI state (HTTP {dump_status}): {}",
@@ -269,7 +269,7 @@ fn fetch_state_endpoint(
     let state = parse_formatted_dump(&dump_body);
     if state.nodes.is_empty() {
         return Err(
-            "Phone returned no structured nodes. Rebuild/install the latest Android app for /nodes, or run `octodroid dump` first."
+            "Phone returned no structured nodes. Rebuild/install the latest Android app for /nodes, or open the Octodroid Android app."
                 .to_string(),
         );
     }

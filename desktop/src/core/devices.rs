@@ -308,7 +308,7 @@ pub fn cmd_devices(args: &[String]) -> Result<(), String> {
         "status" => {
             let mut results = Vec::new();
             for (name, p) in &cfg.devices {
-                let res = crate::http_request(&p.url, &p.token, "GET", "/health", None);
+                let res = super::http::http_request(&p.url, &p.token, "GET", "/health", None);
                 match res {
                     Ok((status, body)) => {
                         let parsed: serde_json::Value =

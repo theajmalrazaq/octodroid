@@ -1,38 +1,13 @@
-// HTTP transport: direct keep-alive requests plus daemon forwarding.
-use crate::daemon::{daemon_or_direct, DaemonReply};
-use crate::devices;
+//! Direct HTTP transport to the Octodroid Android bridge (no background daemon).
+
 use std::env;
+use std::io::Read;
 use std::process;
 use std::time::Duration;
 
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+pub type RawHttpResult = Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String>;
 
-pub(crate) fn resolve_connection_for(
-    device_override: Option<&str>,
-) -> Result<(String, String), String> {
-    let dev = devices::resolve_device(device_override)?;
-    Ok((dev.url, dev.token))
-}
-
-pub(crate) type RawHttpResult = Result<(u16, Option<u32>, Option<u32>, Vec<u8>), String>;
-
-pub(crate) fn normalize_base_url(url: &str) -> String {
+pub fn normalize_base_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
@@ -65,23 +40,14 @@ fn try_adb_forward_for_localhost(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn http_timeout_secs() -> u64 {
+pub fn http_timeout_secs() -> u64 {
     env::var("OCTODROID_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(300)
 }
 
-pub(crate) fn daemon_response_timeout() -> Option<Duration> {
-    let secs = http_timeout_secs();
-    if secs == 0 {
-        None
-    } else {
-        Some(Duration::from_secs(secs.saturating_add(5)))
-    }
-}
-
-pub(crate) fn build_agent() -> ureq::Agent {
+pub fn build_agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10));
@@ -92,7 +58,7 @@ pub(crate) fn build_agent() -> ureq::Agent {
     builder.build()
 }
 
-pub(crate) fn http_request_raw_with_agent(
+pub fn http_request_raw_with_agent(
     agent: &ureq::Agent,
     base_url: &str,
     token: &str,
@@ -149,35 +115,7 @@ pub(crate) fn http_request_raw_with_agent(
     Ok((status, sw, sh, bytes))
 }
 
-pub(crate) fn http_request_raw(
-    base_url: &str,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> RawHttpResult {
-    match daemon_or_direct(base_url, token, method, path, body, true)? {
-        DaemonReply::Raw(raw) => Ok((raw.status, raw.screen_width, raw.screen_height, raw.bytes)),
-        DaemonReply::Json { .. } => {
-            Err("Protocol error: daemon returned JSON body for raw request".to_string())
-        }
-    }
-}
-
-pub(crate) fn http_request_with_agent(
-    agent: &ureq::Agent,
-    base_url: &str,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    let (status, _sw, _sh, bytes) =
-        http_request_raw_with_agent(agent, base_url, token, method, path, body)?;
-    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
-}
-
-pub(crate) fn direct_http_raw(
+pub fn http_request_raw(
     base_url: &str,
     token: &str,
     method: &str,
@@ -188,32 +126,43 @@ pub(crate) fn direct_http_raw(
     http_request_raw_with_agent(&agent, base_url, token, method, path, body)
 }
 
-/// Direct request helper used by unit tests to avoid touching a live daemon.
-#[allow(dead_code)]
-pub(crate) fn http_request_direct(
+pub fn http_request(
     base_url: &str,
     token: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let agent = build_agent();
     let (status, _sw, _sh, bytes) =
-        http_request_raw_with_agent(&agent, base_url, token, method, path, body)?;
+        http_request_raw(base_url, token, method, path, body)?;
     Ok((status, String::from_utf8_lossy(&bytes).to_string()))
 }
 
-pub(crate) fn http_request(
-    base_url: &str,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    match daemon_or_direct(base_url, token, method, path, body, false)? {
-        DaemonReply::Json { status, body } => Ok((status, body)),
-        DaemonReply::Raw(_) => {
-            Err("Protocol error: daemon returned raw body for JSON request".to_string())
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
         }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_base_urls() {
+        assert_eq!(normalize_base_url("192.168.1.5:18999/"), "http://192.168.1.5:18999");
+        assert_eq!(normalize_base_url(" https://x.test/ "), "https://x.test");
     }
 }
