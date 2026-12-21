@@ -43,11 +43,65 @@ pub fn page(s: &State, k: &Kit) -> El {
     }
 
     body = body
+        .child(usb_setup_card(s, k))
         .child(device_list(s, k))
         .child(add_device(s, k))
         .child(help_card(s, k));
 
     scroll_page("devices-scroll", body, k)
+}
+
+fn usb_setup_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let busy = s.usb_setup_busy;
+    let inner = row()
+        .key("usb-setup-body")
+        .w_full()
+        .padding(16.0)
+        .gap(14.0)
+        .center_y()
+        .child(
+            col()
+                .key("usb-setup-icon")
+                .size(38.0, 38.0)
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(1.0, c.border_muted)
+                .center()
+                .child(icon(&oc::LINK, 17.0).color(c.text_accent)),
+        )
+        .child(
+            col()
+                .key("usb-setup-copy")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("USB Quick Setup (Recommended)")
+                        .key("usb-setup-title")
+                        .font(widgets::CARD_TITLE)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("One click to forward port 18999, allow restricted settings, enable Accessibility, and open Octodroid on your connected phone or emulator.")
+                        .key("usb-setup-desc")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new(if busy { "Setting up…" } else { "Set up via USB" })
+                .variant(ButtonVariant::Submit)
+                .icon(&oc::LINK)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.setup_usb_phone())
+                .build(k)
+                .key("usb-setup-btn"),
+        );
+
+    widgets::card(k, "usb-setup-card", inner)
 }
 
 fn device_list(s: &State, k: &Kit) -> El {

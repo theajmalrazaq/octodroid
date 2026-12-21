@@ -196,6 +196,53 @@ pub fn uninstall_app(preferred_serial: Option<&str>, package: &str) -> Result<St
     Ok(format!("Uninstalled {pkg} from {serial}."))
 }
 
+/// One-click USB setup: forwards the bridge port, allows restricted settings, enables
+/// Octodroid's Accessibility Service, and launches the mobile app.
+pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<String, String> {
+    let serial = resolve_adb_serial(preferred_serial)?;
+    run_adb(Some(&serial), &["forward", "tcp:18999", "tcp:18999"])?;
+    // ACCESS_RESTRICTED_SETTINGS only exists on Android 13+; ignore errors on older APIs.
+    let _ = run_adb(
+        Some(&serial),
+        &[
+            "shell",
+            "appops",
+            "set",
+            "com.octodroid.mobile",
+            "ACCESS_RESTRICTED_SETTINGS",
+            "allow",
+        ],
+    );
+    run_adb(
+        Some(&serial),
+        &[
+            "shell",
+            "settings",
+            "put",
+            "secure",
+            "enabled_accessibility_services",
+            "com.octodroid.mobile/.kernel.AgentAccessibilityService",
+        ],
+    )?;
+    run_adb(
+        Some(&serial),
+        &["shell", "settings", "put", "secure", "accessibility_enabled", "1"],
+    )?;
+    let _ = run_adb(
+        Some(&serial),
+        &[
+            "shell",
+            "monkey",
+            "-p",
+            "com.octodroid.mobile",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ],
+    );
+    Ok(serial)
+}
+
 /// Open a native file dialog filtered to `.apk` files. Returns `Ok(None)` if the user cancelled.
 pub fn pick_apk_file() -> Result<Option<String>, String> {
     let downloads = std::env::var("HOME")

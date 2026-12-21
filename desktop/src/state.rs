@@ -201,6 +201,9 @@ pub enum UiEvent {
         package: String,
         result: Result<String, String>,
     },
+    UsbSetup {
+        result: Result<String, String>,
+    },
 }
 
 pub struct State {
@@ -279,6 +282,7 @@ pub struct State {
     pub apk_path_edit: TextEdit,
     pub apps_picking_apk: bool,
     pub app_icons: HashMap<String, Pixels>,
+    pub usb_setup_busy: bool,
 
     // Toast
     pub toast: Option<ToastData>,
@@ -394,6 +398,7 @@ impl State {
             apk_path_edit: TextEdit::default(),
             apps_picking_apk: false,
             app_icons: HashMap::new(),
+            usb_setup_busy: false,
             toast: None,
             toast_until: None,
             queue: Arc::new(Mutex::new(Vec::new())),
@@ -778,6 +783,21 @@ impl State {
         let _ = rune::task::spawn("adb-install-apk", move || {
             let result = adb::install_apk(serial.as_deref(), &path);
             Self::enqueue(&queue, &waker, UiEvent::AppsInstall { result });
+        });
+    }
+
+    pub fn setup_usb_phone(&mut self) {
+        if self.usb_setup_busy {
+            return;
+        }
+        self.usb_setup_busy = true;
+        self.device_error = None;
+        let serial = self.active_adb_serial();
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("usb-auto-setup", move || {
+            let result = adb::setup_usb_device(serial.as_deref());
+            Self::enqueue(&queue, &waker, UiEvent::UsbSetup { result });
         });
     }
 
@@ -1343,6 +1363,22 @@ impl State {
                     }
                     Err(err) => {
                         self.apps_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::UsbSetup { result } => {
+                self.usb_setup_busy = false;
+                match result {
+                    Ok(serial) => {
+                        self.device_error = None;
+                        self.toast(
+                            "USB phone ready",
+                            format!("Forwarded port 18999 and enabled Accessibility on {serial}. Press Start in the app."),
+                        );
+                        self.test_active_health();
+                    }
+                    Err(err) => {
+                        self.device_error = Some(format!("USB setup failed: {err}"));
                     }
                 }
             }
