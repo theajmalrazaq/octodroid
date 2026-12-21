@@ -78,7 +78,7 @@ class BatchStepPolicyTest {
         val failCheck = BatchStepPolicy.evaluatePostconditions(
             expect = "Hello John",
             expectGone = "",
-            expectNotIn = "edit:composer=>Hello John",
+            expectNotIn = "id:composer=>Hello John",
             afterNodes = unsent,
             diffText = "",
         )
