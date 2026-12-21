@@ -42,6 +42,7 @@ fn setup(s: &mut State, waker: Waker) {
     // Kick off an initial health probe, app list fetch, and continuous live phone preview.
     s.test_active_health();
     s.refresh_apps();
+    s.refresh_usb_devices();
     s.ensure_live_preview();
 }
 
@@ -220,7 +221,73 @@ fn scene_settings(s: &mut State) {
     s.settings_error = None;
 }
 
+fn cli_setup_usb() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(pos) = args.iter().position(|a| a == "--setup-usb") else {
+        return false;
+    };
+    let serial = args
+        .get(pos + 1)
+        .filter(|s| !s.starts_with('-'))
+        .cloned();
+    match crate::core::adb::setup_usb_device(serial.as_deref()) {
+        Ok(outcome) => {
+            let bridge_path = crate::core::devices::pair_file_path();
+            let mut bridge = crate::core::devices::load_config_from(&bridge_path);
+            let existing = bridge
+                .devices
+                .iter()
+                .find(|(_, p)| p.adb_serial.as_deref() == Some(outcome.serial.as_str()))
+                .map(|(name, _)| name.clone());
+            let mut name = existing.unwrap_or_else(|| {
+                if outcome.model.trim().is_empty() {
+                    outcome.serial.clone()
+                } else {
+                    outcome.model.trim().to_string()
+                }
+            });
+            if !bridge.devices.contains_key(&name) {
+                let base = name.clone();
+                let mut n = 2;
+                while bridge.devices.contains_key(&name) {
+                    name = format!("{base} ({n})");
+                    n += 1;
+                }
+            }
+            bridge.devices.insert(
+                name.clone(),
+                crate::core::devices::DeviceProfile {
+                    url: outcome.url.clone(),
+                    token: outcome.token.clone(),
+                    adb_serial: Some(outcome.serial.clone()),
+                },
+            );
+            bridge.default = Some(name.clone());
+            if let Err(err) = crate::core::devices::save_config_to(&bridge_path, &bridge) {
+                eprintln!("Could not save device pairing: {err}");
+                std::process::exit(1);
+            }
+            let cfg_path = crate::core::config::config_path();
+            let mut cfg = crate::core::config::load_config_from(&cfg_path);
+            cfg.active_device = Some(name.clone());
+            let _ = crate::core::config::save_config_to(&cfg_path, &cfg);
+            println!(
+                "USB setup complete: {} [{}] -> {} (device '{}')",
+                outcome.serial, outcome.model, outcome.url, name
+            );
+        }
+        Err(err) => {
+            eprintln!("USB setup failed: {err}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
+
 fn main() {
+    if cli_setup_usb() {
+        return;
+    }
     let _ = rune::set_app_icon(state::ICON_PNG.to_vec());
     rune::run(AppSpec {
         min_size: Some((980.0, 640.0)),

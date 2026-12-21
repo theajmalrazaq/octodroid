@@ -79,10 +79,12 @@ class BridgeForegroundService : Service() {
                 val server = bridgeServer ?: PhoneBridgeServer(security = sec).also { bridgeServer = it }
                 if (BridgeState.state.value.running && server.boundPort > 0) {
                     configureMode(server, mode)
+                    autoStartControl()
                 } else {
                     server.start { ok, err ->
                         if (ok) {
                             configureMode(server, mode)
+                            autoStartControl()
                         } else {
                             BridgeState.setRunning(running = false, mode = mode, statusNote = err ?: "Failed to start")
                             BridgeState.appendLog("Failed to start: $err")
@@ -93,6 +95,17 @@ class BridgeForegroundService : Service() {
                 }
                 return START_STICKY
             }
+        }
+    }
+
+    private fun autoStartControl() {
+        val prefs = getSharedPreferences("octodroid_bridge", Context.MODE_PRIVATE)
+        val svc = AgentAccessibilityService.instance
+        if (svc != null) {
+            prefs.edit().putBoolean("auto_control_pending", false).apply()
+            svc.startIdleControlOverlay()
+        } else {
+            prefs.edit().putBoolean("auto_control_pending", true).apply()
         }
     }
 

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -202,7 +203,10 @@ pub enum UiEvent {
         result: Result<String, String>,
     },
     UsbSetup {
-        result: Result<String, String>,
+        result: Result<adb::UsbSetupOutcome, String>,
+    },
+    UsbDevices {
+        result: Result<Vec<adb::UsbDevice>, String>,
     },
 }
 
@@ -283,6 +287,10 @@ pub struct State {
     pub apps_picking_apk: bool,
     pub app_icons: HashMap<String, Pixels>,
     pub usb_setup_busy: bool,
+    pub usb_setup_serial: Option<String>,
+    pub usb_devices: Vec<adb::UsbDevice>,
+    pub usb_devices_busy: bool,
+    pub inhibit_children: Vec<Child>,
 
     // Toast
     pub toast: Option<ToastData>,
@@ -399,6 +407,10 @@ impl State {
             apps_picking_apk: false,
             app_icons: HashMap::new(),
             usb_setup_busy: false,
+            usb_setup_serial: None,
+            usb_devices: Vec::new(),
+            usb_devices_busy: false,
+            inhibit_children: Vec::new(),
             toast: None,
             toast_until: None,
             queue: Arc::new(Mutex::new(Vec::new())),
@@ -786,19 +798,115 @@ impl State {
         });
     }
 
-    pub fn setup_usb_phone(&mut self) {
+    pub fn refresh_usb_devices(&mut self) {
+        if self.usb_devices_busy {
+            return;
+        }
+        self.usb_devices_busy = true;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("usb-list-devices", move || {
+            let result = adb::list_usb_devices();
+            Self::enqueue(&queue, &waker, UiEvent::UsbDevices { result });
+        });
+    }
+
+    pub fn setup_usb_device(&mut self, serial: String) {
         if self.usb_setup_busy {
             return;
         }
         self.usb_setup_busy = true;
+        self.usb_setup_serial = Some(serial.clone());
         self.device_error = None;
-        let serial = self.active_adb_serial();
         let queue = self.queue.clone();
         let waker = self.waker.clone();
         let _ = rune::task::spawn("usb-auto-setup", move || {
-            let result = adb::setup_usb_device(serial.as_deref());
+            let result = adb::setup_usb_device(Some(&serial));
             Self::enqueue(&queue, &waker, UiEvent::UsbSetup { result });
         });
+    }
+
+    pub fn setup_usb_phone(&mut self) {
+        let serial = self
+            .usb_devices
+            .iter()
+            .find(|d| d.ready())
+            .map(|d| d.serial.clone())
+            .or_else(|| self.active_adb_serial());
+        if let Some(serial) = serial {
+            self.setup_usb_device(serial);
+        } else {
+            self.device_error = Some("No USB phone detected. Connect a phone with USB debugging enabled.".into());
+        }
+    }
+
+    fn start_inhibit(&mut self) {
+        if !self.inhibit_children.is_empty() {
+            return;
+        }
+        let pid = std::process::id();
+        // Omarchy/Quickshell idle listens to org.freedesktop.ScreenSaver inhibitors.
+        let py = r#"
+import signal, sys, gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+try:
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    res = bus.call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "Inhibit", GLib.Variant("(ss)", ("Octodroid", "Octodroid agent is working")), GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NONE, 2000, None)
+    cookie = res.unpack()[0]
+    loop = GLib.MainLoop()
+    def release(*_):
+        try:
+            bus.call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "UnInhibit", GLib.Variant("(u)", (cookie,)), None, Gio.DBusCallFlags.NONE, 1000, None)
+        except Exception:
+            pass
+        loop.quit()
+        return False
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, release)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, release)
+    GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.HUP | GLib.IOCondition.ERR, release)
+    loop.run()
+except Exception:
+    pass
+"#;
+        if let Ok(child) = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.inhibit_children.push(child);
+        }
+        // Also block logind idle/sleep while the agent runs; exits automatically if the app dies.
+        let script = format!(
+            "trap 'exit 0' TERM INT; while kill -0 {pid} 2>/dev/null; do sleep 1; done"
+        );
+        if let Ok(child) = Command::new("systemd-inhibit")
+            .args([
+                "--what=idle:sleep",
+                "--who=Octodroid",
+                "--why=Octodroid agent is working",
+                "--mode=block",
+                "sh",
+                "-c",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.inhibit_children.push(child);
+        }
+    }
+
+    fn stop_inhibit(&mut self) {
+        for mut child in self.inhibit_children.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn uninstall_app(&mut self, package: String) {
@@ -1114,6 +1222,7 @@ impl State {
         self.stopping = false;
         self.status = RunStatus::Running;
         self.run_started = Some(Instant::now());
+        self.start_inhibit();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.preview_fast.store(true, Ordering::Relaxed);
@@ -1146,6 +1255,7 @@ impl State {
             self.cancel = None;
             self.pending_approval = None;
             self.approval_busy = false;
+            self.stop_inhibit();
             self.preview_fast.store(false, Ordering::Relaxed);
             self.agent_error = Some(format!("Could not start the agent task: {err}"));
         }
@@ -1406,19 +1516,78 @@ impl State {
                     }
                 }
             }
+            UiEvent::UsbDevices { result } => {
+                self.usb_devices_busy = false;
+                match result {
+                    Ok(devices) => self.usb_devices = devices,
+                    Err(err) => {
+                        self.usb_devices_busy = false;
+                        self.device_error = Some(format!("ADB device list failed: {err}"));
+                    }
+                }
+            }
             UiEvent::UsbSetup { result } => {
                 self.usb_setup_busy = false;
+                self.usb_setup_serial = None;
                 match result {
-                    Ok(serial) => {
-                        self.device_error = None;
-                        self.toast(
-                            "USB phone ready",
-                            format!("Forwarded port 18999 and enabled Accessibility on {serial}. Press Start in the app."),
+                    Ok(outcome) => {
+                        let existing_name = self
+                            .bridge
+                            .devices
+                            .iter()
+                            .find(|(_, p)| p.adb_serial.as_deref() == Some(outcome.serial.as_str()))
+                            .map(|(name, _)| name.clone());
+                        let display = outcome.model.trim().to_string();
+                        let mut name = existing_name.unwrap_or_else(|| {
+                            if display.is_empty() {
+                                outcome.serial.clone()
+                            } else {
+                                display.clone()
+                            }
+                        });
+                        if !self.bridge.devices.contains_key(&name) {
+                            let mut unique = name.clone();
+                            let mut n = 2;
+                            while self.bridge.devices.contains_key(&unique) {
+                                unique = format!("{name} ({n})");
+                                n += 1;
+                            }
+                            name = unique;
+                        }
+                        self.bridge.devices.insert(
+                            name.clone(),
+                            DeviceProfile {
+                                url: outcome.url.clone(),
+                                token: outcome.token.clone(),
+                                adb_serial: Some(outcome.serial.clone()),
+                            },
                         );
+                        self.bridge.default = Some(name.clone());
+                        self.config.active_device = Some(name.clone());
+                        self.device_error = None;
+                        if let Err(err) = self.persist_devices() {
+                            self.device_error = Some(err);
+                        } else {
+                            self.toast(
+                                "Phone ready",
+                                format!(
+                                    "{} installed, permissions granted, Accessibility enabled, and bridge started at {}.",
+                                    if outcome.installed { "Octodroid reinstalled" } else { "Octodroid ready" },
+                                    outcome.url
+                                ),
+                            );
+                        }
+                        self.health = None;
+                        self.preview = None;
+                        self.preview_device = None;
                         self.test_active_health();
+                        self.ensure_live_preview();
+                        self.refresh_preview();
+                        self.refresh_usb_devices();
                     }
                     Err(err) => {
                         self.device_error = Some(format!("USB setup failed: {err}"));
+                        self.refresh_usb_devices();
                     }
                 }
             }
@@ -1577,6 +1746,7 @@ impl State {
                 self.pending_approval = None;
                 self.approval_busy = false;
                 self.approval_error = None;
+                self.stop_inhibit();
                 self.current_phase.clear();
                 self.live_thought.clear();
                 self.live_code.clear();

@@ -66,6 +66,24 @@ class WorkingOverlay(private val context: Context) {
         context.resources.displayMetrics,
     ).toInt()
 
+    /** Keep the phone screen awake while the desktop agent is actively working. */
+    fun setKeepScreenOn(enabled: Boolean) {
+        mainHandler.post {
+            val params = blockerParams ?: return@post
+            val view = touchBlocker ?: return@post
+            val keepOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            val nextFlags = if (enabled) {
+                params.flags or keepOn
+            } else {
+                params.flags and keepOn.inv()
+            }
+            if (nextFlags != params.flags) {
+                params.flags = nextFlags
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+        }
+    }
+
     fun show(
         initialText: String = "Octodroid is working…",
         autoHideMs: Long = 12_000L,

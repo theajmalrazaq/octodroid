@@ -3,7 +3,7 @@
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, IconButton, IconButtonVariant, Kit,
-    TextInput,
+    Spinner, TextInput,
 };
 use crate::ui::lucide as oc;
 
@@ -53,38 +53,27 @@ pub fn page(s: &State, k: &Kit) -> El {
 
 fn usb_setup_card(s: &State, k: &Kit) -> El {
     let c = &k.c;
-    let busy = s.usb_setup_busy;
-    let inner = row()
-        .key("usb-setup-body")
+    let header = row()
+        .key("usb-setup-header")
         .w_full()
-        .padding(16.0)
-        .gap(14.0)
+        .gap(12.0)
         .center_y()
-        .child(
-            col()
-                .key("usb-setup-icon")
-                .size(38.0, 38.0)
-                .radius(k.radius.md)
-                .fill(c.layer_02)
-                .border(1.0, c.border_muted)
-                .center()
-                .child(icon(&oc::LINK, 17.0).color(c.text_accent)),
-        )
+        .justify_between()
         .child(
             col()
                 .key("usb-setup-copy")
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(3.0)
                 .child(
-                    text("USB Quick Setup (Recommended)")
+                    text("Connected USB devices")
                         .key("usb-setup-title")
                         .font(widgets::CARD_TITLE)
                         .color(c.text_base),
                 )
                 .child(
-                    text("One click to forward port 18999, allow restricted settings, enable Accessibility, and open Octodroid on your connected phone or emulator.")
+                    text("All phones and emulators visible to ADB. Setup installs the Octodroid app, grants permissions, enables Accessibility, starts the bridge, and pairs this computer automatically.")
                         .key("usb-setup-desc")
                         .font(k.ty.small)
                         .color(c.text_muted)
@@ -92,14 +81,201 @@ fn usb_setup_card(s: &State, k: &Kit) -> El {
                 ),
         )
         .child(
-            Button::new(if busy { "Setting up…" } else { "Set up via USB" })
-                .variant(ButtonVariant::Submit)
-                .icon(&oc::LINK)
-                .disabled(busy)
-                .on_press(|s: &mut State| s.setup_usb_phone())
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&oc::RESET)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(s.usb_devices_busy)
+                .on_press(|s: &mut State| s.refresh_usb_devices())
                 .build(k)
-                .key("usb-setup-btn"),
+                .key("refresh-usb-devices"),
         );
+
+    let mut list = col().key("usb-device-list").w_full().gap(8.0);
+
+    if s.usb_devices_busy && s.usb_devices.is_empty() {
+        list = list.child(
+            row()
+                .key("usb-devices-loading")
+                .w_full()
+                .padding(12.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(1.0, c.border_muted)
+                .child(
+                    Spinner::new()
+                        .size(15.0)
+                        .color(c.text_accent)
+                        .essential(true)
+                        .build(k),
+                )
+                .child(
+                    text("Looking for ADB devices…")
+                        .key("label")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    } else if s.usb_devices.is_empty() {
+        list = list.child(
+            row()
+                .key("usb-devices-empty")
+                .w_full()
+                .padding(12.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(1.0, c.border_muted)
+                .child(icon(&oc::SMARTPHONE, 18.0).color(c.icon_muted))
+                .child(
+                    text("No ADB devices found. Connect a phone with USB debugging enabled, accept the USB debugging prompt, then press Refresh.")
+                        .key("label")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
+    } else {
+        for (idx, dev) in s.usb_devices.iter().enumerate() {
+            let paired_name = s
+                .bridge
+                .devices
+                .iter()
+                .find(|(_, profile)| profile.adb_serial.as_deref() == Some(dev.serial.as_str()))
+                .map(|(name, _)| name.clone());
+            let is_busy = s.usb_setup_busy
+                && s.usb_setup_serial.as_deref() == Some(dev.serial.as_str());
+            let ready = dev.ready();
+            let serial = dev.serial.clone();
+
+            let mut badges = row()
+                .key("usb-device-badges")
+                .gap(6.0)
+                .center_y()
+                .flex_wrap();
+            if dev.is_emulator {
+                badges = badges.child(
+                    Badge::new("Emulator")
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                );
+            }
+            if let Some(name) = &paired_name {
+                badges = badges.child(
+                    Badge::new(format!("Paired · {name}"))
+                        .variant(BadgeVariant::Success)
+                        .icon(&oc::CIRCLE_CHECK)
+                        .build(k),
+                );
+            }
+            if !ready {
+                let (label, variant) = match dev.state.as_str() {
+                    "unauthorized" => ("Authorize USB debugging", BadgeVariant::Warning),
+                    "offline" => ("Offline", BadgeVariant::Danger),
+                    other => (other, BadgeVariant::Neutral),
+                };
+                badges = badges.child(Badge::new(label.to_string()).variant(variant).build(k));
+            }
+
+            let mut row_el = row()
+                .key(format!("usb-device-{idx}"))
+                .w_full()
+                .padding(12.0)
+                .gap(11.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(
+                    1.0,
+                    if paired_name.is_some() {
+                        c.border_strong
+                    } else {
+                        c.border_muted
+                    },
+                )
+                .child(
+                    icon(&oc::SMARTPHONE, 19.0)
+                        .color(if ready { c.text_accent } else { c.icon_muted }),
+                )
+                .child(
+                    col()
+                        .key("usb-device-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .key("usb-device-title-row")
+                                .gap(8.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    text(dev.display_name())
+                                        .key("usb-device-name")
+                                        .font(k.ty.ui_medium)
+                                        .color(c.text_base),
+                                )
+                                .child(badges),
+                        )
+                        .child(
+                            text(if dev.product.is_empty() {
+                                format!("{} · {}", dev.serial, dev.state)
+                            } else {
+                                format!("{} · {} · {}", dev.serial, dev.product, dev.state)
+                            })
+                            .key("usb-device-meta")
+                            .font(k.ty.mono)
+                            .color(c.text_muted)
+                            .wrap_anywhere(),
+                        ),
+                );
+
+            if ready {
+                let label = if is_busy {
+                    "Setting up…"
+                } else if paired_name.is_some() {
+                    "Setup again"
+                } else {
+                    "Setup Octodroid"
+                };
+                row_el = row_el.child(
+                    Button::new(label)
+                        .variant(if paired_name.is_some() {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Submit
+                        })
+                        .icon(&oc::LINK)
+                        .disabled(s.usb_setup_busy)
+                        .on_press(move |s: &mut State| s.setup_usb_device(serial.clone()))
+                        .build(k)
+                        .key("usb-setup-btn"),
+                );
+            } else {
+                row_el = row_el.child(
+                    text("Accept the USB debugging prompt on the phone")
+                        .key("usb-device-hint")
+                        .font(k.ty.small)
+                        .color(c.warning.fg),
+                );
+            }
+            list = list.child(row_el);
+        }
+    }
+
+    let inner = col()
+        .key("usb-setup-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(header)
+        .child(list);
 
     widgets::card(k, "usb-setup-card", inner)
 }

@@ -157,6 +157,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         cacheScope.launch {
             runCatching { listInstalledApps(forceRefresh = true) }
         }
+        val prefs = getSharedPreferences("octodroid_bridge", MODE_PRIVATE)
+        if (prefs.getBoolean("auto_control_pending", false)) {
+            prefs.edit().putBoolean("auto_control_pending", false).apply()
+            startIdleControlOverlay()
+        }
     }
 
     override fun onDestroy() {
@@ -167,8 +172,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     }
 
     fun startIdleControlOverlay() {
-        getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", true).apply()
+        getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit()
+            .putBoolean("started", true)
+            .putBoolean("auto_control_pending", false)
+            .apply()
         BridgeState.setStarted(true)
+        overlay.setKeepScreenOn(false)
         overlay.show("Idle · Waiting for task…", autoHideMs = 0L, persistent = true) {
             getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
             BridgeState.setStarted(false)
@@ -181,19 +190,23 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             BridgeState.setStarted(false)
             onStop()
         }
+        overlay.setKeepScreenOn(true)
     }
 
     override fun updateWorkingOverlay(status: String) {
         overlay.update(status, autoHideMs = if (overlay.persistentSession) 0L else 12_000L)
+        overlay.setKeepScreenOn(true)
     }
 
     override fun finishWorkingOverlayStep() {
+        overlay.setKeepScreenOn(false)
         overlay.returnToIdleIfPersistent()
     }
 
     override fun hideWorkingOverlay() {
         getSharedPreferences("octodroid_bridge", MODE_PRIVATE).edit().putBoolean("started", false).apply()
         BridgeState.setStarted(false)
+        overlay.setKeepScreenOn(false)
         overlay.hide()
     }
 

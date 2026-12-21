@@ -77,6 +77,9 @@ fn sidebar(s: &State, k: &Kit) -> El {
                     if matches!(page, Page::Apps) && !s.apps_loaded && !s.apps_busy {
                         s.refresh_apps();
                     }
+                    if matches!(page, Page::Devices) && !s.usb_devices_busy {
+                        s.refresh_usb_devices();
+                    }
                 })
                 .child(
                     icon(nav_glyph(page), 16.0)

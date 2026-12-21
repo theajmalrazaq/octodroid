@@ -193,6 +193,48 @@ fn extract_stream_code_prefix(raw: &str) -> String {
     out
 }
 
+fn merge_json_field(dst: &mut Option<Value>, incoming: &Value) {
+    match dst {
+        Some(existing) if existing.is_object() && incoming.is_object() => {
+            merge_json_values(existing, incoming);
+        }
+        _ => *dst = Some(incoming.clone()),
+    }
+}
+
+fn merge_json_values(dst: &mut Value, incoming: &Value) {
+    if let (Some(dmap), Some(imap)) = (dst.as_object_mut(), incoming.as_object()) {
+        for (key, value) in imap {
+            match dmap.get_mut(key) {
+                Some(existing) if existing.is_object() && value.is_object() => {
+                    merge_json_values(existing, value);
+                }
+                _ => {
+                    dmap.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    } else {
+        *dst = incoming.clone();
+    }
+}
+
+fn capture_provider_extra(
+    source: &Value,
+    extra_content: &mut Option<Value>,
+    thought_signature: &mut Option<Value>,
+) {
+    if let Some(extra) = source.get("extra_content") {
+        merge_json_field(extra_content, extra);
+    }
+    if let Some(sig) = source
+        .get("thought_signature")
+        .or_else(|| source.get("thoughtSignature"))
+    {
+        merge_json_field(thought_signature, sig);
+    }
+}
+
 pub struct OpenAiLlm {
     pub cfg: LlmConfig,
     agent: ureq::Agent,
@@ -284,6 +326,10 @@ impl LlmClient for OpenAiLlm {
         let mut tool_id = String::new();
         let mut tool_name = String::new();
         let mut raw_args = String::new();
+        let mut tool_extra_content: Option<Value> = None;
+        let mut tool_thought_signature: Option<Value> = None;
+        let mut message_extra_content: Option<Value> = None;
+        let mut message_thought_signature: Option<Value> = None;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
         let mut code_seen = 0usize;
@@ -329,6 +375,11 @@ impl LlmClient for OpenAiLlm {
             let Some(delta) = choice.and_then(|c| c.get("delta")) else {
                 continue;
             };
+            capture_provider_extra(
+                delta,
+                &mut message_extra_content,
+                &mut message_thought_signature,
+            );
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     if first_chunk_at.is_none() {
@@ -349,9 +400,19 @@ impl LlmClient for OpenAiLlm {
                     if let Some(id) = call.get("id").and_then(Value::as_str) {
                         tool_id.push_str(id);
                     }
+                    capture_provider_extra(
+                        call,
+                        &mut tool_extra_content,
+                        &mut tool_thought_signature,
+                    );
                     let Some(function) = call.get("function") else {
                         continue;
                     };
+                    capture_provider_extra(
+                        function,
+                        &mut tool_extra_content,
+                        &mut tool_thought_signature,
+                    );
                     if let Some(name) = function.get("name").and_then(Value::as_str) {
                         tool_name.push_str(name);
                     }
@@ -396,18 +457,43 @@ impl LlmClient for OpenAiLlm {
         } else {
             tool_name
         };
-        let message = json!({
+        let mut tool_call = json!({
+            "id": tool_call_id,
+            "type": "function",
+            "function": {
+                "name": call_name,
+                "arguments": tool_args.to_string(),
+            }
+        });
+        // Gemini 3+ (OpenAI compatibility) requires echoing thought signatures on
+        // assistant tool calls. Fall back to the documented skip sentinel for Gemini
+        // endpoints if the gateway did not surface a signature.
+        if tool_extra_content.is_none()
+            && tool_thought_signature.is_none()
+            && (self.cfg.base_url.to_lowercase().contains("generativelanguage.googleapis.com")
+                || self.cfg.model.to_lowercase().contains("gemini"))
+        {
+            tool_extra_content = Some(json!({
+                "google": { "thought_signature": "skip_thought_signature_validator" }
+            }));
+        }
+        if let Some(extra) = tool_extra_content {
+            tool_call["extra_content"] = extra;
+        }
+        if let Some(sig) = tool_thought_signature {
+            tool_call["thought_signature"] = sig;
+        }
+        let mut message = json!({
             "role": "assistant",
             "content": content,
-            "tool_calls": [{
-                "id": tool_call_id,
-                "type": "function",
-                "function": {
-                    "name": call_name,
-                    "arguments": tool_args.to_string(),
-                }
-            }]
+            "tool_calls": [tool_call]
         });
+        if let Some(extra) = message_extra_content {
+            message["extra_content"] = extra;
+        }
+        if let Some(sig) = message_thought_signature {
+            message["thought_signature"] = sig;
+        }
         let response = json!({
             "choices": [{ "message": message }],
             "usage": {
@@ -1669,6 +1755,22 @@ pub fn run_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_gemini_thought_signature_on_tool_call() {
+        let mut extra: Option<Value> = None;
+        let mut sig: Option<Value> = None;
+        capture_provider_extra(
+            &json!({
+                "extra_content": { "google": { "thought_signature": "sig-123" } }
+            }),
+            &mut extra,
+            &mut sig,
+        );
+        let extra = extra.expect("extra_content captured");
+        assert_eq!(extra["google"]["thought_signature"], "sig-123");
+        assert!(sig.is_none());
+    }
 
     #[test]
     fn streams_code_prefix_and_parses_partial_tool_arguments() {

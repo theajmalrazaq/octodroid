@@ -1,8 +1,12 @@
 //! Optional host-side ADB helpers for listing, installing, and uninstalling Android apps.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use super::http::{http_request, http_request_raw};
 use serde_json::Value;
@@ -42,6 +46,254 @@ fn run_adb(serial: Option<&str>, args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
+pub const OCTODROID_PACKAGE: &str = "com.octodroid.mobile";
+pub const OCTODROID_ACCESSIBILITY: &str =
+    "com.octodroid.mobile/com.octodroid.mobile.kernel.AgentAccessibilityService";
+pub const OCTODROID_APK_URL: &str =
+    "https://github.com/theajmalrazaq/octodroid/releases/latest/download/octodroid-mobile.apk";
+const BRIDGE_PORT: u16 = 18999;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+    pub product: String,
+    pub device: String,
+    pub is_emulator: bool,
+}
+
+impl UsbDevice {
+    pub fn display_name(&self) -> String {
+        let model = self.model.trim().replace('_', " ");
+        if model.is_empty() || model.eq_ignore_ascii_case("unknown") {
+            self.serial.clone()
+        } else {
+            model
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.state == "device"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbSetupOutcome {
+    pub serial: String,
+    pub model: String,
+    pub url: String,
+    pub token: String,
+    pub host_port: u16,
+    pub installed: bool,
+}
+
+/// Parse `adb devices -l` into every connected/visible ADB device (including unauthorized/offline).
+pub fn parse_adb_devices_detailed(raw: &str) -> Vec<UsbDevice> {
+    raw.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('*') {
+                return None;
+            }
+            let mut parts = line.split_whitespace();
+            let serial = parts.next()?.to_string();
+            let state = parts.next()?.to_string();
+            let mut model = String::new();
+            let mut product = String::new();
+            let mut device = String::new();
+            for token in parts {
+                let Some((key, value)) = token.split_once(':') else {
+                    continue;
+                };
+                match key {
+                    "model" => model = value.to_string(),
+                    "product" => product = value.to_string(),
+                    "device" => device = value.to_string(),
+                    _ => {}
+                }
+            }
+            let is_emulator = serial.starts_with("emulator-")
+                || product.to_lowercase().contains("sdk")
+                || product.to_lowercase().contains("goldfish")
+                || product.to_lowercase().contains("ranchu");
+            Some(UsbDevice {
+                serial,
+                state,
+                model,
+                product,
+                device,
+                is_emulator,
+            })
+        })
+        .collect()
+}
+
+/// List every ADB device visible to the host (USB phones and emulators).
+pub fn list_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    let out = run_adb(None, &["devices", "-l"])?;
+    Ok(parse_adb_devices_detailed(&out))
+}
+
+/// Read pairing token from the app's SharedPreferences via run-as (debug builds), or UI text.
+fn read_device_token(serial: &str) -> Option<String> {
+    let output = Command::new("adb")
+        .args([
+            "-s",
+            serial,
+            "exec-out",
+            "run-as",
+            OCTODROID_PACKAGE,
+            "cat",
+            "shared_prefs/octodroid_bridge.xml",
+        ])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let xml = String::from_utf8_lossy(&output.stdout);
+        if let Some(pos) = xml.find("name=\"token\">") {
+            let rest = &xml[pos + "name=\"token\">".len()..];
+            if let Some(end) = rest.find('<') {
+                let token = rest[..end].trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    // Fallback: scrape the pair command from the app window (works for release builds too).
+    let _ = run_adb(Some(serial), &["shell", "uiautomator", "dump", "/sdcard/octodroid-ui.xml"]);
+    let out = run_adb(Some(serial), &["exec-out", "cat", "/sdcard/octodroid-ui.xml"]).ok()?;
+    let marker = "octodroid pair ";
+    let idx = out.find(marker)?;
+    let tail = &out[idx + marker.len()..];
+    let tail = tail.split('"').next().unwrap_or(tail);
+    let token = tail.split_whitespace().last()?.trim().to_string();
+    if token.len() >= 16 {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn health_started(serial: &str, host_port: u16, token: &str) -> (bool, Option<String>) {
+    let url = format!("http://127.0.0.1:{host_port}");
+    match super::http::http_request(&url, token, "GET", "/health", None) {
+        Ok((status, body)) if status == 200 => {
+            let started = body.contains("\"started\":true");
+            (started, Some(body))
+        }
+        Ok((status, body)) => (false, Some(format!("HTTP {status}: {body}"))),
+        Err(err) => (false, Some(err)),
+    }
+}
+
+fn pick_host_port() -> u16 {
+    for port in BRIDGE_PORT..(BRIDGE_PORT + 25) {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    BRIDGE_PORT
+}
+
+pub fn apk_cache_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local")
+        .join("share")
+        .join("octodroid")
+        .join("octodroid-mobile.apk")
+}
+
+fn apk_candidate_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(explicit) = std::env::var("OCTODROID_APK") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
+    }
+    paths.push(apk_cache_path());
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join("mobile/app/build/outputs/apk/debug/octodroid-mobile.apk"));
+        paths.push(cwd.join("mobile/app/build/outputs/apk/debug/app-debug.apk"));
+        paths.push(cwd.join("mobile/build/outputs/apk/debug/octodroid-mobile.apk"));
+        paths.push(cwd.join("mobile/build/outputs/apk/debug/app-debug.apk"));
+    }
+    paths
+}
+
+fn download_latest_apk(dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create APK cache dir: {e}"))?;
+    }
+    let tmp = dest.with_extension("apk.part");
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .get(OCTODROID_APK_URL)
+        .call()
+        .map_err(|e| format!("Could not download Octodroid APK: {e}"))?;
+    let mut reader = response.into_reader();
+    let mut file = fs::File::create(&tmp).map_err(|e| format!("Could not write APK: {e}"))?;
+    io::copy(&mut reader, &mut file).map_err(|e| format!("APK download failed: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, dest).map_err(|e| format!("Could not store APK: {e}"))?;
+    Ok(())
+}
+
+pub fn find_octodroid_apk() -> Result<PathBuf, String> {
+    for candidate in apk_candidate_paths() {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let dest = apk_cache_path();
+    download_latest_apk(&dest)?;
+    if dest.is_file() {
+        Ok(dest)
+    } else {
+        Err("Octodroid APK download did not produce a file.".to_string())
+    }
+}
+
+fn adb_install_once(serial: &str, apk: &Path) -> Result<(), String> {
+    let apk_str = apk.to_string_lossy().to_string();
+    let output = Command::new("adb")
+        .args(["-s", serial, "install", "-r", "-d", &apk_str])
+        .output()
+        .map_err(|e| format!("Failed to run adb install: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    if output.status.success() && !combined.to_lowercase().contains("failure") {
+        Ok(())
+    } else {
+        Err(combined.trim().to_string())
+    }
+}
+
+fn ensure_octodroid_installed(serial: &str, apk: &Path) -> Result<bool, String> {
+    match adb_install_once(serial, apk) {
+        Ok(()) => Ok(false),
+        Err(first_err) => {
+            let lower = first_err.to_lowercase();
+            if lower.contains("update_incompatible") || lower.contains("signatures do not match") {
+                // Reinstall with the locally cached/CI build; pairing is restored automatically below.
+                let _ = run_adb(Some(serial), &["uninstall", OCTODROID_PACKAGE]);
+                adb_install_once(serial, apk)
+                    .map(|_| true)
+                    .map_err(|err| format!("Could not install Octodroid APK: {err}"))
+            } else {
+                Err(format!("Could not install Octodroid APK: {first_err}"))
+            }
+        }
+    }
+}
 /// Parse `adb devices` stdout into connected device serials (state == "device").
 pub fn parse_adb_devices(raw: &str) -> Vec<String> {
     raw.lines()
@@ -196,21 +448,50 @@ pub fn uninstall_app(preferred_serial: Option<&str>, package: &str) -> Result<St
     Ok(format!("Uninstalled {pkg} from {serial}."))
 }
 
-/// One-click USB setup: forwards the bridge port, allows restricted settings, enables
-/// Octodroid's Accessibility Service, and launches the mobile app.
-pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<String, String> {
+/// One-click USB setup: installs/updates the Octodroid APK, grants permissions,
+/// enables Accessibility, starts the USB bridge and control overlay automatically,
+/// forwards the bridge port, and returns the pairing URL/token.
+pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcome, String> {
     let serial = resolve_adb_serial(preferred_serial)?;
-    run_adb(Some(&serial), &["forward", "tcp:18999", "tcp:18999"])?;
-    // ACCESS_RESTRICTED_SETTINGS only exists on Android 13+; ignore errors on older APIs.
+    let devices = list_usb_devices().unwrap_or_default();
+    if let Some(dev) = devices.iter().find(|d| d.serial == serial) {
+        if dev.state != "device" {
+            return Err(if dev.state == "unauthorized" {
+                "Phone is unauthorized. Unlock the phone and accept 'Allow USB debugging'.".to_string()
+            } else {
+                format!("Device {serial} is {}; reconnect the USB cable.", dev.state)
+            });
+        }
+    }
+    let model = devices
+        .iter()
+        .find(|d| d.serial == serial)
+        .map(UsbDevice::display_name)
+        .unwrap_or_else(|| serial.clone());
+
+    let apk = find_octodroid_apk()?;
+    let reinstalled = ensure_octodroid_installed(&serial, &apk)?;
+
+    // Allow restricted settings on Android 13+ and grant notification permission.
     let _ = run_adb(
         Some(&serial),
         &[
             "shell",
             "appops",
             "set",
-            "com.octodroid.mobile",
+            OCTODROID_PACKAGE,
             "ACCESS_RESTRICTED_SETTINGS",
             "allow",
+        ],
+    );
+    let _ = run_adb(
+        Some(&serial),
+        &[
+            "shell",
+            "pm",
+            "grant",
+            OCTODROID_PACKAGE,
+            "android.permission.POST_NOTIFICATIONS",
         ],
     );
     run_adb(
@@ -221,26 +502,102 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<String, String
             "put",
             "secure",
             "enabled_accessibility_services",
-            "com.octodroid.mobile/.kernel.AgentAccessibilityService",
+            OCTODROID_ACCESSIBILITY,
         ],
     )?;
     run_adb(
         Some(&serial),
-        &["shell", "settings", "put", "secure", "accessibility_enabled", "1"],
+        &[
+            "shell",
+            "settings",
+            "put",
+            "secure",
+            "accessibility_enabled",
+            "1",
+        ],
     )?;
+
+    // Free device-side port 18999 from legacy reverse rules so the bridge binds it.
+    let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:18999"]);
+    let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:19000"]);
     let _ = run_adb(
         Some(&serial),
         &[
             "shell",
-            "monkey",
-            "-p",
-            "com.octodroid.mobile",
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "1",
+            "am",
+            "start",
+            "-n",
+            "com.octodroid.mobile/.ui.MainActivity",
         ],
     );
-    Ok(serial)
+    let _ = run_adb(
+        Some(&serial),
+        &[
+            "shell",
+            "am",
+            "start-foreground-service",
+            "-n",
+            "com.octodroid.mobile/.bridge.BridgeForegroundService",
+            "-a",
+            "com.octodroid.mobile.START_BRIDGE",
+            "--es",
+            "connection_mode",
+            "USB",
+        ],
+    );
+
+    let host_port = pick_host_port();
+    run_adb(
+        Some(&serial),
+        &[
+            "forward",
+            &format!("tcp:{host_port}"),
+            &format!("tcp:{BRIDGE_PORT}"),
+        ],
+    )?;
+
+    // The app writes the pairing token to SharedPreferences on start; wait for it.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut token = String::new();
+    while Instant::now() < deadline {
+        if let Some(found) = read_device_token(&serial) {
+            token = found;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    if token.is_empty() {
+        return Err("Octodroid started but its pairing token could not be read yet. Try setup again or start Octodroid on the phone.".to_string());
+    }
+
+    let mut started = false;
+    let mut last_detail = String::new();
+    let health_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < health_deadline {
+        let (ok, detail) = health_started(&serial, host_port, &token);
+        if let Some(d) = detail {
+            last_detail = d;
+        }
+        if ok {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    if !started {
+        return Err(format!(
+            "Bridge is reachable but control is not active yet ({last_detail}). Open Octodroid on the phone and press Start once."
+        ));
+    }
+
+    Ok(UsbSetupOutcome {
+        serial,
+        model,
+        url: format!("http://127.0.0.1:{host_port}"),
+        token,
+        host_port,
+        installed: reinstalled,
+    })
 }
 
 /// Open a native file dialog filtered to `.apk` files. Returns `Ok(None)` if the user cancelled.
@@ -357,6 +714,19 @@ fn parse_picker_output(output: std::process::Output) -> Result<Option<String>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_detailed_adb_devices() {
+        let raw = "List of devices attached\nRFCW81CZJTE   device usb:1-3 product:dm1qxeea model:SM_S911B device:dm1q transport_id:9\nemulator-5554  unauthorized transport_id:10\n";
+        let devices = parse_adb_devices_detailed(raw);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].serial, "RFCW81CZJTE");
+        assert_eq!(devices[0].state, "device");
+        assert_eq!(devices[0].display_name(), "SM S911B");
+        assert!(!devices[0].is_emulator);
+        assert!(devices[1].is_emulator);
+        assert!(!devices[1].ready());
+    }
 
     #[test]
     fn parses_adb_devices_and_ignores_offline_entries() {
