@@ -4,7 +4,7 @@ use rune::{Align, El, SurfaceFit, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, Switch, TextInput,
 };
-use rune_theme_opencode::icons as oc;
+use crate::ui::lucide as oc;
 
 use crate::state::State;
 use crate::ui::{scroll_page, widgets};

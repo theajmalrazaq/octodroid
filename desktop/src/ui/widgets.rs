@@ -22,7 +22,7 @@ pub fn app_icon(s: &State, key: &str, size: f32, k: &Kit) -> El {
             .fill(brand)
             .center()
             .child(
-                icon(&rune_theme_opencode::icons::TERMINAL_ACTIVE, size * 0.55)
+                icon(&crate::ui::lucide::TERMINAL_ACTIVE, size * 0.55)
                     .color(rune::Color::WHITE),
             )
     }

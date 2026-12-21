@@ -63,3 +63,12 @@ Third-Party Components and Attribution
    prefetch (`FLAG_PREFETCH_DESCENDANTS_HYBRID`), visibility and viewport-bounds
    clipping, recursion depth cap, `TYPE_WINDOW_STATE_CHANGED` package caching, atomic
    `/snapshot` (tree + screenshot), and structured action error codes.
+
+8. Lucide icons
+   Source:   https://github.com/lucide-icons/lucide
+   License:  ISC
+   Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as
+   part of Feather (MIT). All other copyright (c) for Lucide are held by
+   Lucide Contributors 2022.
+   `desktop/src/ui/lucide.rs` embeds SVG icon paths from lucide-static v1.94.0
+   (the lucide-react icon set) under the ISC License.

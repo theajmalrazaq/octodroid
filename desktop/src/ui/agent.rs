@@ -9,19 +9,39 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton,
     IconButtonVariant, Kit, Spinner, TextArea,
 };
-use rune_theme_opencode::icons as oc;
+use crate::ui::lucide as oc;
 
 use crate::core::timing::format_duration_ms;
 use crate::state::{EntryKind, HealthState, Page, RunStatus, State, TimelineEntry};
 use crate::ui::widgets;
 
 pub fn page(s: &State, k: &Kit) -> El {
-    let header = widgets::page_header(
-        k,
-        "Agent",
-        "Chat with Octodroid. It reads your phone's screen and runs fast deterministic actions.",
-        Some(status_badge(s, k)),
-    );
+    let description = if s.pending_approval.is_some() {
+        "Paused — approve or reject the pending action in the conversation."
+    } else {
+        "Chat with Octodroid. It reads your phone's screen and runs fast deterministic actions."
+    };
+    let active = chat_active(s);
+    let header_actions = row()
+        .key("agent-header-actions")
+        .gap(8.0)
+        .center_y()
+        .child(status_badge(s, k))
+        .child(
+            Button::new("New chat")
+                .variant(ButtonVariant::Outline)
+                .icon(&oc::PLUS)
+                .control_size(ControlSize::Small)
+                .disabled(s.running || (!active && s.goal.text.trim().is_empty()))
+                .on_press(|s: &mut State| {
+                    s.clear_timeline();
+                    s.goal.replace_text("");
+                    s.agent_error = None;
+                })
+                .build(k)
+                .key("new-chat-top"),
+        );
+    let header = widgets::page_header(k, "Agent", description, Some(header_actions));
 
     let mut root = col()
         .key("page-agent")
@@ -102,98 +122,31 @@ fn chat_active(s: &State) -> bool {
 }
 
 fn chat_card(s: &State, k: &Kit) -> El {
-    let c = &k.c;
-    let active = chat_active(s);
-
-    let subtitle = if s.pending_approval.is_some() {
-        "Waiting for your approval".to_string()
-    } else if s.running {
-        if s.current_phase.is_empty() {
-            "Working on your request…".to_string()
-        } else {
-            s.current_phase.clone()
-        }
-    } else if active {
-        "Conversation with Octodroid".to_string()
-    } else {
-        "Ask Octodroid to do something on your phone".to_string()
-    };
-
-    let header = row()
-        .key("chat-header")
-        .w_full()
-        .px(16.0)
-        .py(10.0)
-        .justify_between()
-        .center_y()
-        .child(
-            row()
-                .key("chat-title-row")
-                .gap(10.0)
-                .center_y()
-                .child(widgets::app_icon(s, "chat-header-icon", 28.0, k))
-                .child(
-                    col()
-                        .key("chat-title-copy")
-                        .gap(1.0)
-                        .child(
-                            text("Octodroid")
-                                .key("chat-title")
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base),
-                        )
-                        .child(
-                            text(subtitle)
-                                .key("chat-subtitle")
-                                .font(k.ty.small)
-                                .color(c.text_muted),
-                        ),
-                ),
-        )
-        .child(
-            Button::new("New chat")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&oc::PLUS)
-                .control_size(ControlSize::Small)
-                .disabled(s.running || (!active && s.goal.text.trim().is_empty()))
-                .on_press(|s: &mut State| {
-                    s.clear_timeline();
-                    s.goal.replace_text("");
-                    s.agent_error = None;
-                })
-                .build(k)
-                .key("new-chat"),
-        );
-
     let scroll = col()
         .key("chat-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec {
-            stick_bottom: s.running || s.pending_approval.is_some(),
+            stick_bottom: s.running || s.pending_approval.is_some() || matches!(s.status, RunStatus::Failed | RunStatus::Cancelled),
         })
         .child(
             col()
                 .key("chat-inner")
                 .w_full()
-                .px(16.0)
-                .py(16.0)
+                .px(2.0)
+                .pt(2.0)
+                .pb(12.0)
                 .child(messages(s, k)),
         );
 
     col()
-        .key("chat-card")
+        .key("chat-surface")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .radius(k.radius.lg)
-        .fill(c.layer_01)
-        .border(1.0, c.border_muted)
-        .child(header)
-        .child(widgets::divider(k, "chat-divider"))
+        .gap(0.0)
         .child(scroll)
-        .child(widgets::divider(k, "composer-divider"))
         .child(composer(s, k))
 }
 
@@ -1504,7 +1457,7 @@ fn composer(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(icon(&oc::SERVER, 13.0).color(device_color))
+        .child(icon(&oc::SMARTPHONE, 13.0).color(device_color))
         .child(
             text(device_label)
                 .key("device-label")
@@ -1514,7 +1467,7 @@ fn composer(s: &State, k: &Kit) -> El {
         .child(el().w(8.0).h(1.0))
         .child(icon(&oc::PROVIDERS, 13.0).color(c.icon_muted))
         .child(
-            text(s.config.llm.model.clone())
+            text(crate::ui::short_label(s.config.llm.model.trim(), 34))
                 .key("model-label")
                 .font(k.ty.small)
                 .color(c.text_muted),
@@ -1535,7 +1488,7 @@ fn composer(s: &State, k: &Kit) -> El {
         actions = actions.child(
             Button::new("Send")
                 .variant(ButtonVariant::Submit)
-                .icon(&oc::ARROW_RIGHT)
+                .icon(&oc::SEND)
                 .disabled(!can_send)
                 .on_press(|s: &mut State| s.start_run())
                 .build(k)
@@ -1546,8 +1499,9 @@ fn composer(s: &State, k: &Kit) -> El {
     col()
         .key("composer-bar")
         .w_full()
-        .px(12.0)
-        .py(10.0)
+        .px(2.0)
+        .pt(8.0)
+        .pb(2.0)
         .gap(8.0)
         .child(
             col()
@@ -1646,11 +1600,17 @@ fn preview_card(s: &State, k: &Kit) -> El {
 
     if let Some(preview) = &s.preview {
         if let Some(pixels) = &preview.pixels {
+            let inner_w = 304.0_f32;
+            let phone_h = if preview.width > 0 && preview.height > 0 {
+                (inner_w * preview.height as f32 / preview.width as f32).clamp(260.0, 640.0)
+            } else {
+                360.0
+            };
             body = body.child(
                 col()
                     .key("phone-frame")
                     .w_full()
-                    .h(332.0)
+                    .h(phone_h)
                     .radius(18.0)
                     .clip_rounded(18.0)
                     .fill(c.bg_deep)

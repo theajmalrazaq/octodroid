@@ -2,6 +2,7 @@
 
 mod agent;
 mod apps;
+pub mod lucide;
 mod devices;
 mod settings;
 mod skills;
@@ -9,7 +10,7 @@ mod widgets;
 
 use rune::{Color, Cx, El, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Toast, ToastRegion};
-use rune_theme_opencode::icons as oc;
+use crate::ui::lucide as oc;
 
 use crate::state::{Page, State};
 

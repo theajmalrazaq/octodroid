@@ -5,7 +5,7 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, IconButton, IconButtonVariant, Kit,
     TextInput,
 };
-use rune_theme_opencode::icons as oc;
+use crate::ui::lucide as oc;
 
 use crate::state::{HealthState, State};
 use crate::ui::widgets;

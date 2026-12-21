@@ -132,6 +132,9 @@ fn scene_agent_light(s: &mut State) {
 
 fn scene_approval(s: &mut State) {
     s.load_demo();
+    s.status = state::RunStatus::Running;
+    s.running = true;
+    s.run_started = Some(Instant::now());
     s.pending_approval = Some(crate::core::backend::PendingApproval {
         id: "apr-demo".into(),
         prompt: "Confirm send: clicking send/submit 'Send'".into(),
@@ -140,6 +143,65 @@ fn scene_approval(s: &mut State) {
         action: "click(btn:Send)".into(),
         package_name: "com.google.android.apps.messaging".into(),
         created_at: 0,
+    });
+}
+
+fn scene_history(s: &mut State) {
+    use crate::state::{EntryKind, HistoryTurn, RunStatus, TimelineEntry};
+    s.load_demo();
+    s.history.push(HistoryTurn {
+        goal: "Open Messages and send 'Running late' to Alex".into(),
+        timeline: vec![
+            TimelineEntry {
+                kind: EntryKind::Observation,
+                title: "Screen observed".into(),
+                body: "Screen: package=com.google.android.apps.messaging nodes=18 size=1080x2400\n[3] TextView \"Alex\" [click]\n[7] EditText \"Message\" [editable,click]\n[9] Button \"Send\" [click]".into(),
+                detail: String::new(),
+                ok: None,
+            },
+            TimelineEntry {
+                kind: EntryKind::Code,
+                title: "Step 1 · Actions · 1.2s".into(),
+                body: "{\n  \"actions\": [\n    { \"action\": \"click\", \"target\": \"Alex\" },\n    { \"action\": \"input_text\", \"target\": \"Message\", \"text\": \"Running late\" }\n  ]\n}".into(),
+                detail: "ok   click Alex → ok\nok   input_text Message = \"Running late\" → ok".into(),
+                ok: Some(true),
+            },
+            TimelineEntry {
+                kind: EntryKind::Error,
+                title: "Error".into(),
+                body: "LLM request failed: LLM HTTP 429: user_rate_limit_exceeded — Account request limit reached. Please try again later.".into(),
+                detail: String::new(),
+                ok: Some(false),
+            },
+        ],
+        open_entries: vec![],
+        status: RunStatus::Failed,
+        error: Some("LLM request failed: LLM HTTP 429: user_rate_limit_exceeded — Account request limit reached. Please try again later.".into()),
+        device: "Pixel 9 Pro".into(),
+        model: "deepseek/deepseek-v4.1-flash-1214-free".into(),
+        steps: 2,
+        actions: 2,
+        elapsed_ms: 9_400,
+    });
+}
+
+fn scene_retry(s: &mut State) {
+    use crate::state::{EntryKind, RunStatus, TimelineEntry};
+    s.load_demo();
+    s.status = RunStatus::Failed;
+    s.run_goal = "set start location to pindi bhattaian then check distance and calculate total fuel price".into();
+    s.timeline.truncate(6);
+    s.open_entries.clear();
+    if let Some(code) = s.timeline.get_mut(5) {
+        code.ok = Some(false);
+        code.title = "Step 2 · Actions · 1.7s".into();
+    }
+    s.timeline.push(TimelineEntry {
+        kind: EntryKind::Error,
+        title: "Error".into(),
+        body: "LLM request failed: LLM HTTP 429: user_rate_limit_exceeded — Account request limit reached. Please try again later.".into(),
+        detail: String::new(),
+        ok: Some(false),
     });
 }
 
@@ -171,6 +233,8 @@ fn main() {
             ("agent-light", scene_agent_light),
             ("devices", scene_devices),
             ("approval", scene_approval),
+            ("history", scene_history),
+            ("retry", scene_retry),
             ("skills", scene_skills),
             ("settings", scene_settings),
         ],

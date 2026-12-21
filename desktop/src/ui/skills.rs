@@ -4,7 +4,7 @@ use rune::{El, col, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Switch,
 };
-use rune_theme_opencode::icons as oc;
+use crate::ui::lucide as oc;
 
 use crate::core::skills;
 use crate::state::State;
