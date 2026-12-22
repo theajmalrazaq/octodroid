@@ -325,7 +325,7 @@ class WorkingOverlay(private val context: Context) {
         runCatching { latch.await(200L, TimeUnit.MILLISECONDS) }
     }
 
-    private fun setTouchBlockingInternal(block: Boolean) {
+    private fun setTouchBlockingInternal(block: Boolean, keepScrimTouchable: Boolean = false) {
         val blocker = touchBlocker ?: return
         val params = blockerParams ?: return
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -346,7 +346,7 @@ class WorkingOverlay(private val context: Context) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        sParams.flags = if (block) {
+        sParams.flags = if (block || keepScrimTouchable) {
             scrimBase
         } else {
             scrimBase or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -378,7 +378,9 @@ class WorkingOverlay(private val context: Context) {
             actionBtn?.setTextColor(Color.rgb(14, 16, 20))
             actionBtn?.text = "Resume"
             denyBtn?.visibility = View.GONE
-            setTouchBlockingInternal(false)
+            // Let the user interact with the app (keyboard/passcode), but keep the
+            // scrim touchable so the Resume button actually receives taps.
+            setTouchBlockingInternal(false, keepScrimTouchable = true)
         }
         return def.await()
     }
