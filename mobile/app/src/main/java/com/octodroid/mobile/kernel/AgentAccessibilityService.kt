@@ -397,7 +397,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         }
 
         fun walkNative(node: AccessibilityNodeInfo?, depth: Int = 0) {
-            if (node == null || depth > 75) return
+            if (node == null || depth > 75 || nativeNodes.size >= 120) return
             val cls = node.className?.toString().orEmpty()
             if (cls.contains("WebView", ignoreCase = true)) {
                 webViewRoots += node
@@ -405,14 +405,16 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             }
             collectNode(node, nativeNodes, 120)
             for (i in 0 until node.childCount) {
+                if (nativeNodes.size >= 120) return
                 walkNative(childAt(node, i), depth + 1)
             }
         }
 
         fun walkWeb(node: AccessibilityNodeInfo?, depth: Int = 0) {
-            if (node == null || depth > 75) return
+            if (node == null || depth > 75 || nativeNodes.size >= 120) return
             collectNode(node, nativeNodes, 120)
             for (i in 0 until node.childCount) {
+                if (nativeNodes.size >= 120) return
                 walkWeb(childAt(node, i), depth + 1)
             }
         }
@@ -432,9 +434,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             ?.toList()
             .orEmpty()
         for (extra in extraRoots) {
+            if (nativeNodes.size >= 120) break
             walkNative(extra)
         }
         for (wv in webViewRoots) {
+            if (nativeNodes.size >= 120) break
             walkWeb(wv)
         }
         lastRawNodes = nativeNodes
