@@ -442,8 +442,8 @@ fn agent_card(s: &State, k: &Kit) -> El {
         .child(widgets::toggle_row(
             k,
             "fast-ocr-row",
-            "Fast OCR on phone",
-            "Merge the phone's on-device ML Kit OCR into every observation for deterministic text matching.",
+            "Force OCR on full look",
+            "Run on-device ML Kit OCR on every look (slower). Leave off unless you need OCR fallback.",
             s.config.llm.fast_ocr,
             |s: &mut State| {
                 s.config.llm.fast_ocr = !s.config.llm.fast_ocr;

@@ -969,9 +969,9 @@ except Exception:
                 let fast = p_fast.load(Ordering::Relaxed);
                 let mut failed = false;
                 // Keep approval polling snappy (every ~330ms while running), while spacing
-                // /snapshot requests (~990ms) so live preview never contends with the agent
-                // for Android's rate-limited takeScreenshot() API.
-                if !fast || tick % 3 == 0 {
+                // /snapshot requests (~2s during a run) so live preview never contends with
+                // the agent for Android's accessibility dumps and takeScreenshot() API.
+                if !fast || tick % 6 == 0 {
                     let result = fetch_snapshot_tier2(&p_url, &p_token, false, false, false)
                         .map(|(state, tier, bytes)| preview_data_from(state, tier, &bytes));
                     failed = result.is_err();

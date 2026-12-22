@@ -26,7 +26,7 @@ impl Default for LlmSettings {
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
             vision: false,
-            fast_ocr: true,
+            fast_ocr: false,
             max_steps: 30,
             temperature: 0.0,
             keys: BTreeMap::new(),

@@ -19,8 +19,8 @@ pub const DEFAULT_MAX_STEPS: u32 = 30;
 pub const DEFAULT_BLOCK_ACTIONS: u32 = 20;
 pub const DEFAULT_BLOCK_OBSERVATIONS: u32 = codemode::MAX_OBSERVATIONS;
 pub const DEFAULT_OBSERVATION_NODE_CAP: usize = 60;
-pub const DEFAULT_KEEP_OBSERVATIONS: usize = 2;
-pub const DEFAULT_KEEP_EXCHANGES: usize = 4;
+pub const DEFAULT_KEEP_OBSERVATIONS: usize = 1;
+pub const DEFAULT_KEEP_EXCHANGES: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -397,6 +397,9 @@ impl LlmClient for OpenAiLlm {
                     if call.get("index").and_then(Value::as_u64).unwrap_or(0) != 0 {
                         continue;
                     }
+                    if first_chunk_at.is_none() {
+                        first_chunk_at = Some(Instant::now());
+                    }
                     if let Some(id) = call.get("id").and_then(Value::as_str) {
                         tool_id.push_str(id);
                     }
@@ -767,7 +770,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "actions",
-                "description": "Run 1-5 (max 8) deterministic AndroidControl-style actions in order, fail-fast. The actions execute in one batched /act request with no scripting or loops. After execution you receive the resulting screen diff. Use node ids from the latest observation (e.g. \"#12\") or visible labels (e.g. \"Display\", \"btn:Save\", \"id:search\", \"ocr:Sign in\"). Do not guess ids from earlier observations.",
+                "description": "Run 1-5 (max 8) deterministic AndroidControl-style actions in order, fail-fast. The actions execute in one batched /act request with no scripting or loops. The tool result already includes the fresh compact screen after execution — act directly from it instead of calling look. Use node ids from the latest screen (e.g. \"#12\") or visible labels (e.g. \"Display\", \"btn:Save\", \"id:search\", \"ocr:Sign in\"). Do not guess ids from earlier screens.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -839,7 +842,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "look",
-                "description": "Request a fresh full-screen observation instead of a diff. Use after unexpected screens/dialogs, or when OCR text is needed. mode='ocr' forces a fresh on-device ML Kit OCR + accessibility tree pass.",
+                "description": "Expensive fallback: request a fresh full-screen observation. Actions results already include the current screen, so call look only when that screen is missing/unusable, after a surprise transition, or when OCR is explicitly needed with mode='ocr'. Avoid calling look after every action.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1553,10 +1556,10 @@ pub fn run_agent(
             };
             let screen_text = match after_result {
                 Ok(after) => {
-                    let diff = format_diff(&state, &after);
+                    let compact = format_observation_with_cap(&after, 45);
                     pending_state = Some(after);
-                    pending_observation = Some(diff.clone());
-                    diff
+                    pending_observation = Some(compact.clone());
+                    compact
                 }
                 Err(e) => format!("<observation failed: {e}>"),
             };
@@ -1583,7 +1586,7 @@ pub fn run_agent(
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": reply.tool_call_id,
-                "content": truncate(&result.to_string(), 4000),
+                "content": truncate(&result.to_string(), 5000),
             }));
             sample.total_ms = step_started.elapsed().as_millis() as u64;
             timing.push(sample.clone());
@@ -1628,7 +1631,7 @@ pub fn run_agent(
             sample.observe_ms = sample.observe_ms.max(pending.observe_ms);
             match observed {
                 Ok(state) => {
-                    let text = format_observation(&state);
+                    let text = format_observation_with_cap(&state, 45);
                     prev_state = Some(state.clone());
                     pending_state = Some(state);
                     pending_observation = Some(text.clone());
