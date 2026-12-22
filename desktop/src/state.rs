@@ -208,6 +208,15 @@ pub enum UiEvent {
     UsbDevices {
         result: Result<Vec<adb::UsbDevice>, String>,
     },
+    Emulators {
+        result: Result<Vec<adb::EmulatorAvd>, String>,
+    },
+    EmulatorStarted {
+        result: Result<adb::EmulatorStartOutcome, String>,
+    },
+    EmulatorStopped {
+        result: Result<String, String>,
+    },
 }
 
 pub struct State {
@@ -290,6 +299,12 @@ pub struct State {
     pub usb_setup_serial: Option<String>,
     pub usb_devices: Vec<adb::UsbDevice>,
     pub usb_devices_busy: bool,
+    pub emulators: Vec<adb::EmulatorAvd>,
+    pub emulators_busy: bool,
+    pub emulators_loaded: bool,
+    pub emulators_error: Option<String>,
+    pub emulator_busy_avd: Option<String>,
+    pub emulator_busy_action: Option<String>,
     pub inhibit_children: Vec<Child>,
 
     // Toast
@@ -410,6 +425,12 @@ impl State {
             usb_setup_serial: None,
             usb_devices: Vec::new(),
             usb_devices_busy: false,
+            emulators: Vec::new(),
+            emulators_busy: false,
+            emulators_loaded: false,
+            emulators_error: None,
+            emulator_busy_avd: None,
+            emulator_busy_action: None,
             inhibit_children: Vec::new(),
             toast: None,
             toast_until: None,
@@ -808,6 +829,49 @@ impl State {
         let _ = rune::task::spawn("usb-list-devices", move || {
             let result = adb::list_usb_devices();
             Self::enqueue(&queue, &waker, UiEvent::UsbDevices { result });
+        });
+    }
+
+    pub fn refresh_emulators(&mut self) {
+        if self.emulators_busy {
+            return;
+        }
+        self.emulators_busy = true;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("emulator-list", move || {
+            let result = adb::list_emulators();
+            Self::enqueue(&queue, &waker, UiEvent::Emulators { result });
+        });
+    }
+
+    pub fn start_emulator(&mut self, avd: String) {
+        if self.emulator_busy_avd.is_some() {
+            return;
+        }
+        self.emulator_busy_avd = Some(avd.clone());
+        self.emulator_busy_action = Some("start".to_string());
+        self.emulators_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("emulator-start", move || {
+            let result = adb::start_emulator(&avd);
+            Self::enqueue(&queue, &waker, UiEvent::EmulatorStarted { result });
+        });
+    }
+
+    pub fn stop_emulator(&mut self, avd: String, serial: String) {
+        if self.emulator_busy_avd.is_some() {
+            return;
+        }
+        self.emulator_busy_avd = Some(avd);
+        self.emulator_busy_action = Some("stop".to_string());
+        self.emulators_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("emulator-stop", move || {
+            let result = adb::stop_emulator(&serial);
+            Self::enqueue(&queue, &waker, UiEvent::EmulatorStopped { result });
         });
     }
 
@@ -1526,6 +1590,66 @@ except Exception:
                     }
                 }
             }
+            UiEvent::Emulators { result } => {
+                self.emulators_busy = false;
+                self.emulators_loaded = true;
+                match result {
+                    Ok(emulators) => {
+                        self.emulators = emulators;
+                        self.emulators_error = None;
+                    }
+                    Err(err) => {
+                        self.emulators_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::EmulatorStarted { result } => {
+                self.emulator_busy_avd = None;
+                self.emulator_busy_action = None;
+                match result {
+                    Ok(outcome) => {
+                        self.emulators_error = None;
+                        if outcome.booted {
+                            self.toast(
+                                "Emulator started",
+                                format!(
+                                    "{} is running on {}. Use Setup Octodroid under Connected devices to pair it.",
+                                    outcome.avd, outcome.serial
+                                ),
+                            );
+                        } else {
+                            self.toast(
+                                "Emulator booting",
+                                format!(
+                                    "{} appeared as {} but is still booting. Refresh in a moment.",
+                                    outcome.avd, outcome.serial
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.emulators_error = Some(err);
+                    }
+                }
+                self.refresh_emulators();
+                self.refresh_usb_devices();
+            }
+            UiEvent::EmulatorStopped { result } => {
+                self.emulator_busy_avd = None;
+                self.emulator_busy_action = None;
+                match result {
+                    Ok(message) => {
+                        self.emulators_error = None;
+                        self.toast("Emulator stopped", message);
+                        self.test_active_health();
+                    }
+                    Err(err) => {
+                        self.emulators_error = Some(err);
+                    }
+                }
+                self.refresh_emulators();
+                self.refresh_usb_devices();
+            }
             UiEvent::UsbSetup { result } => {
                 self.usb_setup_busy = false;
                 self.usb_setup_serial = None;
@@ -1922,6 +2046,18 @@ except Exception:
         );
         self.bridge.default = Some("Pixel 9 Pro".to_string());
         self.config.active_device = Some("Pixel 9 Pro".to_string());
+        self.emulators = vec![
+            adb::EmulatorAvd {
+                name: "Pixel_9_API_35".to_string(),
+                running_serial: Some("emulator-5554".to_string()),
+            },
+            adb::EmulatorAvd {
+                name: "octo_small".to_string(),
+                running_serial: None,
+            },
+        ];
+        self.emulators_loaded = true;
+        self.emulators_error = None;
         self.health = Some(HealthState::Ok(HealthInfo {
             device: "Pixel 9 Pro".to_string(),
             ok: true,

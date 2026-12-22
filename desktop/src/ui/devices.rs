@@ -43,12 +43,300 @@ pub fn page(s: &State, k: &Kit) -> El {
     }
 
     body = body
+        .child(emulator_card(s, k))
         .child(usb_setup_card(s, k))
         .child(device_list(s, k))
         .child(add_device(s, k))
         .child(help_card(s, k));
 
     scroll_page("devices-scroll", body, k)
+}
+
+fn emulator_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let header = row()
+        .key("emulator-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .key("emulator-copy")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Android emulator")
+                        .key("emulator-title")
+                        .font(widgets::CARD_TITLE)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Start a local Android Virtual Device (AVD) from Octodroid. Requires the Android SDK emulator; once booted it appears under Connected devices for one-click setup.")
+                        .key("emulator-desc")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&oc::RESET)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(s.emulators_busy || s.emulator_busy_avd.is_some())
+                .on_press(|s: &mut State| s.refresh_emulators())
+                .build(k)
+                .key("refresh-emulators"),
+        );
+
+    let mut list = col().key("emulator-list").w_full().gap(8.0);
+    if let Some(err) = &s.emulators_error {
+        list = list.child(
+            Callout::danger()
+                .title("Android emulator")
+                .description(err.clone())
+                .build(k)
+                .key("emulator-error"),
+        );
+    }
+
+    if s.emulators.is_empty() {
+        if s.emulators_error.is_none() {
+            if s.emulators_busy {
+                list = list.child(
+                    row()
+                        .key("emulators-loading")
+                        .w_full()
+                        .padding(12.0)
+                        .gap(10.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(c.layer_02)
+                        .border(1.0, c.border_muted)
+                        .child(
+                            Spinner::new()
+                                .size(15.0)
+                                .color(c.text_accent)
+                                .essential(true)
+                                .build(k),
+                        )
+                        .child(
+                            text("Looking for Android Virtual Devices…")
+                                .key("label")
+                                .font(k.ty.small)
+                                .color(c.text_muted),
+                        ),
+                );
+            } else {
+                list = list.child(
+                    row()
+                        .key("emulators-empty")
+                        .w_full()
+                        .padding(12.0)
+                        .gap(10.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(c.layer_02)
+                        .border(1.0, c.border_muted)
+                        .child(icon(&oc::MONITOR, 18.0).color(c.icon_muted))
+                        .child(
+                            text("No Android Virtual Devices found. Create an AVD with Android Studio or avdmanager, then press Refresh.")
+                                .key("label")
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                );
+            }
+        }
+    } else {
+        for (idx, avd) in s.emulators.iter().enumerate() {
+            let is_busy = s.emulator_busy_avd.as_deref() == Some(avd.name.as_str());
+            let busy_action = s.emulator_busy_action.as_deref();
+            let action_disabled = s.emulator_busy_avd.is_some();
+            let paired_name = avd.running_serial.as_ref().and_then(|serial| {
+                s.bridge
+                    .devices
+                    .iter()
+                    .find(|(_, profile)| profile.adb_serial.as_deref() == Some(serial.as_str()))
+                    .map(|(name, _)| name.clone())
+            });
+
+            let mut badges = row()
+                .key("emulator-badges")
+                .gap(6.0)
+                .center_y()
+                .flex_wrap();
+            if is_busy && busy_action == Some("stop") {
+                badges = badges.child(
+                    Badge::new("Stopping…")
+                        .variant(BadgeVariant::Warning)
+                        .build(k),
+                );
+            } else if is_busy && busy_action == Some("start") {
+                badges = badges.child(
+                    Badge::new("Starting…")
+                        .variant(BadgeVariant::Accent)
+                        .build(k),
+                );
+            } else if let Some(serial) = &avd.running_serial {
+                badges = badges.child(
+                    Badge::new(format!("Running · {serial}"))
+                        .variant(BadgeVariant::Success)
+                        .icon(&oc::CIRCLE_CHECK)
+                        .build(k),
+                );
+            } else {
+                badges = badges.child(
+                    Badge::new("Stopped")
+                        .variant(BadgeVariant::Neutral)
+                        .build(k),
+                );
+            }
+            if let Some(name) = &paired_name {
+                badges = badges.child(
+                    Badge::new(format!("Paired · {name}"))
+                        .variant(BadgeVariant::Success)
+                        .icon(&oc::CIRCLE_CHECK)
+                        .build(k),
+                );
+            }
+
+            let meta = if let Some(serial) = &avd.running_serial {
+                match &paired_name {
+                    Some(name) => format!("{serial} · paired as {name}"),
+                    None => format!("{serial} · ready for Setup Octodroid"),
+                }
+            } else if is_busy && busy_action == Some("start") {
+                "Opening emulator window and waiting for boot…".to_string()
+            } else {
+                "Android Virtual Device · stopped".to_string()
+            };
+
+            let mut row_el = row()
+                .key(format!("emulator-{idx}"))
+                .w_full()
+                .padding(12.0)
+                .gap(11.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(
+                    1.0,
+                    if avd.running_serial.is_some() {
+                        c.border_strong
+                    } else {
+                        c.border_muted
+                    },
+                )
+                .child(
+                    icon(&oc::MONITOR, 19.0).color(if avd.running_serial.is_some() {
+                        c.text_accent
+                    } else {
+                        c.icon_muted
+                    }),
+                )
+                .child(
+                    col()
+                        .key("emulator-item-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .key("emulator-item-title-row")
+                                .gap(8.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    text(avd.name.clone())
+                                        .key("emulator-name")
+                                        .font(k.ty.ui_medium)
+                                        .color(c.text_base),
+                                )
+                                .child(badges),
+                        )
+                        .child(
+                            text(meta)
+                                .key("emulator-meta")
+                                .font(k.ty.mono)
+                                .color(c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                );
+
+            if is_busy {
+                row_el = row_el.child(
+                    Spinner::new()
+                        .size(14.0)
+                        .color(c.text_accent)
+                        .essential(true)
+                        .build(k)
+                        .key("emulator-spinner"),
+                );
+            }
+
+            if let Some(serial) = avd.running_serial.clone() {
+                let avd_name = avd.name.clone();
+                let label = if is_busy && busy_action == Some("stop") {
+                    "Stopping…"
+                } else {
+                    "Stop"
+                };
+                row_el = row_el.child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Outline)
+                        .icon(&oc::STOP)
+                        .disabled(action_disabled)
+                        .on_press(move |s: &mut State| {
+                            s.stop_emulator(avd_name.clone(), serial.clone())
+                        })
+                        .build(k)
+                        .key("emulator-stop-btn"),
+                );
+            } else {
+                let avd_name = avd.name.clone();
+                let label = if is_busy && busy_action == Some("start") {
+                    "Starting…"
+                } else {
+                    "Start"
+                };
+                row_el = row_el.child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Submit)
+                        .icon(&oc::PLAY)
+                        .disabled(action_disabled)
+                        .on_press(move |s: &mut State| s.start_emulator(avd_name.clone()))
+                        .build(k)
+                        .key("emulator-start-btn"),
+                );
+            }
+            list = list.child(row_el);
+        }
+        list = list.child(
+            text("Emulator windows open on your desktop and keep running if Octodroid closes. Logs are saved to ~/.cache/octodroid/emulator-<avd>.log.")
+                .key("emulator-hint")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    }
+
+    let inner = col()
+        .key("emulator-card-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(header)
+        .child(list);
+
+    widgets::card(k, "emulator-card", inner)
 }
 
 fn usb_setup_card(s: &State, k: &Kit) -> El {
@@ -67,7 +355,7 @@ fn usb_setup_card(s: &State, k: &Kit) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
-                    text("Connected USB devices")
+                    text("Connected devices")
                         .key("usb-setup-title")
                         .font(widgets::CARD_TITLE)
                         .color(c.text_base),

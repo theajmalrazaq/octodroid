@@ -4,7 +4,8 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 
 ## What is this project?
 
-- **Native Linux desktop app (`octodroid`)** — one polished window with four workspaces: **Agent**, **Devices**, **Skills**, and **Settings**. The Agent workspace is a chat-style conversation with the Octodroid icon, streamed assistant bubbles, and a message composer. Built with Rust and Rune, styled with `rune-kit` and the OpenCode theme.
+- **Native Linux desktop app (`octodroid`)** — one polished window with five workspaces: **Agent**, **Devices**, **Apps**, **Skills**, and **Settings**. The Agent workspace is a chat-style conversation with the Octodroid icon, streamed assistant bubbles, and a message composer. Built with Rust and Rune, styled with `rune-kit` and the OpenCode theme.
+- **Built-in emulator launcher** — the **Devices** page lists local Android Virtual Devices (`emulator -list-avds`) and lets you start or stop them directly from Octodroid. Running emulators appear under Connected devices for one-click Octodroid installed/setup, just like a USB phone.
 - **Bring your own model** — enter an API key for OpenAI, Groq, Google Gemini, OpenRouter, TokenRouter, DeepSeek, Mistral, xAI, Together AI, or point at a local Ollama / LM Studio / custom OpenAI-compatible endpoint. Keys are saved locally in `~/.config/octodroid/config.json` with mode `0600`, or read from provider environment variables.
 - **Deterministic action loop** — instead of model-authored scripts, each turn calls `actions` with 1–5 AndroidControl-style JSON actions (`click`, `long_press`, `scroll`, `scroll_to`, `open_app`, `input_text`, `navigate_home`, `navigate_back`, `wait`, `wait_for_text`, etc.) executed fail-fast in one batched `/act` request. A task activity rail animates running/done states with expandable thoughts, actions, and screen observations.
 - **On-device Android bridge** — the Android app reads the accessibility hierarchy and dispatches taps, text input, scrolling, and gestures directly through `AccessibilityService` over `/health`, `/snapshot`, `/nodes`, and `/act`.
@@ -17,7 +18,7 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 
 ## How it works
 
-1. **Add a phone** — open **Devices**, copy the bridge URL and pairing token shown in the Octodroid Android app, and press **Test**. Devices live in `~/.octodroid_bridge.json` (`0600`).
+1. **Add a phone or emulator** — open **Devices**. Start a local AVD from the **Android emulator** card (uses the Android SDK emulator installed on this computer), then press **Setup Octodroid** under **Connected devices**; or connect a USB phone and use **Setup Octodroid**. You can also add a Wi-Fi bridge manually. Devices live in `~/.octodroid_bridge.json` (`0600`).
 2. **Add a model** — open **Settings**, choose a provider, paste your API key, and save. You can also use `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, or `TOGETHER_API_KEY`.
 3. **Describe a goal in chat** — on **Agent**, type e.g. *"Open Settings, turn on Battery Saver, then go back home"* and press **Send**.
 4. **Watch it act** — the desktop app reads `/snapshot` (with fast on-device OCR), shows the phone live in the sidebar, runs the model's deterministic JSON actions through `/act` in fast batches, sends compact screen diffs back to the model, and displays timing/TTFT/tokens-per-second.

@@ -3,9 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
+use std::env;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::http::{http_request, http_request_raw};
@@ -18,8 +19,70 @@ pub struct InstalledApp {
     pub is_system: bool,
 }
 
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(value) = env::var_os(key) {
+            let path = PathBuf::from(value);
+            if path.is_dir() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let path = PathBuf::from(home).join("Android").join("Sdk");
+        if path.is_dir() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    for fallback in ["/opt/android-sdk", "/opt/android"] {
+        let path = PathBuf::from(fallback);
+        if path.is_dir() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+fn find_adb_binary() -> PathBuf {
+    if let Some(path) = find_in_path("adb") {
+        return path;
+    }
+    for root in sdk_roots() {
+        let candidate = root.join("platform-tools").join("adb");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("adb")
+}
+
+fn find_emulator_binary() -> Result<PathBuf, String> {
+    if let Some(path) = find_in_path("emulator") {
+        return Ok(path);
+    }
+    for root in sdk_roots() {
+        let candidate = root.join("emulator").join("emulator");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("Android emulator binary not found. Install the Android SDK emulator or set ANDROID_HOME.".to_string())
+}
+
 fn adb_cmd(serial: Option<&str>) -> Command {
-    let mut cmd = Command::new("adb");
+    let mut cmd = Command::new(find_adb_binary());
     if let Some(s) = serial.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("-s").arg(s);
     }
@@ -138,7 +201,7 @@ pub fn list_usb_devices() -> Result<Vec<UsbDevice>, String> {
 
 /// Read pairing token from the app's SharedPreferences via run-as (debug builds), or UI text.
 fn read_device_token(serial: &str) -> Option<String> {
-    let output = Command::new("adb")
+    let output = Command::new(find_adb_binary())
         .args([
             "-s",
             serial,
@@ -257,7 +320,7 @@ pub fn find_octodroid_apk() -> Result<PathBuf, String> {
 
 fn adb_install_once(serial: &str, apk: &Path) -> Result<(), String> {
     let apk_str = apk.to_string_lossy().to_string();
-    let output = Command::new("adb")
+    let output = Command::new(find_adb_binary())
         .args(["-s", serial, "install", "-r", "-d", &apk_str])
         .output()
         .map_err(|e| format!("Failed to run adb install: {e}"))?;
@@ -743,6 +806,291 @@ fn parse_picker_output(output: std::process::Output) -> Result<Option<String>, S
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmulatorAvd {
+    pub name: String,
+    pub running_serial: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmulatorStartOutcome {
+    pub avd: String,
+    pub serial: String,
+    pub booted: bool,
+}
+
+fn parse_avd_names(raw: &str) -> Vec<String> {
+    let mut names: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with('[')
+                && !line.starts_with("INFO")
+                && !line.starts_with("WARNING")
+                && !line.starts_with("ERROR")
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn parse_emulator_avd_name(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("OK"))
+        .map(str::to_string)
+}
+
+fn query_emulator_avd(serial: &str) -> Option<String> {
+    if let Ok(out) = run_adb(Some(serial), &["emu", "avd", "name"]) {
+        if let Some(name) = parse_emulator_avd_name(&out) {
+            return Some(name);
+        }
+    }
+    let out = run_adb(Some(serial), &["shell", "getprop", "ro.boot.qemu.avd_name"]).ok()?;
+    let name = out.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn running_emulator_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(out) = run_adb(None, &["devices"]) else {
+        return map;
+    };
+    for serial in parse_adb_devices(&out) {
+        if serial.starts_with("emulator-") {
+            if let Some(avd) = query_emulator_avd(&serial) {
+                map.insert(avd, serial);
+            }
+        }
+    }
+    map
+}
+
+/// List Android Virtual Devices (AVDs) installed in the local Android SDK
+/// together with the ADB serial of any AVD that is currently running.
+pub fn list_emulators() -> Result<Vec<EmulatorAvd>, String> {
+    let emulator = find_emulator_binary()?;
+    let output = Command::new(&emulator)
+        .arg("-list-avds")
+        .output()
+        .map_err(|err| format!("Failed to run Android emulator: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "unknown error"
+        };
+        return Err(format!("Could not list Android Virtual Devices: {detail}"));
+    }
+    let mut names = parse_avd_names(&stdout);
+    let running = running_emulator_map();
+    for running_avd in running.keys() {
+        if !names.contains(running_avd) {
+            names.push(running_avd.clone());
+        }
+    }
+    names.sort();
+    Ok(names
+        .into_iter()
+        .map(|name| EmulatorAvd {
+            running_serial: running.get(&name).cloned(),
+            name,
+        })
+        .collect())
+}
+
+fn emulator_log_path(avd: &str) -> PathBuf {
+    let safe: String = avd
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cache_root = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    cache_root
+        .join("octodroid")
+        .join(format!("emulator-{safe}.log"))
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join(" · ")
+}
+
+fn is_boot_complete(serial: &str) -> bool {
+    run_adb(Some(serial), &["shell", "getprop", "sys.boot_completed"])
+        .map(|out| out.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// Launch an installed AVD in its own emulator window and wait (up to two minutes)
+/// for Android to appear in ADB and finish booting.
+pub fn start_emulator(avd: &str) -> Result<EmulatorStartOutcome, String> {
+    let avd = avd.trim();
+    if avd.is_empty() {
+        return Err("Choose an Android Virtual Device to start.".to_string());
+    }
+    let emulator = find_emulator_binary()?;
+    let available = list_emulators()?;
+    let Some(info) = available.iter().find(|item| item.name == avd) else {
+        return Err(format!(
+            "AVD '{avd}' was not found. Press Refresh to reload available emulators."
+        ));
+    };
+    if let Some(serial) = &info.running_serial {
+        return Ok(EmulatorStartOutcome {
+            avd: avd.to_string(),
+            serial: serial.clone(),
+            booted: true,
+        });
+    }
+
+    let log_path = emulator_log_path(avd);
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create emulator log directory: {err}"))?;
+    }
+    let log_out = fs::File::create(&log_path)
+        .map_err(|err| format!("Could not create emulator log file: {err}"))?;
+    let log_err = log_out
+        .try_clone()
+        .map_err(|err| format!("Could not open emulator log file: {err}"))?;
+
+    // Use setsid when available so closing Octodroid leaves the emulator running.
+    let mut command = if let Some(setsid) = find_in_path("setsid") {
+        let mut cmd = Command::new(setsid);
+        cmd.arg(&emulator);
+        cmd
+    } else {
+        Command::new(&emulator)
+    };
+    command
+        .args(["-avd", avd, "-no-boot-anim"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("Could not launch Android emulator: {err}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut serial_seen: Option<String> = None;
+    let mut child_done = false;
+    while Instant::now() < deadline {
+        if let Ok(devices) = list_usb_devices() {
+            for dev in devices.into_iter().filter(|d| d.is_emulator && d.ready()) {
+                if query_emulator_avd(&dev.serial).as_deref() == Some(avd) {
+                    serial_seen = Some(dev.serial.clone());
+                    if is_boot_complete(&dev.serial) {
+                        return Ok(EmulatorStartOutcome {
+                            avd: avd.to_string(),
+                            serial: dev.serial,
+                            booted: true,
+                        });
+                    }
+                }
+            }
+        }
+        if !child_done {
+            if let Ok(Some(status)) = child.try_wait() {
+                child_done = true;
+                // A success exit usually means setsid detached a child we no longer track.
+                if !status.success() {
+                    let tail = read_log_tail(&log_path, 4);
+                    let detail = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {tail}")
+                    };
+                    return Err(format!(
+                        "Emulator '{avd}' exited before it became ready ({status}){detail}"
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    if let Some(serial) = serial_seen {
+        Ok(EmulatorStartOutcome {
+            avd: avd.to_string(),
+            serial,
+            booted: false,
+        })
+    } else {
+        let tail = read_log_tail(&log_path, 4);
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(" — {tail}")
+        };
+        Err(format!(
+            "Timed out waiting for emulator '{avd}' to appear in ADB{detail}. Log: {}",
+            log_path.display()
+        ))
+    }
+}
+
+/// Ask a running emulator to shut down through the ADB emulator console.
+pub fn stop_emulator(serial: &str) -> Result<String, String> {
+    let serial = serial.trim();
+    if !serial.starts_with("emulator-") {
+        return Err("Only running Android emulators can be stopped here.".to_string());
+    }
+    let avd = query_emulator_avd(serial);
+    match run_adb(Some(serial), &["emu", "kill"]) {
+        Ok(_) => {}
+        Err(err) => {
+            let still_listed = list_usb_devices()
+                .unwrap_or_default()
+                .iter()
+                .any(|device| device.serial == serial);
+            if still_listed {
+                return Err(format!("Could not stop emulator {serial}: {err}"));
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let still_listed = list_usb_devices()
+            .unwrap_or_default()
+            .iter()
+            .any(|device| device.serial == serial);
+        if !still_listed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let label = avd.unwrap_or_else(|| serial.to_string());
+    Ok(format!("Stopped {label} ({serial})."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,5 +1138,23 @@ invalid line
                 "org.fossify.math".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parses_avd_list_and_ignores_emulator_noise() {
+        let raw = "Pixel_9_API_35\nocto_small\nINFO | Using GPU mode\n# comment\n\nocto_small\n";
+        assert_eq!(
+            parse_avd_names(raw),
+            vec!["Pixel_9_API_35".to_string(), "octo_small".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_running_emulator_avd_name() {
+        assert_eq!(
+            parse_emulator_avd_name("octo_small\nOK\n"),
+            Some("octo_small".to_string())
+        );
+        assert_eq!(parse_emulator_avd_name("\nOK\n"), None);
     }
 }
