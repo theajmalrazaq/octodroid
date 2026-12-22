@@ -465,6 +465,8 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
 
     let apk = find_octodroid_apk()?;
     let reinstalled = ensure_octodroid_installed(&serial, &apk)?;
+    // Package replacement can race with accessibility-service binding; give Android a beat.
+    std::thread::sleep(Duration::from_millis(700));
 
     // Allow restricted settings on Android 13+ and grant notification permission.
     let _ = run_adb(
@@ -554,8 +556,10 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
 
     let mut started = false;
     let mut last_detail = String::new();
-    let health_deadline = Instant::now() + Duration::from_secs(12);
+    let health_deadline = Instant::now() + Duration::from_secs(25);
+    let mut attempt = 0u32;
     while Instant::now() < health_deadline {
+        attempt += 1;
         let (ok, detail) = health_started(&serial, host_port, &token);
         if let Some(d) = detail {
             last_detail = d;
@@ -563,6 +567,44 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
         if ok {
             started = true;
             break;
+        }
+        // Some Android builds clear AccessibilityService enablement asynchronously after install.
+        if last_detail.contains("Accessibility service not enabled") && attempt % 3 == 1 {
+            let _ = run_adb(
+                Some(&serial),
+                &[
+                    "shell",
+                    "settings",
+                    "put",
+                    "secure",
+                    "enabled_accessibility_services",
+                    OCTODROID_ACCESSIBILITY,
+                ],
+            );
+            let _ = run_adb(
+                Some(&serial),
+                &[
+                    "shell",
+                    "settings",
+                    "put",
+                    "secure",
+                    "accessibility_enabled",
+                    "1",
+                ],
+            );
+            let _ = run_adb(
+                Some(&serial),
+                &[
+                    "shell",
+                    "am",
+                    "start",
+                    "-n",
+                    "com.octodroid.mobile/.ui.MainActivity",
+                    "--ez",
+                    "auto_start_bridge",
+                    "true",
+                ],
+            );
         }
         std::thread::sleep(Duration::from_millis(400));
     }
