@@ -513,6 +513,14 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
         ],
     )?;
 
+    // Disable system animations so UI transitions settle quickly during automation.
+    for key in [
+        "window_animation_scale",
+        "transition_animation_scale",
+        "animator_duration_scale",
+    ] {
+        let _ = run_adb(Some(&serial), &["shell", "settings", "put", "global", key, "0"]);
+    }
     // Free device-side port 18999 from legacy reverse rules so the bridge binds it.
     let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:18999"]);
     let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:19000"]);

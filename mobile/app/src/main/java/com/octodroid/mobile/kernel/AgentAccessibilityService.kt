@@ -118,6 +118,14 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     private var lastEventPackage: String = ""
     private val overlay by lazy { WorkingOverlay(this) }
     private var lastRawNodes: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
+    @Volatile private var cachedSelectorSnapshot: ScreenSnapshot? = null
+    @Volatile private var cachedSelectorRaw: List<Pair<UiNode, AccessibilityNodeInfo>> = emptyList()
+    @Volatile private var cachedSelectorAtMs: Long = 0L
+    private fun invalidateSelectorCache() {
+        cachedSelectorSnapshot = null
+        cachedSelectorRaw = emptyList()
+        cachedSelectorAtMs = 0L
+    }
     @Volatile
     private var cachedApps: List<Pair<String, String>> = emptyList()
     private var tier2FrameHash: Long = 0L
@@ -441,8 +449,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             if (nativeNodes.size >= 120) break
             walkWeb(wv)
         }
-        lastRawNodes = nativeNodes
-        return ScreenSnapshot(
+        val snapshot = ScreenSnapshot(
             packageName = pkg,
             timestampMs = System.currentTimeMillis(),
             screenWidth = w,
@@ -450,6 +457,11 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             nodes = nativeNodes.map { it.first },
             truncatedCount = truncated,
         )
+        lastRawNodes = nativeNodes
+        cachedSelectorSnapshot = snapshot
+        cachedSelectorRaw = nativeNodes
+        cachedSelectorAtMs = System.currentTimeMillis()
+        return snapshot
     }
 
     private suspend fun autoDismissInterruption(nodes: List<UiNode>): String? {
@@ -469,12 +481,22 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 lower.contains(":img:") || lower.contains(":ocr:")
         }
 
-    private suspend fun snapshotForSelector(vararg selectors: String): ScreenSnapshot {
-        return if (usesCanvasSelector(*selectors)) {
-            dumpSnapshotWithTier2(forceTier2 = true).first
-        } else {
-            dumpSnapshot(interactiveOnly = false, viewportOnly = true)
+    private suspend fun snapshotForSelector(
+        vararg selectors: String,
+        forceFresh: Boolean = false,
+    ): ScreenSnapshot {
+        if (usesCanvasSelector(*selectors)) {
+            return dumpSnapshotWithTier2(forceTier2 = true).first
         }
+        if (!forceFresh) {
+            val cached = cachedSelectorSnapshot
+            val ageMs = System.currentTimeMillis() - cachedSelectorAtMs
+            if (cached != null && ageMs in 0..2500L) {
+                lastRawNodes = cachedSelectorRaw
+                return cached
+            }
+        }
+        return dumpSnapshot(interactiveOnly = false, viewportOnly = true)
     }
 
     @Volatile private var cachedActionSnapshot: ScreenSnapshot? = null
@@ -519,7 +541,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "wait", "tap", "tap_pct", "drag", "drag_pct", "hitl", "wait_human", "hide_keyboard",
         )
         val snap = if (needsPreSnapshot) {
-            snapshotForSelector(selector, ifVisible, expect)
+            val freshTypes = setOf("wait_for", "wait_text", "wait_any", "wait_gone", "scroll_to")
+            snapshotForSelector(selector, ifVisible, expect, forceFresh = lowerType in freshTypes)
         } else {
             emptySnapshot()
         }
@@ -665,7 +688,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                                 if (dismissed != null) {
                                     autoDismissed = dismissed
                                     autoDismissCount++
-                                    lastNodes = snapshotForSelector(targetQuery).nodes
+                                    lastNodes = snapshotForSelector(targetQuery, forceFresh = true).nodes
                                     found = SelectorResolver.resolve(targetQuery, lastNodes)
                                     if (found != null) break
                                 }
@@ -677,7 +700,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                                 break
                             }
                             settler.awaitSettle(quietWindowMs = 110L, maxWaitMs = 500L)
-                            val nextSnap = snapshotForSelector(targetQuery)
+                            val nextSnap = snapshotForSelector(targetQuery, forceFresh = true)
                             lastNodes = nextSnap.nodes
                             found = SelectorResolver.resolve(targetQuery, nextSnap.nodes)
                             if (found == null && beforeSig.isNotEmpty() && screenSignature() == beforeSig) {
@@ -941,7 +964,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = snapshotForSelector(needle).nodes
+                            curNodes = snapshotForSelector(needle, forceFresh = true).nodes
                             continue
                         }
                     }
@@ -950,7 +973,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = snapshotForSelector(needle).nodes
+                    curNodes = snapshotForSelector(needle, forceFresh = true).nodes
                 }
             }
             "wait_any" -> {
@@ -969,7 +992,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = snapshotForSelector(selector).nodes
+                            curNodes = snapshotForSelector(selector, forceFresh = true).nodes
                             continue
                         }
                     }
@@ -978,7 +1001,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = snapshotForSelector(selector).nodes
+                    curNodes = snapshotForSelector(selector, forceFresh = true).nodes
                 }
             }
             "wait_gone" -> {
@@ -995,7 +1018,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         if (dismissed != null) {
                             autoDismissed = dismissed
                             autoDismissCount++
-                            curNodes = snapshotForSelector(needle).nodes
+                            curNodes = snapshotForSelector(needle, forceFresh = true).nodes
                             continue
                         }
                     }
@@ -1004,7 +1027,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         break
                     }
                     settler.awaitSettle(quietWindowMs = 60L, maxWaitMs = 300L)
-                    curNodes = snapshotForSelector(needle).nodes
+                    curNodes = snapshotForSelector(needle, forceFresh = true).nodes
                 }
             }
             "hitl", "wait_human" -> {
@@ -1020,6 +1043,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             else -> err = "Unknown action type: $type"
         }
 
+        invalidateSelectorCache()
         val skipSettle = lowerType in setOf(
             "wait", "wait_for", "wait_text", "wait_any", "wait_gone",
             "hitl", "wait_human", "capture", "scroll_to", "launch", "open_url",

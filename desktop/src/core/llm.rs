@@ -1484,7 +1484,7 @@ pub fn run_agent(
                 phase: "Running actions".to_string(),
             });
             let exec_started = Instant::now();
-            let outcome = match actions::execute_actions(backend, &raw_actions) {
+            let outcome = match actions::execute_actions_with_state(backend, &raw_actions, Some(&state)) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     messages.push(json!({

@@ -9,6 +9,7 @@
 
 use super::backend::AgentBackend;
 use super::codemode::ActionRecord;
+use super::ui::ScreenState;
 use serde_json::{json, Value};
 
 pub const MAX_ACTIONS_PER_CALL: usize = 8;
@@ -102,8 +103,24 @@ fn compact_target(target: &str) -> String {
     }
 }
 
+fn node_index_from_target(target: &str) -> Option<u32> {
+    let digits = target.trim().trim_start_matches('#');
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
 /// Compile one model action object (`{ "action": "...", ... }`) to a phone action.
 pub fn compile_action(raw: &Value) -> Result<CompiledAction, String> {
+    compile_action_with_state(raw, None)
+}
+
+pub fn compile_action_with_state(
+    raw: &Value,
+    state: Option<&ScreenState>,
+) -> Result<CompiledAction, String> {
     if !raw.is_object() {
         return Err("each action must be a JSON object".to_string());
     }
@@ -121,6 +138,32 @@ pub fn compile_action(raw: &Value) -> Result<CompiledAction, String> {
     let (display, op, summary) = match tool.as_str() {
         "click" | "tap_node" => {
             let target = require_target(raw, &tool)?;
+            // If the target is a node index from the latest screen, convert it to a fast
+            // coordinate tap so the phone skips a pre-action accessibility snapshot.
+            if let (Some(state), Some(index)) = (state, node_index_from_target(&target)) {
+                if state.screen_width > 0 && state.screen_height > 0 {
+                    if let Some(node) = state.nodes.iter().find(|n| n.id == index) {
+                        let cx = node.bounds.center_x().max(0) as f64;
+                        let cy = node.bounds.center_y().max(0) as f64;
+                        let x_pct = ((cx / state.screen_width as f64) * 100.0).clamp(0.0, 100.0);
+                        let y_pct = ((cy / state.screen_height as f64) * 100.0).clamp(0.0, 100.0);
+                        let x_pct = (x_pct * 100.0).round() / 100.0;
+                        let y_pct = (y_pct * 100.0).round() / 100.0;
+                        let label = node.combined_label();
+                        let summary = if label.trim().is_empty() {
+                            format!("tap #{index} ({x_pct:.1}%, {y_pct:.1}%)")
+                        } else {
+                            format!("tap #{index} \"{}\" ({x_pct:.1}%, {y_pct:.1}%)", compact_target(label.trim()))
+                        };
+                        return Ok(CompiledAction {
+                            tool: tool.clone(),
+                            summary,
+                            display: json!({ "type": "tap_pct", "xPct": x_pct, "yPct": y_pct }),
+                            op: CompiledOp::Device(json!({ "type": "tap_pct", "xPct": x_pct, "yPct": y_pct })),
+                        });
+                    }
+                }
+            }
             (
                 json!({ "type": "click", "selector": target }),
                 CompiledOp::Device(json!({ "type": "click", "selector": target })),
@@ -366,6 +409,13 @@ pub fn compile_action(raw: &Value) -> Result<CompiledAction, String> {
 
 /// Validate and compile a model tool-call action list.
 pub fn compile_actions(raw_actions: &[Value]) -> Result<Vec<CompiledAction>, String> {
+    compile_actions_with_state(raw_actions, None)
+}
+
+pub fn compile_actions_with_state(
+    raw_actions: &[Value],
+    state: Option<&ScreenState>,
+) -> Result<Vec<CompiledAction>, String> {
     if raw_actions.is_empty() {
         return Err("actions must contain at least one action".to_string());
     }
@@ -375,7 +425,10 @@ pub fn compile_actions(raw_actions: &[Value]) -> Result<Vec<CompiledAction>, Str
             raw_actions.len()
         ));
     }
-    raw_actions.iter().map(compile_action).collect()
+    raw_actions
+        .iter()
+        .map(|raw| compile_action_with_state(raw, state))
+        .collect()
 }
 
 /// Execute compiled actions fail-fast, batching consecutive device actions into one `/act` call.
@@ -383,7 +436,15 @@ pub fn execute_actions(
     backend: &mut dyn AgentBackend,
     raw_actions: &[Value],
 ) -> Result<BatchOutcome, String> {
-    let calls = compile_actions(raw_actions)?;
+    execute_actions_with_state(backend, raw_actions, None)
+}
+
+pub fn execute_actions_with_state(
+    backend: &mut dyn AgentBackend,
+    raw_actions: &[Value],
+    state: Option<&ScreenState>,
+) -> Result<BatchOutcome, String> {
+    let calls = compile_actions_with_state(raw_actions, state)?;
     let mut outcome = BatchOutcome {
         ok: true,
         ..Default::default()
@@ -542,6 +603,39 @@ mod tests {
             CompiledOp::Device(v) => {
                 assert_eq!(v["type"], "launch");
                 assert_eq!(v["selector"], "Settings");
+            }
+            _ => panic!("expected device action"),
+        }
+    }
+
+    #[test]
+    fn click_on_index_compiles_to_fast_coordinate_tap() {
+        use crate::core::ui::{NodeBounds, UiNode};
+        let state = ScreenState {
+            package_name: "com.demo".into(),
+            screen_width: 1000,
+            screen_height: 2000,
+            nodes: vec![UiNode {
+                id: 7,
+                cls: "Button".into(),
+                label: "Send".into(),
+                bounds: NodeBounds { left: 100, top: 200, right: 300, bottom: 400 },
+                clickable: true,
+                ..Default::default()
+            }],
+            truncated_count: 0,
+        };
+        let compiled = compile_action_with_state(
+            &json!({"action":"click","target":"#7"}),
+            Some(&state),
+        )
+        .unwrap();
+        assert!(compiled.summary.starts_with("tap #7"));
+        match compiled.op {
+            CompiledOp::Device(v) => {
+                assert_eq!(v["type"], "tap_pct");
+                assert_eq!(v["xPct"], 20.0);
+                assert_eq!(v["yPct"], 15.0);
             }
             _ => panic!("expected device action"),
         }
