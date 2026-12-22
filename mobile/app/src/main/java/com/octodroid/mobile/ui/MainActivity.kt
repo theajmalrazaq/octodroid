@@ -95,6 +95,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra("auto_start_bridge", false) == true) {
+            startBridge(this, ConnectionMode.USB)
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -124,6 +127,14 @@ class MainActivity : ComponentActivity() {
                     OctodroidScreen()
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("auto_start_bridge", false)) {
+            startBridge(this, ConnectionMode.USB)
         }
     }
 }

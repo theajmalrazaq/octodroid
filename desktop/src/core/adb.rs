@@ -217,12 +217,6 @@ fn apk_candidate_paths() -> Vec<PathBuf> {
         }
     }
     paths.push(apk_cache_path());
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join("mobile/app/build/outputs/apk/debug/octodroid-mobile.apk"));
-        paths.push(cwd.join("mobile/app/build/outputs/apk/debug/app-debug.apk"));
-        paths.push(cwd.join("mobile/build/outputs/apk/debug/octodroid-mobile.apk"));
-        paths.push(cwd.join("mobile/build/outputs/apk/debug/app-debug.apk"));
-    }
     paths
 }
 
@@ -528,21 +522,9 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
             "start",
             "-n",
             "com.octodroid.mobile/.ui.MainActivity",
-        ],
-    );
-    let _ = run_adb(
-        Some(&serial),
-        &[
-            "shell",
-            "am",
-            "start-foreground-service",
-            "-n",
-            "com.octodroid.mobile/.bridge.BridgeForegroundService",
-            "-a",
-            "com.octodroid.mobile.START_BRIDGE",
-            "--es",
-            "connection_mode",
-            "USB",
+            "--ez",
+            "auto_start_bridge",
+            "true",
         ],
     );
 
