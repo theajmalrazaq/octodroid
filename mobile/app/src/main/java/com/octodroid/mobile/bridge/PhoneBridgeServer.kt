@@ -32,6 +32,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -333,6 +334,7 @@ class PhoneBridgeServer(
     }
 
     private fun handleClient(socket: Socket) {
+        try {
         socket.use { sock ->
             sock.tcpNoDelay = true
             sock.soTimeout = 300_000
@@ -1147,6 +1149,13 @@ class PhoneBridgeServer(
             }
             if (!keepAlive) break
             }
+        }
+        } catch (e: IOException) {
+            // Client timeout/disconnect (desktop preview, cancelled request, broken pipe)
+            // must only close this connection, never crash the bridge process.
+            BridgeState.appendLog("client disconnected: ${e.message ?: e::class.simpleName}")
+        } catch (e: Exception) {
+            BridgeState.appendLog("client error: ${e.message ?: e::class.simpleName}")
         }
     }
 

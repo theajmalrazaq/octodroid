@@ -318,7 +318,8 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
 
     private fun isBrowserPackage(pkg: String): Boolean {
         val p = pkg.lowercase()
-        return p.contains("chrome") || p.contains("browser") || p.contains("firefox") || p.contains("opera")
+        return p.contains("chrome") || p.contains("browser") || p.contains("firefox") ||
+            p.contains("opera") || p.contains("webview") || p.contains("chromium")
     }
 
     private fun screenSignature(): String {

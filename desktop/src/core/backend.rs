@@ -264,6 +264,42 @@ pub trait AgentBackend {
     }
 }
 
+fn screen_has_opaque_surface(state: &ScreenState) -> bool {
+    let pkg = state.package_name.to_lowercase();
+    if pkg.contains("webview") || pkg.contains("chromium") || pkg.contains("browser") {
+        return true;
+    }
+    state.nodes.iter().any(|node| {
+        let cls = node.cls.to_lowercase();
+        cls.contains("webview")
+            || cls.contains("chromium")
+            || cls.contains("surfaceview")
+            || cls.contains("glsurfaceview")
+            || cls.contains("textureview")
+            || cls.contains("flutterview")
+            || cls.contains("unityplayer")
+            || cls.contains("canvas")
+    })
+}
+
+fn screen_needs_ocr_fallback(state: &ScreenState) -> bool {
+    if state.nodes.is_empty() {
+        return true;
+    }
+    let meaningful = state
+        .nodes
+        .iter()
+        .filter(|node| {
+            let labeled = !node.label.trim().is_empty() || !node.desc.trim().is_empty();
+            labeled || node.clickable || node.editable
+        })
+        .count();
+    if meaningful < 4 {
+        return true;
+    }
+    screen_has_opaque_surface(state) && meaningful < 12
+}
+
 pub struct LiveBackend {
     pub url: String,
     pub token: String,
@@ -285,12 +321,19 @@ impl LiveBackend {
 
     fn observe_untimed(&mut self, force_ocr: bool) -> Result<ScreenState, String> {
         let state = ui::fetch_state_opts(&self.url, &self.token, force_ocr)?;
-        if force_ocr || !state.nodes.is_empty() {
+        if force_ocr {
+            self.empty_observations = 0;
+            return Ok(state);
+        }
+        if !screen_needs_ocr_fallback(&state) {
             self.empty_observations = 0;
             return Ok(state);
         }
         self.empty_observations = self.empty_observations.saturating_add(1);
-        if self.empty_observations >= 2 {
+        // Canvas/WebView/Flutter/SurfaceView apps often expose only a handful of
+        // unlabeled wrapper nodes. Merge on-device OCR immediately for those
+        // opaque surfaces instead of failing with an unusable tree.
+        if screen_has_opaque_surface(&state) || self.empty_observations >= 2 {
             if let Ok(tier2) = ui::fetch_state_opts(&self.url, &self.token, true) {
                 if !tier2.nodes.is_empty() {
                     return Ok(tier2);
@@ -590,6 +633,43 @@ pub fn fetch_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_sparse_canvas_and_webview_for_tier2_ocr_fallback() {
+        use crate::core::ui::UiNode;
+        let mut state = ScreenState {
+            package_name: "org.chromium.webview_shell".to_string(),
+            screen_width: 720,
+            screen_height: 1280,
+            nodes: vec![UiNode {
+                id: 1,
+                cls: "android.webkit.WebView".to_string(),
+                ..Default::default()
+            }],
+            truncated_count: 0,
+        };
+        assert!(screen_has_opaque_surface(&state));
+        assert!(screen_needs_ocr_fallback(&state));
+        for id in 2..16 {
+            state.nodes.push(UiNode {
+                id,
+                cls: "android.widget.Button".to_string(),
+                label: format!("Button {id}"),
+                clickable: true,
+                ..Default::default()
+            });
+        }
+        assert!(!screen_needs_ocr_fallback(&state));
+        state.package_name = "com.android.settings".to_string();
+        state.nodes.clear();
+        state.nodes.push(UiNode {
+            id: 1,
+            cls: "android.widget.TextView".to_string(),
+            label: "Battery".to_string(),
+            ..Default::default()
+        });
+        assert!(screen_needs_ocr_fallback(&state));
+    }
 
     #[test]
     fn compact_outcome_preserves_non_default_trace_fields() {
