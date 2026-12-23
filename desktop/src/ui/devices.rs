@@ -386,13 +386,13 @@ fn usb_setup_card(s: &State, k: &Kit) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
-                    text("Connected devices")
+                    text("Available devices")
                         .key("usb-setup-title")
                         .font(widgets::CARD_TITLE)
                         .color(c.text_base),
                 )
                 .child(
-                    text("All phones and emulators visible to ADB. Setup installs the Octodroid app, grants permissions, enables Accessibility, starts the bridge, and pairs this computer automatically.")
+                    text("All phones and virtual Android devices available to ADB. Setup installs the Octodroid app, grants permissions, enables Accessibility, starts the bridge, and pairs this computer automatically.")
                         .key("usb-setup-desc")
                         .font(k.ty.small)
                         .color(c.text_muted)
@@ -479,7 +479,7 @@ fn usb_setup_card(s: &State, k: &Kit) -> El {
                 .flex_wrap();
             if dev.is_emulator {
                 badges = badges.child(
-                    Badge::new("Emulator")
+                    Badge::new("Virtual")
                         .variant(BadgeVariant::Subtle)
                         .build(k),
                 );

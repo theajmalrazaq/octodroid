@@ -599,7 +599,11 @@ impl State {
             DeviceProfile {
                 url,
                 token,
-                adb_serial: if adb.is_empty() { None } else { Some(adb) },
+                adb_serial: if adb.is_empty() {
+                    None
+                } else {
+                    Some(adb::canonical_adb_serial(&adb))
+                },
             },
         );
         if self.bridge.default.is_none() {

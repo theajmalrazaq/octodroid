@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+
+use super::adb;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::env;
@@ -74,6 +76,14 @@ pub fn load_config_from(path: &Path) -> BridgeConfig {
     } else {
         cfg.url = None;
         cfg.token = None;
+    }
+    for profile in cfg.devices.values_mut() {
+        if let Some(serial) = &mut profile.adb_serial {
+            let canonical = adb::canonical_adb_serial(serial);
+            if canonical != *serial {
+                *serial = canonical;
+            }
+        }
     }
     cfg
 }

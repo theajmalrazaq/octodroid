@@ -143,56 +143,107 @@ pub struct UsbSetupOutcome {
     pub installed: bool,
 }
 
-/// Parse `adb devices -l` into every connected/visible ADB device (including unauthorized/offline).
-pub fn parse_adb_devices_detailed(raw: &str) -> Vec<UsbDevice> {
-    raw.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('*') {
-                return None;
-            }
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?.to_string();
-            let state = parts.next()?.to_string();
-            let mut model = String::new();
-            let mut product = String::new();
-            let mut device = String::new();
-            for token in parts {
-                let Some((key, value)) = token.split_once(':') else {
-                    continue;
-                };
-                match key {
-                    "model" => model = value.to_string(),
-                    "product" => product = value.to_string(),
-                    "device" => device = value.to_string(),
-                    _ => {}
-                }
-            }
-            let lower_product = product.to_lowercase();
-            let lower_model = model.to_lowercase();
-            let lower_device = device.to_lowercase();
-            let is_emulator = serial.starts_with("emulator-")
-                || lower_product.contains("sdk")
-                || lower_product.contains("goldfish")
-                || lower_product.contains("ranchu")
-                || lower_product.contains("redroid")
-                || lower_model.contains("redroid")
-                || lower_device.contains("redroid");
-            Some(UsbDevice {
-                serial,
-                state,
-                model,
-                product,
-                device,
-                is_emulator,
-            })
-        })
-        .collect()
+/// Canonicalize network ADB aliases so `localhost:5555` and `127.0.0.1:5555`
+/// refer to one virtual device instead of appearing twice.
+pub fn canonical_adb_serial(serial: &str) -> String {
+    let trimmed = serial.trim();
+    if let Some(rest) = trimmed.strip_prefix("localhost:") {
+        format!("127.0.0.1:{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("[::1]:") {
+        format!("127.0.0.1:{rest}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
-/// List every ADB device visible to the host (USB phones and emulators).
+/// Parse `adb devices -l` into every connected/visible ADB device (including unauthorized/offline).
+pub fn parse_adb_devices_detailed(raw: &str) -> Vec<UsbDevice> {
+    let mut devices: Vec<UsbDevice> = Vec::new();
+    for line in raw.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        let mut model = String::new();
+        let mut product = String::new();
+        let mut device = String::new();
+        for token in parts {
+            let Some((key, value)) = token.split_once(':') else {
+                continue;
+            };
+            match key {
+                "model" => model = value.to_string(),
+                "product" => product = value.to_string(),
+                "device" => device = value.to_string(),
+                _ => {}
+            }
+        }
+        let lower_product = product.to_lowercase();
+        let lower_model = model.to_lowercase();
+        let lower_device = device.to_lowercase();
+        let is_emulator = serial.starts_with("emulator-")
+            || lower_product.contains("sdk")
+            || lower_product.contains("goldfish")
+            || lower_product.contains("ranchu")
+            || lower_product.contains("redroid")
+            || lower_model.contains("redroid")
+            || lower_device.contains("redroid");
+        let candidate = UsbDevice {
+            serial: canonical_adb_serial(serial),
+            state: state.to_string(),
+            model,
+            product,
+            device,
+            is_emulator,
+        };
+        if let Some(existing) = devices
+            .iter_mut()
+            .find(|existing| existing.serial == candidate.serial)
+        {
+            if candidate.ready() && !existing.ready() {
+                *existing = candidate;
+            }
+        } else {
+            devices.push(candidate);
+        }
+    }
+    devices
+}
+
+fn normalize_adb_network_aliases() {
+    let Ok(raw) = run_adb(None, &["devices"]) else {
+        return;
+    };
+    let serials: Vec<String> = raw
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect();
+    for alias in &serials {
+        let trimmed = alias.trim();
+        if !trimmed.starts_with("localhost:") && !trimmed.starts_with("[::1]:") {
+            continue;
+        }
+        let canonical = canonical_adb_serial(trimmed);
+        if !serials.iter().any(|existing| existing.trim() == canonical)
+            && run_adb(None, &["connect", &canonical]).is_err()
+        {
+            continue;
+        }
+        let _ = run_adb(None, &["disconnect", trimmed]);
+    }
+}
+
+/// List every ADB device visible to the host (phones and virtual devices).
 pub fn list_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    normalize_adb_network_aliases();
     let out = run_adb(None, &["devices", "-l"])?;
     Ok(parse_adb_devices_detailed(&out))
 }
@@ -351,19 +402,23 @@ fn ensure_octodroid_installed(serial: &str, apk: &Path) -> Result<bool, String> 
 }
 /// Parse `adb devices` stdout into connected device serials (state == "device").
 pub fn parse_adb_devices(raw: &str) -> Vec<String> {
-    raw.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?;
-            let state = parts.next()?;
-            if state == "device" {
-                Some(serial.to_string())
-            } else {
-                None
+    let mut devices: Vec<String> = Vec::new();
+    for line in raw.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if state == "device" {
+            let canonical = canonical_adb_serial(serial);
+            if !devices.contains(&canonical) {
+                devices.push(canonical);
             }
-        })
-        .collect()
+        }
+    }
+    devices
 }
 
 /// Parse `pm list packages` output into sorted unique package names.
@@ -1511,6 +1566,18 @@ mod tests {
         assert!(!devices[0].is_emulator);
         assert!(devices[1].is_emulator);
         assert!(!devices[1].ready());
+    }
+
+    #[test]
+    fn canonicalizes_and_deduplicates_localhost_adb_aliases() {
+        let raw = "List of devices attached\nlocalhost:5555 device product:redroid_x86_64 model:redroid15 device:redroid_x86_64\n127.0.0.1:5555 device product:redroid_x86_64 model:redroid15 device:redroid_x86_64\n";
+        let devices = parse_adb_devices_detailed(raw);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial, "127.0.0.1:5555");
+        assert_eq!(
+            parse_adb_devices(raw),
+            vec!["127.0.0.1:5555".to_string()]
+        );
     }
 
     #[test]
