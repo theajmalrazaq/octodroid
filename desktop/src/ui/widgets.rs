@@ -146,12 +146,13 @@ pub fn stat_tile(k: &Kit, key: &str, label: &str, value: &str) -> El {
         .key(key)
         .grow(1.0)
         .shrink()
-        .gap(2.0)
-        .radius(k.radius.md)
+        .min_w(0.0)
+        .gap(1.0)
+        .radius(k.radius.sm)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted)
-        .px(10.0)
-        .py(8.0)
+        .px(7.0)
+        .py(5.0)
         .child(
             text(label)
                 .key("label")
@@ -161,7 +162,7 @@ pub fn stat_tile(k: &Kit, key: &str, label: &str, value: &str) -> El {
         .child(
             text(value)
                 .key("value")
-                .font(k.ty.ui_medium)
+                .font(k.ty.small_medium)
                 .color(k.c.text_base),
         )
 }

@@ -107,9 +107,9 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .h_full()
         .fill(c.page)
         .px(12.0)
-        .pt(18.0)
-        .pb(14.0)
-        .gap(14.0)
+        .pt(16.0)
+        .pb(12.0)
+        .gap(10.0)
         .child(
             row()
                 .key("brand")
@@ -148,6 +148,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         )
         .child(nav)
         .child(spacer())
+        .child(agent::metrics_card(s, k))
         .child(sidebar_status(s, k))
         .child(
             row()
