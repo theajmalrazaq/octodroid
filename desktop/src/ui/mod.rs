@@ -81,14 +81,8 @@ fn sidebar(s: &State, k: &Kit) -> El {
                         if !s.usb_devices_busy {
                             s.refresh_usb_devices();
                         }
-                        if !s.emulators_busy {
-                            s.refresh_emulators();
-                        }
                         if !s.native_android_busy {
                             s.refresh_native_android();
-                        }
-                        if !s.vphone_refreshing {
-                            s.refresh_vphone();
                         }
                     }
                 })

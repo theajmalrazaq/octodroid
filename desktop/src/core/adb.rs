@@ -6,7 +6,7 @@ use std::io;
 use std::env;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::http::{http_request, http_request_raw};
@@ -68,18 +68,6 @@ fn find_adb_binary() -> PathBuf {
     PathBuf::from("adb")
 }
 
-fn find_emulator_binary() -> Result<PathBuf, String> {
-    if let Some(path) = find_in_path("emulator") {
-        return Ok(path);
-    }
-    for root in sdk_roots() {
-        let candidate = root.join("emulator").join("emulator");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err("Android emulator binary not found. Install the Android SDK emulator or set ANDROID_HOME.".to_string())
-}
 
 fn adb_cmd(serial: Option<&str>) -> Command {
     let mut cmd = Command::new(find_adb_binary());
@@ -812,399 +800,14 @@ fn parse_picker_output(output: std::process::Output) -> Result<Option<String>, S
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmulatorAvd {
-    pub name: String,
-    pub running_serial: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmulatorStartOutcome {
-    pub avd: String,
-    pub serial: String,
-    pub booted: bool,
-}
-
-fn parse_avd_names(raw: &str) -> Vec<String> {
-    let mut names: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with('#')
-                && !line.starts_with('[')
-                && !line.starts_with("INFO")
-                && !line.starts_with("WARNING")
-                && !line.starts_with("ERROR")
-        })
-        .map(str::to_string)
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn parse_emulator_avd_name(raw: &str) -> Option<String> {
-    raw.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("OK"))
-        .map(str::to_string)
-}
-
-fn query_emulator_avd(serial: &str) -> Option<String> {
-    if let Ok(out) = run_adb(Some(serial), &["emu", "avd", "name"]) {
-        if let Some(name) = parse_emulator_avd_name(&out) {
-            return Some(name);
-        }
-    }
-    let out = run_adb(Some(serial), &["shell", "getprop", "ro.boot.qemu.avd_name"]).ok()?;
-    let name = out.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
-}
-
-fn running_emulator_map() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(out) = run_adb(None, &["devices"]) else {
-        return map;
-    };
-    for serial in parse_adb_devices(&out) {
-        if serial.starts_with("emulator-") {
-            if let Some(avd) = query_emulator_avd(&serial) {
-                map.insert(avd, serial);
-            }
-        }
-    }
-    map
-}
-
-/// List Android Virtual Devices (AVDs) installed in the local Android SDK
-/// together with the ADB serial of any AVD that is currently running.
-pub fn list_emulators() -> Result<Vec<EmulatorAvd>, String> {
-    let emulator = find_emulator_binary()?;
-    let output = Command::new(&emulator)
-        .arg("-list-avds")
-        .output()
-        .map_err(|err| format!("Failed to run Android emulator: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim()
-        } else {
-            "unknown error"
-        };
-        return Err(format!("Could not list Android Virtual Devices: {detail}"));
-    }
-    let mut names = parse_avd_names(&stdout);
-    let running = running_emulator_map();
-    for running_avd in running.keys() {
-        if !names.contains(running_avd) {
-            names.push(running_avd.clone());
-        }
-    }
-    names.sort();
-    Ok(names
-        .into_iter()
-        .map(|name| EmulatorAvd {
-            running_serial: running.get(&name).cloned(),
-            name,
-        })
-        .collect())
-}
-
-fn emulator_log_path(avd: &str) -> PathBuf {
-    let safe: String = avd
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let cache_root = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    cache_root
-        .join("octodroid")
-        .join(format!("emulator-{safe}.log"))
-}
-
-fn read_log_tail(path: &Path, max_lines: usize) -> String {
-    let raw = fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join(" · ")
+fn has_host_gpu() -> bool {
+    Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/dri/card0").exists()
 }
 
 fn is_boot_complete(serial: &str) -> bool {
     run_adb(Some(serial), &["shell", "getprop", "sys.boot_completed"])
         .map(|out| out.trim() == "1")
         .unwrap_or(false)
-}
-
-fn avd_config_path(avd: &str) -> Option<PathBuf> {
-    let avd_home = env::var_os("ANDROID_AVD_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".android").join("avd")))?;
-    let path = avd_home.join(format!("{avd}.avd")).join("config.ini");
-    if path.is_file() {
-        Some(path)
-    } else {
-        None
-    }
-}
-
-fn parse_mb_value(raw: &str) -> Option<u32> {
-    let digits: String = raw
-        .trim()
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
-fn has_host_gpu() -> bool {
-    Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/dri/card0").exists()
-}
-
-/// The AVDs created by older SDK setups often disable GPU acceleration or use
-/// too little RAM. Enable host GPU rendering and a practical memory size so
-/// the emulator is usable for live screen automation.
-fn optimize_avd_config(avd: &str) -> Option<String> {
-    let path = avd_config_path(avd)?;
-    let original = fs::read_to_string(&path).ok()?;
-    let gpu_mode = if has_host_gpu() { "host" } else { "auto" };
-    let mut out = String::with_capacity(original.len() + 64);
-    let mut saw_gpu_enabled = false;
-    let mut saw_gpu_mode = false;
-    let mut saw_ram = false;
-    let mut saw_cores = false;
-    for line in original.lines() {
-        let trimmed = line.trim();
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key = key.trim();
-            match key {
-                "hw.gpu.enabled" => {
-                    saw_gpu_enabled = true;
-                    out.push_str("hw.gpu.enabled = yes\n");
-                }
-                "hw.gpu.mode" => {
-                    saw_gpu_mode = true;
-                    out.push_str(&format!("hw.gpu.mode = {gpu_mode}\n"));
-                }
-                "hw.ramSize" => {
-                    saw_ram = true;
-                    let mb = parse_mb_value(value).unwrap_or(0);
-                    if mb < 3072 {
-                        out.push_str("hw.ramSize = 3072M\n");
-                    } else {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                "hw.cpu.ncore" => {
-                    saw_cores = true;
-                    let cores = parse_mb_value(value).unwrap_or(0);
-                    if cores < 4 {
-                        out.push_str("hw.cpu.ncore = 4\n");
-                    } else {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                _ => {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-            }
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if !saw_gpu_enabled {
-        out.push_str("hw.gpu.enabled = yes\n");
-    }
-    if !saw_gpu_mode {
-        out.push_str(&format!("hw.gpu.mode = {gpu_mode}\n"));
-    }
-    if !saw_ram {
-        out.push_str("hw.ramSize = 3072M\n");
-    }
-    if !saw_cores {
-        out.push_str("hw.cpu.ncore = 4\n");
-    }
-    if out != original {
-        let backup = path.with_extension("ini.octodroid.bak");
-        if !backup.exists() {
-            let _ = fs::copy(&path, &backup);
-        }
-        let _ = fs::write(&path, out);
-        Some(format!("GPU={gpu_mode}, RAM=3072M, cores=4"))
-    } else {
-        Some(format!("GPU={gpu_mode}"))
-    }
-}
-
-/// Launch an installed AVD in its own emulator window and wait (up to two minutes)
-/// for Android to appear in ADB and finish booting.
-pub fn start_emulator(avd: &str) -> Result<EmulatorStartOutcome, String> {
-    let avd = avd.trim();
-    if avd.is_empty() {
-        return Err("Choose an Android Virtual Device to start.".to_string());
-    }
-    let emulator = find_emulator_binary()?;
-    let available = list_emulators()?;
-    let Some(info) = available.iter().find(|item| item.name == avd) else {
-        return Err(format!(
-            "AVD '{avd}' was not found. Press Refresh to reload available emulators."
-        ));
-    };
-    if let Some(serial) = &info.running_serial {
-        return Ok(EmulatorStartOutcome {
-            avd: avd.to_string(),
-            serial: serial.clone(),
-            booted: true,
-        });
-    }
-    let _optimized = optimize_avd_config(avd);
-    let gpu_arg = if has_host_gpu() { "host" } else { "auto" };
-
-    let log_path = emulator_log_path(avd);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Could not create emulator log directory: {err}"))?;
-    }
-    let log_out = fs::File::create(&log_path)
-        .map_err(|err| format!("Could not create emulator log file: {err}"))?;
-    let log_err = log_out
-        .try_clone()
-        .map_err(|err| format!("Could not open emulator log file: {err}"))?;
-
-    // Use setsid when available so closing Octodroid leaves the emulator running.
-    let mut command = if let Some(setsid) = find_in_path("setsid") {
-        let mut cmd = Command::new(setsid);
-        cmd.arg(&emulator);
-        cmd
-    } else {
-        Command::new(&emulator)
-    };
-    command
-        .args(["-avd", avd, "-no-boot-anim", "-gpu", gpu_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("Could not launch Android emulator: {err}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let mut serial_seen: Option<String> = None;
-    let mut child_done = false;
-    while Instant::now() < deadline {
-        if let Ok(devices) = list_usb_devices() {
-            for dev in devices.into_iter().filter(|d| d.is_emulator && d.ready()) {
-                if query_emulator_avd(&dev.serial).as_deref() == Some(avd) {
-                    serial_seen = Some(dev.serial.clone());
-                    if is_boot_complete(&dev.serial) {
-                        return Ok(EmulatorStartOutcome {
-                            avd: avd.to_string(),
-                            serial: dev.serial,
-                            booted: true,
-                        });
-                    }
-                }
-            }
-        }
-        if !child_done {
-            if let Ok(Some(status)) = child.try_wait() {
-                child_done = true;
-                // A success exit usually means setsid detached a child we no longer track.
-                if !status.success() {
-                    let tail = read_log_tail(&log_path, 4);
-                    let detail = if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {tail}")
-                    };
-                    return Err(format!(
-                        "Emulator '{avd}' exited before it became ready ({status}){detail}"
-                    ));
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
-    if let Some(serial) = serial_seen {
-        Ok(EmulatorStartOutcome {
-            avd: avd.to_string(),
-            serial,
-            booted: false,
-        })
-    } else {
-        let tail = read_log_tail(&log_path, 4);
-        let detail = if tail.is_empty() {
-            String::new()
-        } else {
-            format!(" — {tail}")
-        };
-        Err(format!(
-            "Timed out waiting for emulator '{avd}' to appear in ADB{detail}. Log: {}",
-            log_path.display()
-        ))
-    }
-}
-
-/// Ask a running emulator to shut down through the ADB emulator console.
-pub fn stop_emulator(serial: &str) -> Result<String, String> {
-    let serial = serial.trim();
-    if !serial.starts_with("emulator-") {
-        return Err("Only running Android emulators can be stopped here.".to_string());
-    }
-    let avd = query_emulator_avd(serial);
-    match run_adb(Some(serial), &["emu", "kill"]) {
-        Ok(_) => {}
-        Err(err) => {
-            let still_listed = list_usb_devices()
-                .unwrap_or_default()
-                .iter()
-                .any(|device| device.serial == serial);
-            if still_listed {
-                return Err(format!("Could not stop emulator {serial}: {err}"));
-            }
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        let still_listed = list_usb_devices()
-            .unwrap_or_default()
-            .iter()
-            .any(|device| device.serial == serial);
-        if !still_listed {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    let label = avd.unwrap_or_else(|| serial.to_string());
-    Ok(format!("Stopped {label} ({serial})."))
 }
 
 pub const REDROID_CONTAINER: &str = "octodroid-redroid";
@@ -1531,7 +1134,7 @@ pub fn start_redroid() -> Result<RedroidStartOutcome, String> {
                 .ok_or("Redroid is running but its ADB port mapping is missing. Remove the container and start again.")?;
             let serial = format!("127.0.0.1:{port}");
             let _ = run_adb(None, &["connect", &serial]);
-            let booted = is_boot_complete(&serial);
+            let booted = wait_for_redroid_ready(&runtime, &serial, Duration::from_secs(120))?;
             return Ok(RedroidStartOutcome {
                 serial,
                 booted,
@@ -1647,169 +1250,19 @@ pub fn stop_redroid() -> Result<String, String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VphoneVm {
-    pub name: String,
-    pub running: bool,
-    pub pid: Option<u32>,
-    pub cid: Option<String>,
+pub struct RedroidSetupOutcome {
+    pub start: RedroidStartOutcome,
+    pub setup: UsbSetupOutcome,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VphoneStatus {
-    pub available: bool,
-    pub binary: String,
-    pub vms: Vec<VphoneVm>,
-    pub detail: Option<String>,
-}
-
-fn find_vphone_binary() -> Option<PathBuf> {
-    if let Some(explicit) = env::var_os("VPHONE_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(path) = find_in_path("vphone") {
-        return Some(path);
-    }
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    for rel in [
-        "vphone-linux/vphone",
-        "Projects/vphone-linux/vphone",
-        "vphone/vphone",
-        "src/vphone-linux/vphone",
-        ".local/src/vphone-linux/vphone",
-    ] {
-        let path = home.join(rel);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn parse_vphone_list(raw: &str) -> Vec<VphoneVm> {
-    let mut vms = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("==>") || trimmed.starts_with("Usage:") {
-            continue;
-        }
-        let (name, rest) = if let Some(pos) = trimmed.find(" running (") {
-            (trimmed[..pos].trim(), &trimmed[pos + 1..])
-        } else if let Some(pos) = trimmed.find(" stopped,") {
-            (trimmed[..pos].trim(), &trimmed[pos + 1..])
-        } else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        let running = rest.starts_with("running");
-        let pid = rest
-            .find("QEMU pid ")
-            .and_then(|pos| {
-                let tail = &rest[pos + "QEMU pid ".len()..];
-                let digits: String = tail
-                    .chars()
-                    .take_while(|ch| ch.is_ascii_digit())
-                    .collect();
-                digits.parse::<u32>().ok()
-            });
-        let cid = rest
-            .find("vsock CID ")
-            .map(|pos| {
-                let tail = &rest[pos + "vsock CID ".len()..];
-                tail.split_whitespace().next().unwrap_or("").to_string()
-            })
-            .filter(|value| !value.is_empty());
-        vms.push(VphoneVm {
-            name: name.to_string(),
-            running,
-            pid,
-            cid,
-        });
-    }
-    vms.sort_by(|a, b| a.name.cmp(&b.name));
-    vms
-}
-
-fn vphone_command(binary: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(binary)
-        .args(args)
-        .output()
-        .map_err(|err| format!("Failed to run vphone: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim()
-        } else {
-            "vphone command failed"
-        };
-        return Err(detail.to_string());
-    }
-    Ok(stdout.into_owned())
-}
-
-/// Discover vphone-linux (`YahiaAngelo/vphone-linux`) and list its virtual iPhone VMs.
-pub fn vphone_status() -> VphoneStatus {
-    let Some(binary) = find_vphone_binary() else {
-        return VphoneStatus {
-            available: false,
-            binary: String::new(),
-            vms: Vec::new(),
-            detail: Some(
-                "vphone-linux was not found. Install it from github.com/YahiaAngelo/vphone-linux, run ./setup/setup.sh and ./setup/create-vm.sh, then ./vphone install (or set VPHONE_BIN).".to_string(),
-            ),
-        };
-    };
-    let binary_string = binary.to_string_lossy().to_string();
-    match vphone_command(&binary, &["list"]) {
-        Ok(raw) => VphoneStatus {
-            available: true,
-            binary: binary_string,
-            vms: parse_vphone_list(&raw),
-            detail: None,
-        },
-        Err(err) => VphoneStatus {
-            available: true,
-            binary: binary_string,
-            vms: Vec::new(),
-            detail: Some(format!("Could not list vphone VMs: {err}")),
-        },
-    }
-}
-
-/// Start a vphone-linux virtual iPhone in its own QEMU window. The launcher returns
-/// once QEMU is up; iOS itself finishes booting and unlocks in the window.
-pub fn start_vphone_vm(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Choose a virtual iPhone VM to start.".to_string());
-    }
-    let binary = find_vphone_binary().ok_or_else(|| {
-        "vphone-linux is not configured. Install it and run ./vphone install, or set VPHONE_BIN.".to_string()
-    })?;
-    vphone_command(&binary, &["start", "--fast", name])?;
-    Ok(format!(
-        "Started virtual iPhone '{name}'. Its window opens now; iOS unlocks in about 1-3 minutes."
-    ))
-}
-
-/// Shut down a running vphone-linux virtual iPhone through vphoned.
-pub fn stop_vphone_vm(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Choose a virtual iPhone VM to stop.".to_string());
-    }
-    let binary = find_vphone_binary().ok_or_else(|| {
-        "vphone-linux is not configured. Install it and run ./vphone install, or set VPHONE_BIN.".to_string()
-    })?;
-    vphone_command(&binary, &["stop", name])?;
-    Ok(format!("Stopped virtual iPhone '{name}'."))
+/// One-command virtual Android setup: ensure the native Redroid container is
+/// downloaded/started and booted, then install the latest Octodroid APK, grant
+/// permissions, enable Accessibility, start the bridge, forward the port, and
+/// pair the device.
+pub fn setup_redroid() -> Result<RedroidSetupOutcome, String> {
+    let start = start_redroid()?;
+    let setup = setup_usb_device(Some(&start.serial))?;
+    Ok(RedroidSetupOutcome { start, setup })
 }
 
 #[cfg(test)]
@@ -1861,39 +1314,8 @@ invalid line
         );
     }
 
-    #[test]
-    fn parses_avd_list_and_ignores_emulator_noise() {
-        let raw = "Pixel_9_API_35\nocto_small\nINFO | Using GPU mode\n# comment\n\nocto_small\n";
-        assert_eq!(
-            parse_avd_names(raw),
-            vec!["Pixel_9_API_35".to_string(), "octo_small".to_string()]
-        );
-    }
 
-    #[test]
-    fn parses_running_emulator_avd_name() {
-        assert_eq!(
-            parse_emulator_avd_name("octo_small\nOK\n"),
-            Some("octo_small".to_string())
-        );
-        assert_eq!(parse_emulator_avd_name("\nOK\n"), None);
-    }
 
-    #[test]
-    fn parses_vphone_list_output() {
-        let raw = "iphone16pro                       running (QEMU pid 4211), vsock CID 3
-iphone-duo                        stopped, vsock CID 5
-";
-        let vms = parse_vphone_list(raw);
-        assert_eq!(vms.len(), 2);
-        assert_eq!(vms[0].name, "iphone-duo");
-        assert!(!vms[0].running);
-        assert_eq!(vms[0].cid.as_deref(), Some("5"));
-        assert_eq!(vms[1].name, "iphone16pro");
-        assert!(vms[1].running);
-        assert_eq!(vms[1].pid, Some(4211));
-        assert_eq!(vms[1].cid.as_deref(), Some("3"));
-    }
 
     #[test]
     fn parses_redroid_container_inspect() {

@@ -43,9 +43,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.test_active_health();
     s.refresh_apps();
     s.refresh_usb_devices();
-    s.refresh_emulators();
     s.refresh_native_android();
-    s.refresh_vphone();
     s.ensure_live_preview();
 }
 
