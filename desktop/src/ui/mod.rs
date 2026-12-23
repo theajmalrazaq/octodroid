@@ -38,7 +38,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(c.bg_base)
         .child(sidebar(s, k))
-        .child(el().key("sidebar-edge").w(1.0).h_full().fill(c.border_base))
         .child(content(s, k));
 
     rune_kit::root(base, overlays)
@@ -105,7 +104,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .key("sidebar")
         .w(SIDEBAR_W)
         .h_full()
-        .fill(c.page)
+        .fill(c.bg_base)
         .px(12.0)
         .pt(16.0)
         .pb(12.0)

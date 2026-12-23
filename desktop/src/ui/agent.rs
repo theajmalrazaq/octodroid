@@ -82,10 +82,11 @@ pub fn page(s: &State, k: &Kit) -> El {
         .child(
             col()
                 .key("agent-right")
-                .w(218.0)
+                .w(300.0)
                 .h_full()
                 .min_h(0.0)
-                .pt(6.0)
+                .justify_center()
+                .items_center()
                 .child(preview_card(s, k)),
         );
     root = root.child(body);
@@ -1533,14 +1534,14 @@ fn composer(s: &State, k: &Kit) -> El {
 
 fn preview_card(s: &State, k: &Kit) -> El {
     let c = &k.c;
-    let phone_w = 218.0_f32;
+    let phone_w = 300.0_f32;
 
     let mut body = col().key("preview-body").w_full().gap(8.0);
 
     if let Some(preview) = &s.preview {
         if let Some(pixels) = &preview.pixels {
             let phone_h = if preview.width > 0 && preview.height > 0 {
-                (phone_w * preview.height as f32 / preview.width as f32).clamp(280.0, 560.0)
+                (phone_w * preview.height as f32 / preview.width as f32).clamp(300.0, 620.0)
             } else {
                 430.0
             };
@@ -1605,7 +1606,7 @@ fn phone_placeholder(k: &Kit, title: &str, desc: &str) -> El {
     col()
         .key("snapshot-placeholder")
         .w_full()
-        .h(420.0)
+        .h(480.0)
         .radius(28.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
