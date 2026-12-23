@@ -5,7 +5,7 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 ## What is this project?
 
 - **Native Linux desktop app (`octodroid`)** — one polished window with five workspaces: **Agent**, **Devices**, **Apps**, **Skills**, and **Settings**. The Agent workspace is a chat-style conversation with the Octodroid icon, streamed assistant bubbles, and a message composer. Built with Rust and Rune, styled with `rune-kit` and the OpenCode theme.
-- **Built-in Virtual Android (Redroid)** — the **Devices** page can download and set up a fast native Android 15 container directly from Octodroid: it pulls the Redroid Docker/Podman image, enables GPU acceleration via `/dev/dri`, boots Android, downloads and installs the latest Octodroid APK, grants permissions, enables Accessibility, starts the bridge, forwards the port, and pairs this computer automatically. Later start/stop and re-setup are one click.
+- **Built-in Virtual Android (Redroid)** — the **Devices** page can download and set up a fast native Android 15 container directly from Octodroid: it pulls the Redroid Docker image, enables GPU acceleration via `/dev/dri`, boots Android, downloads and installs the latest Octodroid APK, grants permissions, enables Accessibility, starts the bridge, forwards the port, and pairs this computer automatically. Later start/stop and re-setup are one click.
 - **Bring your own model** — enter an API key for OpenAI, Groq, Google Gemini, OpenRouter, TokenRouter, DeepSeek, Mistral, xAI, Together AI, or point at a local Ollama / LM Studio / custom OpenAI-compatible endpoint. Keys are saved locally in `~/.config/octodroid/config.json` with mode `0600`, or read from provider environment variables.
 - **Deterministic action loop** — instead of model-authored scripts, each turn calls `actions` with 1–5 AndroidControl-style JSON actions (`click`, `long_press`, `scroll`, `scroll_to`, `open_app`, `input_text`, `navigate_home`, `navigate_back`, `wait`, `wait_for_text`, etc.) executed fail-fast in one batched `/act` request. A task activity rail animates running/done states with expandable thoughts, actions, and screen observations.
 - **On-device Android bridge** — the Android app reads the accessibility hierarchy and dispatches taps, text input, scrolling, and gestures directly through `AccessibilityService` over `/health`, `/snapshot`, `/nodes`, and `/act`.
@@ -18,7 +18,7 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 
 ## How it works
 
-1. **Add a phone or virtual Android** — open **Devices**. Press **Download & setup** under **Virtual Android (Redroid)** (needs Docker or Podman) to provision and pair the container end to end, or connect a USB phone and use **Setup Octodroid**. You can also add a Wi-Fi bridge manually. Devices live in `~/.octodroid_bridge.json` (`0600`).
+1. **Add a phone or virtual Android** — open **Devices**. Press **Download & setup** under **Virtual Android (Redroid)** (needs Docker) to provision and pair the container end to end, or connect a USB phone and use **Setup Octodroid**. You can also add a Wi-Fi bridge manually. Devices live in `~/.octodroid_bridge.json` (`0600`).
 2. **Add a model** — open **Settings**, choose a provider, paste your API key, and save. You can also use `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, or `TOGETHER_API_KEY`.
 3. **Describe a goal in chat** — on **Agent**, type e.g. *"Open Settings, turn on Battery Saver, then go back home"* and press **Send**.
 4. **Watch it act** — the desktop app reads `/snapshot` (with fast on-device OCR), shows the phone live in the sidebar, runs the model's deterministic JSON actions through `/act` in fast batches, sends compact screen diffs back to the model, and displays timing/TTFT/tokens-per-second.
@@ -63,7 +63,7 @@ cd mobile
 gradle testDebugUnitTest assembleDebug
 ```
 
-Virtual Android prerequisites: Docker or Podman for the native Redroid Android container, plus ADB, Linux `loop`, and kernel binderfs support. If Docker, ADB, the Docker daemon, or required kernel support is missing, **Download & setup** prompts once for administrator authorization (via polkit/`pkexec`), installs the missing packages with the system package manager, starts the Docker service, loads the kernel modules, then continues the Redroid setup. If it adds your account to the `docker` group, log out and back in once before retrying. First-time setup downloads the Redroid image (~730 MB) and Octodroid APK; later starts reuse the same container data.
+Virtual Android prerequisites: Docker for the native Redroid Android container, plus ADB, Linux `loop`, and kernel binderfs support. If Docker, ADB, the Docker daemon, or required kernel support is missing, **Download & setup** prompts once for administrator authorization (via polkit/`pkexec`), installs the missing packages with the system package manager, starts the Docker service, loads the kernel modules, then continues the Redroid setup. If it adds your account to the `docker` group, log out and back in once before retrying. First-time setup downloads the Redroid image (~730 MB) and Octodroid APK; later starts reuse the same container data.
 
 Optional environment overrides:
 

@@ -939,34 +939,21 @@ fn parse_container_inspect(raw: &str) -> Option<ContainerInspect> {
 }
 
 fn container_runtime() -> Result<String, String> {
-    let mut errors: Vec<String> = Vec::new();
-    for candidate in ["docker", "podman"] {
-        let Some(binary) = find_in_path(candidate) else {
-            continue;
-        };
-        match Command::new(&binary).arg("info").output() {
-            Ok(output) if output.status.success() => {
-                return Ok(binary.to_string_lossy().to_string());
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = stderr
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or("daemon not reachable");
-                errors.push(format!("{candidate}: {detail}"));
-            }
-            Err(err) => errors.push(format!("{candidate}: {err}")),
+    let Some(binary) = find_in_path("docker") else {
+        return Err("Docker is not installed.".to_string());
+    };
+    match Command::new(&binary).arg("info").output() {
+        Ok(output) if output.status.success() => Ok(binary.to_string_lossy().to_string()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("daemon not reachable");
+            Err(format!("Docker is unavailable ({detail})."))
         }
-    }
-    if errors.is_empty() {
-        Err("Install Docker or Podman to use the native Android container runtime.".to_string())
-    } else {
-        Err(format!(
-            "Native Android container runtime is unavailable ({}). Start Docker or install Podman, then press Refresh.",
-            errors.join("; ")
-        ))
+        Err(err) => Err(format!("Docker is unavailable ({err}).")),
     }
 }
 
@@ -999,7 +986,7 @@ fn install_prereq_packages(need_runtime: bool, need_adb: bool) -> Result<(), Str
         .into_iter()
         .find(|name| find_in_path(name).is_some())
         .ok_or_else(|| {
-            "No supported package manager found. Install Docker (or Podman) and ADB manually, then retry."
+            "No supported package manager found. Install Docker and ADB manually, then retry."
                 .to_string()
         })?;
     let mut packages: Vec<&str> = Vec::new();
@@ -1130,7 +1117,7 @@ fn ensure_adb_available() -> Result<(), String> {
 }
 
 /// Find or install/start the container runtime needed by Redroid. Uses a one-time
-/// graphical polkit prompt (pkexec) when Docker/Podman or ADB is missing or the
+/// graphical polkit prompt (pkexec) when Docker or ADB is missing or the
 /// Docker daemon is stopped.
 fn ensure_container_runtime_ready() -> Result<String, String> {
     if let Ok(runtime) = container_runtime() {
@@ -1401,7 +1388,7 @@ fn wait_for_redroid_ready(runtime: &str, serial: &str, timeout: Duration) -> Res
 }
 
 /// Start (or reuse) the lightweight native Linux Android container (Redroid)
-/// through Docker or Podman and wait for ADB + Android boot completion.
+/// through Docker and wait for ADB + Android boot completion.
 pub fn start_redroid() -> Result<RedroidStartOutcome, String> {
     let runtime = ensure_container_runtime_ready()?;
     ensure_binder_support(&runtime)?;

@@ -74,7 +74,7 @@ fn virtual_android_card(s: &State, k: &Kit) -> El {
                         .color(c.text_base),
                 )
                 .child(
-                    text("Download and set up a fast native Android 15 container directly from Octodroid. It pulls the Redroid image, starts it through Docker/Podman with GPU acceleration, installs the latest Octodroid app, grants permissions, enables Accessibility, starts the bridge, and pairs this computer automatically.")
+                    text("Download and set up a fast native Android 15 container directly from Octodroid. It pulls the Redroid image, starts it through Docker with GPU acceleration, installs the latest Octodroid app, grants permissions, enables Accessibility, starts the bridge, and pairs this computer automatically.")
                         .key("virtual-android-desc")
                         .font(k.ty.small)
                         .color(c.text_muted)
@@ -123,7 +123,7 @@ fn virtual_android_card(s: &State, k: &Kit) -> El {
                             .build(k),
                     )
                     .child(
-                        text("Checking Docker / Podman…")
+                        text("Checking Docker…")
                             .key("label")
                             .font(k.ty.small)
                             .color(c.text_muted),
@@ -135,7 +135,7 @@ fn virtual_android_card(s: &State, k: &Kit) -> El {
             let detail = status
                 .detail
                 .clone()
-                .unwrap_or_else(|| "Docker or Podman is not installed or not running.".to_string());
+                .unwrap_or_else(|| "Docker is not installed or not running.".to_string());
             let mut row_el = row()
                 .key("virtual-android-unavailable")
                 .w_full()
