@@ -55,17 +55,21 @@ fn sdk_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn find_adb_binary() -> PathBuf {
+fn find_adb_available() -> Option<PathBuf> {
     if let Some(path) = find_in_path("adb") {
-        return path;
+        return Some(path);
     }
     for root in sdk_roots() {
         let candidate = root.join("platform-tools").join("adb");
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
     }
-    PathBuf::from("adb")
+    None
+}
+
+fn find_adb_binary() -> PathBuf {
+    find_adb_available().unwrap_or_else(|| PathBuf::from("adb"))
 }
 
 
@@ -911,6 +915,219 @@ fn container_runtime() -> Result<String, String> {
     }
 }
 
+fn privileged_run(program: &str, args: &[&str]) -> Result<String, String> {
+    let pkexec = find_in_path("pkexec").ok_or_else(|| {
+        "Automatic installation needs pkexec/polkit. Install Docker and ADB manually, then press Refresh.".to_string()
+    })?;
+    let output = Command::new(pkexec)
+        .arg(program)
+        .args(args)
+        .output()
+        .map_err(|err| format!("Could not run pkexec {program}: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "authorization cancelled or command failed"
+        };
+        return Err(detail.to_string());
+    }
+    Ok(stdout.into_owned())
+}
+
+fn install_prereq_packages(need_runtime: bool, need_adb: bool) -> Result<(), String> {
+    let manager = ["pacman", "apt-get", "dnf", "zypper", "yum"]
+        .into_iter()
+        .find(|name| find_in_path(name).is_some())
+        .ok_or_else(|| {
+            "No supported package manager found. Install Docker (or Podman) and ADB manually, then retry."
+                .to_string()
+        })?;
+    let mut packages: Vec<&str> = Vec::new();
+    match manager {
+        "pacman" => {
+            if need_runtime {
+                packages.push("docker");
+            }
+            if need_adb {
+                packages.push("android-tools");
+            }
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let mut args = vec!["-S", "--needed", "--noconfirm"];
+            args.extend(packages.iter().copied());
+            privileged_run("pacman", &args).map(|_| ())
+        }
+        "apt-get" => {
+            if need_runtime {
+                packages.push("docker.io");
+            }
+            if need_adb {
+                packages.push("adb");
+            }
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let script = format!(
+                "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
+                packages.join(" ")
+            );
+            privileged_run("sh", &["-c", &script]).map(|_| ())
+        }
+        "dnf" => {
+            if need_runtime {
+                packages.push("docker");
+            }
+            if need_adb {
+                packages.push("android-tools");
+            }
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let mut args = vec!["install", "-y"];
+            args.extend(packages.iter().copied());
+            privileged_run("dnf", &args).map(|_| ())
+        }
+        "zypper" => {
+            if need_runtime {
+                packages.push("docker");
+            }
+            if need_adb {
+                packages.push("android-tools");
+            }
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let mut args = vec!["--non-interactive", "install"];
+            args.extend(packages.iter().copied());
+            privileged_run("zypper", &args).map(|_| ())
+        }
+        "yum" => {
+            if need_runtime {
+                packages.push("docker");
+            }
+            if need_adb {
+                packages.push("android-tools");
+            }
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let mut args = vec!["install", "-y"];
+            args.extend(packages.iter().copied());
+            privileged_run("yum", &args).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn current_user_groups() -> Vec<String> {
+    Command::new("id")
+        .arg("-nG")
+        .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn current_username() -> Option<String> {
+    env::var("USER")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|name| !name.is_empty())
+        })
+}
+
+fn start_docker_service() {
+    if find_in_path("docker").is_none() {
+        return;
+    }
+    if find_in_path("systemctl").is_some() {
+        let _ = privileged_run("systemctl", &["enable", "--now", "docker"]);
+    }
+}
+
+fn ensure_adb_available() -> Result<(), String> {
+    if find_adb_available().is_some() {
+        return Ok(());
+    }
+    install_prereq_packages(false, true)?;
+    if find_adb_available().is_some() {
+        Ok(())
+    } else {
+        Err("ADB is still not installed. Install android-tools (Arch/Fedora) or adb (Debian/Ubuntu), then retry.".to_string())
+    }
+}
+
+/// Find or install/start the container runtime needed by Redroid. Uses a one-time
+/// graphical polkit prompt (pkexec) when Docker/Podman or ADB is missing or the
+/// Docker daemon is stopped.
+fn ensure_container_runtime_ready() -> Result<String, String> {
+    if let Ok(runtime) = container_runtime() {
+        return Ok(runtime);
+    }
+    let docker_exists = find_in_path("docker").is_some();
+    let adb_missing = find_adb_available().is_none();
+    if !docker_exists || adb_missing {
+        install_prereq_packages(!docker_exists, adb_missing)?;
+    }
+    if find_in_path("docker").is_some() {
+        start_docker_service();
+    }
+    if let Ok(runtime) = container_runtime() {
+        return Ok(runtime);
+    }
+    if find_in_path("docker").is_some() {
+        let groups = current_user_groups();
+        if !groups.iter().any(|group| group == "docker") {
+            if let Some(user) = current_username() {
+                privileged_run("usermod", &["-aG", "docker", &user])?;
+            }
+            return Err(
+                "Docker was installed and your account was added to the 'docker' group. Log out and back in (or reboot), then click Download & setup again."
+                    .to_string(),
+            );
+        }
+    }
+    container_runtime().map_err(|err| format!("Prerequisites are still not ready: {err}"))
+}
+
+fn binderfs_supported() -> bool {
+    fs::read_to_string("/proc/filesystems")
+        .map(|raw| {
+            raw.lines()
+                .any(|line| line.split_whitespace().last() == Some("binder"))
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_binder_support(runtime: &str) -> Result<(), String> {
+    if binderfs_supported() {
+        return Ok(());
+    }
+    let _ = privileged_modprobe(runtime, "binder_linux");
+    if binderfs_supported() {
+        Ok(())
+    } else {
+        Err("This Linux kernel does not expose Android binderfs, which Redroid requires. Install a kernel with binderfs support (for example linux-zen on Arch/Omarchy), reboot, then retry.".to_string())
+    }
+}
+
 fn inspect_redroid_container(runtime: &str) -> Option<ContainerInspect> {
     let output = Command::new(runtime)
         .args(["inspect", REDROID_CONTAINER])
@@ -1023,14 +1240,14 @@ fn redroid_data_dir() -> PathBuf {
         .join("redroid-data")
 }
 
-fn ensure_loop_module(runtime: &str) -> Result<(), String> {
-    if Path::new("/sys/module/loop").exists() {
-        return Ok(());
-    }
+fn privileged_modprobe(runtime: &str, module: &str) -> Result<(), String> {
     // Redroid's Android 15 image activates APEX packages through loop devices.
     // Some kernels build loop as a module that is not auto-loaded until used.
     // Use the Redroid image's bootstrap shell inside a privileged container to
     // run the host's modprobe, then verify the module is visible to the host.
+    let script = format!(
+        "/system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /usr/bin/modprobe {module} || /system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /sbin/modprobe {module}"
+    );
     let output = Command::new(runtime)
         .args([
             "run",
@@ -1045,11 +1262,11 @@ fn ensure_loop_module(runtime: &str) -> Result<(), String> {
             REDROID_IMAGE,
             "/system/bin/sh",
             "-c",
-            "/system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /usr/bin/modprobe loop || /system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /sbin/modprobe loop",
+            &script,
         ])
         .output()
-        .map_err(|err| format!("Could not prepare Linux loop module for Redroid: {err}"))?;
-    if Path::new("/sys/module/loop").exists() {
+        .map_err(|err| format!("Could not prepare Linux module '{module}' for Redroid: {err}"))?;
+    if output.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1060,8 +1277,20 @@ fn ensure_loop_module(runtime: &str) -> Result<(), String> {
         stdout.trim()
     };
     Err(format!(
-        "Linux loop module is not loaded and could not be prepared for Redroid: {detail}"
+        "Linux module '{module}' could not be prepared for Redroid: {detail}"
     ))
+}
+
+fn ensure_loop_module(runtime: &str) -> Result<(), String> {
+    if Path::new("/sys/module/loop").exists() {
+        return Ok(());
+    }
+    privileged_modprobe(runtime, "loop")?;
+    if Path::new("/sys/module/loop").exists() {
+        Ok(())
+    } else {
+        Err("Linux loop module is not loaded and could not be prepared for Redroid.".to_string())
+    }
 }
 
 fn wait_for_redroid_ready(runtime: &str, serial: &str, timeout: Duration) -> Result<bool, String> {
@@ -1119,8 +1348,10 @@ fn wait_for_redroid_ready(runtime: &str, serial: &str, timeout: Duration) -> Res
 /// Start (or reuse) the lightweight native Linux Android container (Redroid)
 /// through Docker or Podman and wait for ADB + Android boot completion.
 pub fn start_redroid() -> Result<RedroidStartOutcome, String> {
-    let runtime = container_runtime()?;
+    let runtime = ensure_container_runtime_ready()?;
+    ensure_binder_support(&runtime)?;
     ensure_loop_module(&runtime)?;
+    ensure_adb_available()?;
     let runtime_name = Path::new(&runtime)
         .file_name()
         .and_then(|name| name.to_str())

@@ -131,31 +131,67 @@ fn virtual_android_card(s: &State, k: &Kit) -> El {
             );
         }
         Some(status) if !status.available => {
+            let busy = s.native_android_busy;
             let detail = status
                 .detail
                 .clone()
-                .unwrap_or_else(|| "Install Docker or Podman and start its daemon.".to_string());
-            list = list.child(
-                row()
-                    .key("virtual-android-unavailable")
-                    .w_full()
-                    .padding(12.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(k.radius.md)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_muted)
-                    .child(icon(&oc::WARNING, 18.0).color(c.warning.fg))
-                    .child(
-                        text(detail)
+                .unwrap_or_else(|| "Docker or Podman is not installed or not running.".to_string());
+            let mut row_el = row()
+                .key("virtual-android-unavailable")
+                .w_full()
+                .padding(12.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(1.0, c.border_muted)
+                .child(icon(&oc::WARNING, 18.0).color(c.warning.fg))
+                .child(
+                    col()
+                        .key("virtual-android-unavailable-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(if busy {
+                                "Installing prerequisites, downloading Redroid, and setting up Octodroid…".to_string()
+                            } else {
+                                detail
+                            })
                             .key("label")
                             .font(k.ty.small)
                             .color(c.text_muted)
-                            .wrap()
-                            .grow(1.0)
-                            .shrink(),
-                    ),
-            );
+                            .wrap(),
+                        )
+                        .child(
+                            text("Prerequisites are missing. Octodroid can install Docker + ADB, start the Docker service, load the required kernel support, and continue the Redroid setup with one admin prompt.")
+                                .key("hint")
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .wrap(),
+                        ),
+                );
+            if busy {
+                row_el = row_el.child(
+                    Spinner::new()
+                        .size(14.0)
+                        .color(c.text_accent)
+                        .essential(true)
+                        .build(k)
+                        .key("virtual-android-prereq-spinner"),
+                );
+            } else {
+                row_el = row_el.child(
+                    Button::new("Install prerequisites & setup")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&oc::PLAY)
+                        .on_press(|s: &mut State| s.setup_native_android())
+                        .build(k)
+                        .key("virtual-android-install-prereqs-btn"),
+                );
+            }
+            list = list.child(row_el);
         }
         Some(status) => {
             let busy = s.native_android_busy;

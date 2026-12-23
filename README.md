@@ -63,7 +63,7 @@ cd mobile
 gradle testDebugUnitTest assembleDebug
 ```
 
-Virtual Android prerequisite: Docker or Podman (with the container runtime active) for the native Redroid Android container. First-time setup downloads the Redroid image (~730 MB) and Octodroid APK; later starts reuse the same container data.
+Virtual Android prerequisites: Docker or Podman for the native Redroid Android container, plus ADB, Linux `loop`, and kernel binderfs support. If Docker, ADB, the Docker daemon, or required kernel support is missing, **Download & setup** prompts once for administrator authorization (via polkit/`pkexec`), installs the missing packages with the system package manager, starts the Docker service, loads the kernel modules, then continues the Redroid setup. If it adds your account to the `docker` group, log out and back in once before retrying. First-time setup downloads the Redroid image (~730 MB) and Octodroid APK; later starts reuse the same container data.
 
 Optional environment overrides:
 
