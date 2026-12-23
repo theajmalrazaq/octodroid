@@ -177,10 +177,16 @@ pub fn parse_adb_devices_detailed(raw: &str) -> Vec<UsbDevice> {
                     _ => {}
                 }
             }
+            let lower_product = product.to_lowercase();
+            let lower_model = model.to_lowercase();
+            let lower_device = device.to_lowercase();
             let is_emulator = serial.starts_with("emulator-")
-                || product.to_lowercase().contains("sdk")
-                || product.to_lowercase().contains("goldfish")
-                || product.to_lowercase().contains("ranchu");
+                || lower_product.contains("sdk")
+                || lower_product.contains("goldfish")
+                || lower_product.contains("ranchu")
+                || lower_product.contains("redroid")
+                || lower_model.contains("redroid")
+                || lower_device.contains("redroid");
             Some(UsbDevice {
                 serial,
                 state,
@@ -949,6 +955,114 @@ fn is_boot_complete(serial: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn avd_config_path(avd: &str) -> Option<PathBuf> {
+    let avd_home = env::var_os("ANDROID_AVD_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".android").join("avd")))?;
+    let path = avd_home.join(format!("{avd}.avd")).join("config.ini");
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn parse_mb_value(raw: &str) -> Option<u32> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn has_host_gpu() -> bool {
+    Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/dri/card0").exists()
+}
+
+/// The AVDs created by older SDK setups often disable GPU acceleration or use
+/// too little RAM. Enable host GPU rendering and a practical memory size so
+/// the emulator is usable for live screen automation.
+fn optimize_avd_config(avd: &str) -> Option<String> {
+    let path = avd_config_path(avd)?;
+    let original = fs::read_to_string(&path).ok()?;
+    let gpu_mode = if has_host_gpu() { "host" } else { "auto" };
+    let mut out = String::with_capacity(original.len() + 64);
+    let mut saw_gpu_enabled = false;
+    let mut saw_gpu_mode = false;
+    let mut saw_ram = false;
+    let mut saw_cores = false;
+    for line in original.lines() {
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            match key {
+                "hw.gpu.enabled" => {
+                    saw_gpu_enabled = true;
+                    out.push_str("hw.gpu.enabled = yes\n");
+                }
+                "hw.gpu.mode" => {
+                    saw_gpu_mode = true;
+                    out.push_str(&format!("hw.gpu.mode = {gpu_mode}\n"));
+                }
+                "hw.ramSize" => {
+                    saw_ram = true;
+                    let mb = parse_mb_value(value).unwrap_or(0);
+                    if mb < 3072 {
+                        out.push_str("hw.ramSize = 3072M\n");
+                    } else {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                "hw.cpu.ncore" => {
+                    saw_cores = true;
+                    let cores = parse_mb_value(value).unwrap_or(0);
+                    if cores < 4 {
+                        out.push_str("hw.cpu.ncore = 4\n");
+                    } else {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                _ => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !saw_gpu_enabled {
+        out.push_str("hw.gpu.enabled = yes\n");
+    }
+    if !saw_gpu_mode {
+        out.push_str(&format!("hw.gpu.mode = {gpu_mode}\n"));
+    }
+    if !saw_ram {
+        out.push_str("hw.ramSize = 3072M\n");
+    }
+    if !saw_cores {
+        out.push_str("hw.cpu.ncore = 4\n");
+    }
+    if out != original {
+        let backup = path.with_extension("ini.octodroid.bak");
+        if !backup.exists() {
+            let _ = fs::copy(&path, &backup);
+        }
+        let _ = fs::write(&path, out);
+        Some(format!("GPU={gpu_mode}, RAM=3072M, cores=4"))
+    } else {
+        Some(format!("GPU={gpu_mode}"))
+    }
+}
+
 /// Launch an installed AVD in its own emulator window and wait (up to two minutes)
 /// for Android to appear in ADB and finish booting.
 pub fn start_emulator(avd: &str) -> Result<EmulatorStartOutcome, String> {
@@ -970,6 +1084,8 @@ pub fn start_emulator(avd: &str) -> Result<EmulatorStartOutcome, String> {
             booted: true,
         });
     }
+    let _optimized = optimize_avd_config(avd);
+    let gpu_arg = if has_host_gpu() { "host" } else { "auto" };
 
     let log_path = emulator_log_path(avd);
     if let Some(parent) = log_path.parent() {
@@ -991,7 +1107,7 @@ pub fn start_emulator(avd: &str) -> Result<EmulatorStartOutcome, String> {
         Command::new(&emulator)
     };
     command
-        .args(["-avd", avd, "-no-boot-anim"])
+        .args(["-avd", avd, "-no-boot-anim", "-gpu", gpu_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
@@ -1091,6 +1207,611 @@ pub fn stop_emulator(serial: &str) -> Result<String, String> {
     Ok(format!("Stopped {label} ({serial})."))
 }
 
+pub const REDROID_CONTAINER: &str = "octodroid-redroid";
+pub const REDROID_IMAGE: &str = "redroid/redroid:15.0.0_64only-latest";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAndroidStatus {
+    pub available: bool,
+    pub runtime: String,
+    pub state: String,
+    pub serial: Option<String>,
+    pub image: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedroidStartOutcome {
+    pub serial: String,
+    pub booted: bool,
+    pub image: String,
+    pub runtime: String,
+}
+
+#[derive(Clone, Debug)]
+struct ContainerInspect {
+    status: String,
+    image: String,
+    host_port: Option<u16>,
+}
+
+fn parse_container_inspect(raw: &str) -> Option<ContainerInspect> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let first = value.as_array()?.first()?;
+    let status = first
+        .get("State")
+        .and_then(|state| state.get("Status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let image = first
+        .get("Config")
+        .and_then(|config| config.get("Image"))
+        .and_then(Value::as_str)
+        .unwrap_or(REDROID_IMAGE)
+        .to_string();
+    let host_port = first
+        .get("NetworkSettings")
+        .and_then(|network| network.get("Ports"))
+        .and_then(|ports| ports.get("5555/tcp"))
+        .and_then(Value::as_array)
+        .and_then(|bindings| bindings.first())
+        .and_then(|binding| binding.get("HostPort"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            first
+                .get("HostConfig")
+                .and_then(|config| config.get("PortBindings"))
+                .and_then(|ports| ports.get("5555/tcp"))
+                .and_then(Value::as_array)
+                .and_then(|bindings| bindings.first())
+                .and_then(|binding| binding.get("HostPort"))
+                .and_then(Value::as_str)
+        })
+        .and_then(|port| port.parse::<u16>().ok());
+    Some(ContainerInspect {
+        status,
+        image,
+        host_port,
+    })
+}
+
+fn container_runtime() -> Result<String, String> {
+    let mut errors: Vec<String> = Vec::new();
+    for candidate in ["docker", "podman"] {
+        let Some(binary) = find_in_path(candidate) else {
+            continue;
+        };
+        match Command::new(&binary).arg("info").output() {
+            Ok(output) if output.status.success() => {
+                return Ok(binary.to_string_lossy().to_string());
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("daemon not reachable");
+                errors.push(format!("{candidate}: {detail}"));
+            }
+            Err(err) => errors.push(format!("{candidate}: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        Err("Install Docker or Podman to use the native Android container runtime.".to_string())
+    } else {
+        Err(format!(
+            "Native Android container runtime is unavailable ({}). Start Docker or install Podman, then press Refresh.",
+            errors.join("; ")
+        ))
+    }
+}
+
+fn inspect_redroid_container(runtime: &str) -> Option<ContainerInspect> {
+    let output = Command::new(runtime)
+        .args(["inspect", REDROID_CONTAINER])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_container_inspect(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn container_state(runtime: &str) -> Option<String> {
+    let output = Command::new(runtime)
+        .args(["inspect", "-f", "{{.State.Status}}", REDROID_CONTAINER])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn container_log_tail(runtime: &str, max_lines: usize) -> String {
+    let Ok(output) = Command::new(runtime)
+        .args(["logs", "--tail", &max_lines.to_string(), REDROID_CONTAINER])
+        .output()
+    else {
+        return String::new();
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = combined
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join(" · ")
+}
+
+/// Inspect the native Linux Redroid Android container without starting it.
+pub fn native_android_status() -> NativeAndroidStatus {
+    let runtime = match container_runtime() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            return NativeAndroidStatus {
+                available: false,
+                runtime: String::new(),
+                state: "unavailable".to_string(),
+                serial: None,
+                image: REDROID_IMAGE.to_string(),
+                detail: Some(err),
+            };
+        }
+    };
+    let runtime_name = Path::new(&runtime)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("docker")
+        .to_string();
+    match inspect_redroid_container(&runtime) {
+        Some(info) => NativeAndroidStatus {
+            available: true,
+            runtime: runtime_name,
+            state: if info.status == "running" {
+                "running".to_string()
+            } else {
+                "stopped".to_string()
+            },
+            serial: info
+                .host_port
+                .map(|port| format!("127.0.0.1:{port}")),
+            image: info.image,
+            detail: if info.status == "running" || info.status == "exited" || info.status == "created" {
+                None
+            } else {
+                Some(format!("Container state: {}", info.status))
+            },
+        },
+        None => NativeAndroidStatus {
+            available: true,
+            runtime: runtime_name,
+            state: "not_created".to_string(),
+            serial: None,
+            image: REDROID_IMAGE.to_string(),
+            detail: None,
+        },
+    }
+}
+
+fn pick_redroid_port() -> u16 {
+    for port in 5555u16..5620 {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    5555
+}
+
+fn redroid_data_dir() -> PathBuf {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local")
+        .join("share")
+        .join("octodroid")
+        .join("redroid-data")
+}
+
+fn ensure_loop_module(runtime: &str) -> Result<(), String> {
+    if Path::new("/sys/module/loop").exists() {
+        return Ok(());
+    }
+    // Redroid's Android 15 image activates APEX packages through loop devices.
+    // Some kernels build loop as a module that is not auto-loaded until used.
+    // Use the Redroid image's bootstrap shell inside a privileged container to
+    // run the host's modprobe, then verify the module is visible to the host.
+    let output = Command::new(runtime)
+        .args([
+            "run",
+            "--rm",
+            "--privileged",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/system/bin/bootstrap/linker64",
+            "-v",
+            "/:/host:ro",
+            REDROID_IMAGE,
+            "/system/bin/sh",
+            "-c",
+            "/system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /usr/bin/modprobe loop || /system/bin/bootstrap/linker64 /system/bin/toybox chroot /host /sbin/modprobe loop",
+        ])
+        .output()
+        .map_err(|err| format!("Could not prepare Linux loop module for Redroid: {err}"))?;
+    if Path::new("/sys/module/loop").exists() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    Err(format!(
+        "Linux loop module is not loaded and could not be prepared for Redroid: {detail}"
+    ))
+}
+
+fn wait_for_redroid_ready(runtime: &str, serial: &str, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    let mut connected_once = false;
+    let mut serial_seen = false;
+    let mut last_container_check = Instant::now() - Duration::from_secs(5);
+    let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !connected_once || last_connect_try.elapsed() >= Duration::from_secs(3) {
+            let _ = run_adb(None, &["connect", serial]);
+            connected_once = true;
+            last_connect_try = Instant::now();
+        }
+        if let Ok(out) = run_adb(None, &["devices"]) {
+            if parse_adb_devices(&out).iter().any(|item| item == serial) {
+                serial_seen = true;
+                if is_boot_complete(serial) {
+                    return Ok(true);
+                }
+            }
+        }
+        if last_container_check.elapsed() >= Duration::from_secs(2) {
+            last_container_check = Instant::now();
+            let state = container_state(runtime).unwrap_or_else(|| "missing".to_string());
+            if state != "running" && state != "restarting" && state != "created" {
+                let tail = container_log_tail(runtime, 5);
+                let detail = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {tail}")
+                };
+                return Err(format!(
+                    "Redroid container stopped before Android became ready (state: {state}){detail}"
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if serial_seen {
+        Ok(false)
+    } else {
+        let tail = container_log_tail(runtime, 5);
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(" — {tail}")
+        };
+        Err(format!(
+            "Timed out waiting for Redroid ADB at {serial}{detail}"
+        ))
+    }
+}
+
+/// Start (or reuse) the lightweight native Linux Android container (Redroid)
+/// through Docker or Podman and wait for ADB + Android boot completion.
+pub fn start_redroid() -> Result<RedroidStartOutcome, String> {
+    let runtime = container_runtime()?;
+    ensure_loop_module(&runtime)?;
+    let runtime_name = Path::new(&runtime)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("docker")
+        .to_string();
+    let existing = inspect_redroid_container(&runtime);
+    let (host_port, image) = if let Some(info) = existing {
+        if info.status == "running" {
+            let port = info
+                .host_port
+                .ok_or("Redroid is running but its ADB port mapping is missing. Remove the container and start again.")?;
+            let serial = format!("127.0.0.1:{port}");
+            let _ = run_adb(None, &["connect", &serial]);
+            let booted = is_boot_complete(&serial);
+            return Ok(RedroidStartOutcome {
+                serial,
+                booted,
+                image: info.image,
+                runtime: runtime_name,
+            });
+        }
+        let output = Command::new(&runtime)
+            .args(["start", REDROID_CONTAINER])
+            .output()
+            .map_err(|err| format!("Could not start Redroid container: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Could not start Redroid container: {}",
+                stderr.trim()
+            ));
+        }
+        let port = info
+            .host_port
+            .ok_or("Redroid container has no published ADB port. Stop and recreate it.")?;
+        (port, info.image)
+    } else {
+        let port = pick_redroid_port();
+        let data_dir = redroid_data_dir();
+        fs::create_dir_all(&data_dir)
+            .map_err(|err| format!("Could not create Redroid data directory: {err}"))?;
+        let gpu_host = has_host_gpu();
+        let gpu_mode = if gpu_host { "host" } else { "guest" };
+        let mut args: Vec<String> = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--privileged".to_string(),
+            "--name".to_string(),
+            REDROID_CONTAINER.to_string(),
+            "-p".to_string(),
+            format!("127.0.0.1:{port}:5555"),
+            "-v".to_string(),
+            format!("{}:/data", data_dir.display()),
+        ];
+        if Path::new("/dev/loop-control").exists() {
+            args.push("--device".to_string());
+            args.push("/dev/loop-control:/dev/loop-control".to_string());
+        }
+        if gpu_host {
+            args.push("--device".to_string());
+            args.push("/dev/dri:/dev/dri".to_string());
+        }
+        args.push(REDROID_IMAGE.to_string());
+        for boot_arg in [
+            "androidboot.hardware=redroid",
+            "androidboot.redroid_width=720",
+            "androidboot.redroid_height=1280",
+            "androidboot.redroid_dpi=320",
+            "androidboot.redroid_fps=60",
+            "androidboot.use_memfd=true",
+        ] {
+            args.push(boot_arg.to_string());
+        }
+        args.push(format!("androidboot.redroid_gpu_mode={gpu_mode}"));
+        if gpu_host {
+            if Path::new("/dev/dri/renderD128").exists() {
+                args.push("androidboot.redroid_gpu_node=/dev/dri/renderD128".to_string());
+            } else {
+                args.push("androidboot.redroid_gpu_node=/dev/dri/card0".to_string());
+            }
+        }
+        let output = Command::new(&runtime)
+            .args(&args)
+            .output()
+            .map_err(|err| format!("Could not launch Redroid container: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(format!("Could not launch Redroid container: {detail}"));
+        }
+        (port, REDROID_IMAGE.to_string())
+    };
+    let serial = format!("127.0.0.1:{host_port}");
+    let booted = wait_for_redroid_ready(&runtime, &serial, Duration::from_secs(120))?;
+    Ok(RedroidStartOutcome {
+        serial,
+        booted,
+        image,
+        runtime: runtime_name,
+    })
+}
+
+/// Stop the Redroid container and disconnect its ADB transport.
+pub fn stop_redroid() -> Result<String, String> {
+    let runtime = container_runtime()?;
+    let existing = inspect_redroid_container(&runtime);
+    let serial = existing
+        .as_ref()
+        .and_then(|info| info.host_port)
+        .map(|port| format!("127.0.0.1:{port}"));
+    let output = Command::new(&runtime)
+        .args(["stop", "-t", "5", REDROID_CONTAINER])
+        .output()
+        .map_err(|err| format!("Could not stop Redroid container: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_lowercase();
+        if !lower.contains("no such container") && !lower.contains("is not running") {
+            return Err(format!("Could not stop Redroid container: {}", stderr.trim()));
+        }
+    }
+    if let Some(serial) = serial {
+        let _ = run_adb(None, &["disconnect", &serial]);
+    }
+    Ok("Stopped native Android container (Redroid).".to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VphoneVm {
+    pub name: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub cid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VphoneStatus {
+    pub available: bool,
+    pub binary: String,
+    pub vms: Vec<VphoneVm>,
+    pub detail: Option<String>,
+}
+
+fn find_vphone_binary() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("VPHONE_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(path) = find_in_path("vphone") {
+        return Some(path);
+    }
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    for rel in [
+        "vphone-linux/vphone",
+        "Projects/vphone-linux/vphone",
+        "vphone/vphone",
+        "src/vphone-linux/vphone",
+        ".local/src/vphone-linux/vphone",
+    ] {
+        let path = home.join(rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn parse_vphone_list(raw: &str) -> Vec<VphoneVm> {
+    let mut vms = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("==>") || trimmed.starts_with("Usage:") {
+            continue;
+        }
+        let (name, rest) = if let Some(pos) = trimmed.find(" running (") {
+            (trimmed[..pos].trim(), &trimmed[pos + 1..])
+        } else if let Some(pos) = trimmed.find(" stopped,") {
+            (trimmed[..pos].trim(), &trimmed[pos + 1..])
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let running = rest.starts_with("running");
+        let pid = rest
+            .find("QEMU pid ")
+            .and_then(|pos| {
+                let tail = &rest[pos + "QEMU pid ".len()..];
+                let digits: String = tail
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect();
+                digits.parse::<u32>().ok()
+            });
+        let cid = rest
+            .find("vsock CID ")
+            .map(|pos| {
+                let tail = &rest[pos + "vsock CID ".len()..];
+                tail.split_whitespace().next().unwrap_or("").to_string()
+            })
+            .filter(|value| !value.is_empty());
+        vms.push(VphoneVm {
+            name: name.to_string(),
+            running,
+            pid,
+            cid,
+        });
+    }
+    vms.sort_by(|a, b| a.name.cmp(&b.name));
+    vms
+}
+
+fn vphone_command(binary: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(binary)
+        .args(args)
+        .output()
+        .map_err(|err| format!("Failed to run vphone: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "vphone command failed"
+        };
+        return Err(detail.to_string());
+    }
+    Ok(stdout.into_owned())
+}
+
+/// Discover vphone-linux (`YahiaAngelo/vphone-linux`) and list its virtual iPhone VMs.
+pub fn vphone_status() -> VphoneStatus {
+    let Some(binary) = find_vphone_binary() else {
+        return VphoneStatus {
+            available: false,
+            binary: String::new(),
+            vms: Vec::new(),
+            detail: Some(
+                "vphone-linux was not found. Install it from github.com/YahiaAngelo/vphone-linux, run ./setup/setup.sh and ./setup/create-vm.sh, then ./vphone install (or set VPHONE_BIN).".to_string(),
+            ),
+        };
+    };
+    let binary_string = binary.to_string_lossy().to_string();
+    match vphone_command(&binary, &["list"]) {
+        Ok(raw) => VphoneStatus {
+            available: true,
+            binary: binary_string,
+            vms: parse_vphone_list(&raw),
+            detail: None,
+        },
+        Err(err) => VphoneStatus {
+            available: true,
+            binary: binary_string,
+            vms: Vec::new(),
+            detail: Some(format!("Could not list vphone VMs: {err}")),
+        },
+    }
+}
+
+/// Start a vphone-linux virtual iPhone in its own QEMU window. The launcher returns
+/// once QEMU is up; iOS itself finishes booting and unlocks in the window.
+pub fn start_vphone_vm(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Choose a virtual iPhone VM to start.".to_string());
+    }
+    let binary = find_vphone_binary().ok_or_else(|| {
+        "vphone-linux is not configured. Install it and run ./vphone install, or set VPHONE_BIN.".to_string()
+    })?;
+    vphone_command(&binary, &["start", "--fast", name])?;
+    Ok(format!(
+        "Started virtual iPhone '{name}'. Its window opens now; iOS unlocks in about 1-3 minutes."
+    ))
+}
+
+/// Shut down a running vphone-linux virtual iPhone through vphoned.
+pub fn stop_vphone_vm(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Choose a virtual iPhone VM to stop.".to_string());
+    }
+    let binary = find_vphone_binary().ok_or_else(|| {
+        "vphone-linux is not configured. Install it and run ./vphone install, or set VPHONE_BIN.".to_string()
+    })?;
+    vphone_command(&binary, &["stop", name])?;
+    Ok(format!("Stopped virtual iPhone '{name}'."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,5 +1877,35 @@ invalid line
             Some("octo_small".to_string())
         );
         assert_eq!(parse_emulator_avd_name("\nOK\n"), None);
+    }
+
+    #[test]
+    fn parses_vphone_list_output() {
+        let raw = "iphone16pro                       running (QEMU pid 4211), vsock CID 3
+iphone-duo                        stopped, vsock CID 5
+";
+        let vms = parse_vphone_list(raw);
+        assert_eq!(vms.len(), 2);
+        assert_eq!(vms[0].name, "iphone-duo");
+        assert!(!vms[0].running);
+        assert_eq!(vms[0].cid.as_deref(), Some("5"));
+        assert_eq!(vms[1].name, "iphone16pro");
+        assert!(vms[1].running);
+        assert_eq!(vms[1].pid, Some(4211));
+        assert_eq!(vms[1].cid.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn parses_redroid_container_inspect() {
+        let raw = r#"[{
+            "State": {"Status": "running"},
+            "Config": {"Image": "redroid/redroid:15.0.0_64only-latest"},
+            "NetworkSettings": {"Ports": {"5555/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5556"}]}}
+        }]"#;
+        let info = parse_container_inspect(raw).expect("inspect");
+        assert_eq!(info.status, "running");
+        assert_eq!(info.image, "redroid/redroid:15.0.0_64only-latest");
+        assert_eq!(info.host_port, Some(5556));
+        assert!(parse_container_inspect("[]").is_none());
     }
 }

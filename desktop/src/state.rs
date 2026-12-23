@@ -217,6 +217,24 @@ pub enum UiEvent {
     EmulatorStopped {
         result: Result<String, String>,
     },
+    NativeAndroid {
+        result: Result<adb::NativeAndroidStatus, String>,
+    },
+    NativeAndroidStarted {
+        result: Result<adb::RedroidStartOutcome, String>,
+    },
+    NativeAndroidStopped {
+        result: Result<String, String>,
+    },
+    Vphone {
+        result: Result<adb::VphoneStatus, String>,
+    },
+    VphoneStarted {
+        result: Result<String, String>,
+    },
+    VphoneStopped {
+        result: Result<String, String>,
+    },
 }
 
 pub struct State {
@@ -305,6 +323,15 @@ pub struct State {
     pub emulators_error: Option<String>,
     pub emulator_busy_avd: Option<String>,
     pub emulator_busy_action: Option<String>,
+    pub native_android: Option<adb::NativeAndroidStatus>,
+    pub native_android_busy: bool,
+    pub native_android_action: Option<String>,
+    pub native_android_error: Option<String>,
+    pub vphone_status: Option<adb::VphoneStatus>,
+    pub vphone_refreshing: bool,
+    pub vphone_busy_vm: Option<String>,
+    pub vphone_busy_action: Option<String>,
+    pub vphone_error: Option<String>,
     pub inhibit_children: Vec<Child>,
 
     // Toast
@@ -431,6 +458,15 @@ impl State {
             emulators_error: None,
             emulator_busy_avd: None,
             emulator_busy_action: None,
+            native_android: None,
+            native_android_busy: false,
+            native_android_action: None,
+            native_android_error: None,
+            vphone_status: None,
+            vphone_refreshing: false,
+            vphone_busy_vm: None,
+            vphone_busy_action: None,
+            vphone_error: None,
             inhibit_children: Vec::new(),
             toast: None,
             toast_until: None,
@@ -832,9 +868,12 @@ impl State {
         });
     }
 
-    pub fn refresh_emulators(&mut self) {
+    fn spawn_refresh_emulators(&mut self, clear_error: bool) {
         if self.emulators_busy {
             return;
+        }
+        if clear_error {
+            self.emulators_error = None;
         }
         self.emulators_busy = true;
         let queue = self.queue.clone();
@@ -843,6 +882,10 @@ impl State {
             let result = adb::list_emulators();
             Self::enqueue(&queue, &waker, UiEvent::Emulators { result });
         });
+    }
+
+    pub fn refresh_emulators(&mut self) {
+        self.spawn_refresh_emulators(true);
     }
 
     pub fn start_emulator(&mut self, avd: String) {
@@ -872,6 +915,117 @@ impl State {
         let _ = rune::task::spawn("emulator-stop", move || {
             let result = adb::stop_emulator(&serial);
             Self::enqueue(&queue, &waker, UiEvent::EmulatorStopped { result });
+        });
+    }
+
+    pub fn open_external_url(&mut self, url: &str) {
+        let url = url.to_string();
+        let _ = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    fn spawn_refresh_native_android(&mut self, clear_error: bool) {
+        if self.native_android_busy {
+            return;
+        }
+        if clear_error {
+            self.native_android_error = None;
+        }
+        self.native_android_busy = true;
+        self.native_android_action = Some("refresh".to_string());
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("native-android-status", move || {
+            let result = Ok(adb::native_android_status());
+            Self::enqueue(&queue, &waker, UiEvent::NativeAndroid { result });
+        });
+    }
+
+    pub fn refresh_native_android(&mut self) {
+        self.spawn_refresh_native_android(true);
+    }
+
+    pub fn start_native_android(&mut self) {
+        if self.native_android_busy {
+            return;
+        }
+        self.native_android_busy = true;
+        self.native_android_action = Some("start".to_string());
+        self.native_android_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("native-android-start", move || {
+            let result = adb::start_redroid();
+            Self::enqueue(&queue, &waker, UiEvent::NativeAndroidStarted { result });
+        });
+    }
+
+    pub fn stop_native_android(&mut self) {
+        if self.native_android_busy {
+            return;
+        }
+        self.native_android_busy = true;
+        self.native_android_action = Some("stop".to_string());
+        self.native_android_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("native-android-stop", move || {
+            let result = adb::stop_redroid();
+            Self::enqueue(&queue, &waker, UiEvent::NativeAndroidStopped { result });
+        });
+    }
+
+    fn spawn_refresh_vphone(&mut self, clear_error: bool) {
+        if self.vphone_refreshing {
+            return;
+        }
+        if clear_error {
+            self.vphone_error = None;
+        }
+        self.vphone_refreshing = true;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("vphone-status", move || {
+            let result = Ok(adb::vphone_status());
+            Self::enqueue(&queue, &waker, UiEvent::Vphone { result });
+        });
+    }
+
+    pub fn refresh_vphone(&mut self) {
+        self.spawn_refresh_vphone(true);
+    }
+
+    pub fn start_vphone_vm(&mut self, name: String) {
+        if self.vphone_busy_vm.is_some() {
+            return;
+        }
+        self.vphone_busy_vm = Some(name.clone());
+        self.vphone_busy_action = Some("start".to_string());
+        self.vphone_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("vphone-start", move || {
+            let result = adb::start_vphone_vm(&name);
+            Self::enqueue(&queue, &waker, UiEvent::VphoneStarted { result });
+        });
+    }
+
+    pub fn stop_vphone_vm(&mut self, name: String) {
+        if self.vphone_busy_vm.is_some() {
+            return;
+        }
+        self.vphone_busy_vm = Some(name.clone());
+        self.vphone_busy_action = Some("stop".to_string());
+        self.vphone_error = None;
+        let queue = self.queue.clone();
+        let waker = self.waker.clone();
+        let _ = rune::task::spawn("vphone-stop", move || {
+            let result = adb::stop_vphone_vm(&name);
+            Self::enqueue(&queue, &waker, UiEvent::VphoneStopped { result });
         });
     }
 
@@ -1596,7 +1750,6 @@ except Exception:
                 match result {
                     Ok(emulators) => {
                         self.emulators = emulators;
-                        self.emulators_error = None;
                     }
                     Err(err) => {
                         self.emulators_error = Some(err);
@@ -1631,7 +1784,7 @@ except Exception:
                         self.emulators_error = Some(err);
                     }
                 }
-                self.refresh_emulators();
+                self.spawn_refresh_emulators(false);
                 self.refresh_usb_devices();
             }
             UiEvent::EmulatorStopped { result } => {
@@ -1647,8 +1800,107 @@ except Exception:
                         self.emulators_error = Some(err);
                     }
                 }
-                self.refresh_emulators();
+                self.spawn_refresh_emulators(false);
                 self.refresh_usb_devices();
+            }
+            UiEvent::NativeAndroid { result } => {
+                self.native_android_busy = false;
+                self.native_android_action = None;
+                match result {
+                    Ok(status) => {
+                        self.native_android = Some(status);
+                    }
+                    Err(err) => {
+                        self.native_android_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::NativeAndroidStarted { result } => {
+                self.native_android_busy = false;
+                self.native_android_action = None;
+                match result {
+                    Ok(outcome) => {
+                        self.native_android_error = None;
+                        if outcome.booted {
+                            self.toast(
+                                "Native Android ready",
+                                format!(
+                                    "Redroid is running at {}. Use Setup Octodroid to pair it.",
+                                    outcome.serial
+                                ),
+                            );
+                        } else {
+                            self.toast(
+                                "Native Android booting",
+                                format!(
+                                    "Redroid appeared at {} but is still booting. Refresh in a moment.",
+                                    outcome.serial
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.native_android_error = Some(err);
+                    }
+                }
+                self.spawn_refresh_native_android(false);
+                self.refresh_usb_devices();
+                self.refresh_emulators();
+            }
+            UiEvent::NativeAndroidStopped { result } => {
+                self.native_android_busy = false;
+                self.native_android_action = None;
+                match result {
+                    Ok(message) => {
+                        self.native_android_error = None;
+                        self.toast("Native Android stopped", message);
+                        self.test_active_health();
+                    }
+                    Err(err) => {
+                        self.native_android_error = Some(err);
+                    }
+                }
+                self.spawn_refresh_native_android(false);
+                self.refresh_usb_devices();
+            }
+            UiEvent::Vphone { result } => {
+                self.vphone_refreshing = false;
+                match result {
+                    Ok(status) => {
+                        self.vphone_status = Some(status);
+                    }
+                    Err(err) => {
+                        self.vphone_error = Some(err);
+                    }
+                }
+            }
+            UiEvent::VphoneStarted { result } => {
+                self.vphone_busy_vm = None;
+                self.vphone_busy_action = None;
+                match result {
+                    Ok(message) => {
+                        self.vphone_error = None;
+                        self.toast("Virtual iPhone starting", message);
+                    }
+                    Err(err) => {
+                        self.vphone_error = Some(err);
+                    }
+                }
+                self.spawn_refresh_vphone(false);
+            }
+            UiEvent::VphoneStopped { result } => {
+                self.vphone_busy_vm = None;
+                self.vphone_busy_action = None;
+                match result {
+                    Ok(message) => {
+                        self.vphone_error = None;
+                        self.toast("Virtual iPhone stopped", message);
+                    }
+                    Err(err) => {
+                        self.vphone_error = Some(err);
+                    }
+                }
+                self.spawn_refresh_vphone(false);
             }
             UiEvent::UsbSetup { result } => {
                 self.usb_setup_busy = false;
@@ -2058,6 +2310,33 @@ except Exception:
         ];
         self.emulators_loaded = true;
         self.emulators_error = None;
+        self.native_android = Some(adb::NativeAndroidStatus {
+            available: true,
+            runtime: "docker".to_string(),
+            state: "running".to_string(),
+            serial: Some("127.0.0.1:5555".to_string()),
+            image: adb::REDROID_IMAGE.to_string(),
+            detail: None,
+        });
+        self.vphone_status = Some(adb::VphoneStatus {
+            available: true,
+            binary: "/home/me/vphone-linux/vphone".to_string(),
+            vms: vec![
+                adb::VphoneVm {
+                    name: "iphone16pro".to_string(),
+                    running: true,
+                    pid: Some(4211),
+                    cid: Some("3".to_string()),
+                },
+                adb::VphoneVm {
+                    name: "iphone-duo".to_string(),
+                    running: false,
+                    pid: None,
+                    cid: Some("5".to_string()),
+                },
+            ],
+            detail: None,
+        });
         self.health = Some(HealthState::Ok(HealthInfo {
             device: "Pixel 9 Pro".to_string(),
             ok: true,

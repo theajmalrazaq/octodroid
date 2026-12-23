@@ -43,6 +43,8 @@ pub fn page(s: &State, k: &Kit) -> El {
     }
 
     body = body
+        .child(native_android_card(s, k))
+        .child(vphone_card(s, k))
         .child(emulator_card(s, k))
         .child(usb_setup_card(s, k))
         .child(device_list(s, k))
@@ -50,6 +52,549 @@ pub fn page(s: &State, k: &Kit) -> El {
         .child(help_card(s, k));
 
     scroll_page("devices-scroll", body, k)
+}
+
+fn native_android_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let header = row()
+        .key("native-android-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .key("native-android-copy")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Native Android (Redroid)")
+                        .key("native-android-title")
+                        .font(widgets::CARD_TITLE)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Fast Android container using Docker or Podman and your Linux kernel — no emulator window or software rendering overhead. Once booted, set it up with one click below.")
+                        .key("native-android-desc")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&oc::RESET)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(s.native_android_busy)
+                .on_press(|s: &mut State| s.refresh_native_android())
+                .build(k)
+                .key("refresh-native-android"),
+        );
+
+    let mut list = col().key("native-android-list").w_full().gap(8.0);
+    if let Some(err) = &s.native_android_error {
+        list = list.child(
+            Callout::danger()
+                .title("Native Android")
+                .description(err.clone())
+                .build(k)
+                .key("native-android-error"),
+        );
+    }
+
+    match &s.native_android {
+        None => {
+            list = list.child(
+                row()
+                    .key("native-android-loading")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_muted)
+                    .child(
+                        Spinner::new()
+                            .size(15.0)
+                            .color(c.text_accent)
+                            .essential(true)
+                            .build(k),
+                    )
+                    .child(
+                        text("Checking Docker / Podman…")
+                            .key("label")
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        Some(status) if !status.available => {
+            let detail = status
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Install Docker or Podman and start its daemon.".to_string());
+            list = list.child(
+                row()
+                    .key("native-android-unavailable")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_muted)
+                    .child(icon(&oc::WARNING, 18.0).color(c.warning.fg))
+                    .child(
+                        text(detail)
+                            .key("label")
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        Some(status) => {
+            let busy = s.native_android_busy;
+            let action = s.native_android_action.as_deref();
+            let running = status.state == "running";
+            let serial = status.serial.clone();
+            let paired_name = serial.as_ref().and_then(|serial| {
+                s.bridge
+                    .devices
+                    .iter()
+                    .find(|(_, profile)| profile.adb_serial.as_deref() == Some(serial.as_str()))
+                    .map(|(name, _)| name.clone())
+            });
+
+            let mut badges = row().key("native-android-badges").gap(6.0).center_y().flex_wrap();
+            if busy {
+                let (label, variant) = match action {
+                    Some("stop") => ("Stopping…", BadgeVariant::Warning),
+                    Some("start") => ("Starting…", BadgeVariant::Accent),
+                    _ => ("Checking…", BadgeVariant::Subtle),
+                };
+                badges = badges.child(Badge::new(label).variant(variant).build(k));
+            } else if running {
+                let label = match &serial {
+                    Some(serial) => format!("Running · {serial}"),
+                    None => "Running".to_string(),
+                };
+                badges = badges.child(
+                    Badge::new(label)
+                        .variant(BadgeVariant::Success)
+                        .icon(&oc::CIRCLE_CHECK)
+                        .build(k),
+                );
+            } else if status.state == "stopped" {
+                badges = badges.child(Badge::new("Stopped").variant(BadgeVariant::Neutral).build(k));
+            } else {
+                badges = badges.child(Badge::new("Not set up yet").variant(BadgeVariant::Subtle).build(k));
+            }
+            if let Some(name) = &paired_name {
+                badges = badges.child(
+                    Badge::new(format!("Paired · {name}"))
+                        .variant(BadgeVariant::Success)
+                        .icon(&oc::CIRCLE_CHECK)
+                        .build(k),
+                );
+            }
+
+            let meta = if running {
+                format!("{} · {}", status.runtime, status.image)
+            } else if status.state == "stopped" {
+                format!("{} · {} · stopped", status.runtime, status.image)
+            } else {
+                format!(
+                    "{} · {} · first start downloads the image (~700 MB)",
+                    status.runtime, status.image
+                )
+            };
+
+            let mut row_el = row()
+                .key("native-android-item")
+                .w_full()
+                .padding(12.0)
+                .gap(11.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_02)
+                .border(1.0, if running { c.border_strong } else { c.border_muted })
+                .child(icon(&oc::SERVER, 19.0).color(if running { c.text_accent } else { c.icon_muted }))
+                .child(
+                    col()
+                        .key("native-android-item-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .key("native-android-item-title-row")
+                                .gap(8.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    text("Redroid Android container")
+                                        .key("native-android-name")
+                                        .font(k.ty.ui_medium)
+                                        .color(c.text_base),
+                                )
+                                .child(badges),
+                        )
+                        .child(
+                            text(meta)
+                                .key("native-android-meta")
+                                .font(k.ty.mono)
+                                .color(c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                );
+
+            if busy {
+                row_el = row_el.child(
+                    Spinner::new()
+                        .size(14.0)
+                        .color(c.text_accent)
+                        .essential(true)
+                        .build(k)
+                        .key("native-android-spinner"),
+                );
+            }
+            if running {
+                if let Some(serial) = serial {
+                    let paired = paired_name.is_some();
+                    let setup_label = if s.usb_setup_busy && s.usb_setup_serial.as_deref() == Some(serial.as_str()) {
+                        "Setting up…"
+                    } else if paired {
+                        "Setup again"
+                    } else {
+                        "Setup Octodroid"
+                    };
+                    row_el = row_el.child(
+                        Button::new(setup_label)
+                            .variant(if paired { ButtonVariant::Outline } else { ButtonVariant::Submit })
+                            .icon(&oc::LINK)
+                            .disabled(s.usb_setup_busy || busy)
+                            .on_press(move |s: &mut State| s.setup_usb_device(serial.clone()))
+                            .build(k)
+                            .key("native-android-setup-btn"),
+                    );
+                }
+                row_el = row_el.child(
+                    Button::new(if busy && action == Some("stop") { "Stopping…" } else { "Stop" })
+                        .variant(ButtonVariant::Outline)
+                        .icon(&oc::STOP)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.stop_native_android())
+                        .build(k)
+                        .key("native-android-stop-btn"),
+                );
+            } else {
+                let label = if busy && action == Some("start") {
+                    "Starting…"
+                } else if status.state == "stopped" {
+                    "Start"
+                } else {
+                    "Download & start"
+                };
+                row_el = row_el.child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Submit)
+                        .icon(&oc::PLAY)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.start_native_android())
+                        .build(k)
+                        .key("native-android-start-btn"),
+                );
+            }
+            list = list.child(row_el).child(
+                text("Runs headless via Docker/Podman with GPU acceleration when /dev/dri is available. Data persists in ~/.local/share/octodroid/redroid-data.")
+                    .key("native-android-hint")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            );
+        }
+    }
+
+    let inner = col()
+        .key("native-android-card-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(header)
+        .child(list);
+    widgets::card(k, "native-android-card", inner)
+}
+
+fn vphone_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let header = row()
+        .key("vphone-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .key("vphone-copy")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Virtual iPhone (vPhone)")
+                        .key("vphone-title")
+                        .font(widgets::CARD_TITLE)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Run a local virtual iPhone on Linux with vphone-linux (QEMU + Apple vresearch101). Requires x86_64 Linux with a Vulkan GPU, 16 GB+ RAM, and a completed vPhone VM. Starts in its own window.")
+                        .key("vphone-desc")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&oc::RESET)
+                .control_size(rune_kit::ControlSize::Small)
+                .disabled(s.vphone_refreshing || s.vphone_busy_vm.is_some())
+                .on_press(|s: &mut State| s.refresh_vphone())
+                .build(k)
+                .key("refresh-vphone"),
+        );
+
+    let mut list = col().key("vphone-list").w_full().gap(8.0);
+    if let Some(err) = &s.vphone_error {
+        list = list.child(
+            Callout::danger()
+                .title("Virtual iPhone")
+                .description(err.clone())
+                .build(k)
+                .key("vphone-error"),
+        );
+    }
+
+    match &s.vphone_status {
+        None => {
+            list = list.child(
+                row()
+                    .key("vphone-loading")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_muted)
+                    .child(
+                        Spinner::new()
+                            .size(15.0)
+                            .color(c.text_accent)
+                            .essential(true)
+                            .build(k),
+                    )
+                    .child(
+                        text("Checking vphone-linux…")
+                            .key("label")
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        Some(status) if !status.available => {
+            let detail = status.detail.clone().unwrap_or_else(|| {
+                "vphone-linux was not found on this computer.".to_string()
+            });
+            list = list.child(
+                row()
+                    .key("vphone-unavailable")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_muted)
+                    .child(icon(&oc::SMARTPHONE, 18.0).color(c.icon_muted))
+                    .child(
+                        text(detail)
+                            .key("label")
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        Button::new("Open repo")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&oc::LINK)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(|s: &mut State| {
+                                s.open_external_url("https://github.com/YahiaAngelo/vphone-linux")
+                            })
+                            .build(k)
+                            .key("vphone-open-repo"),
+                    ),
+            );
+        }
+        Some(status) if status.vms.is_empty() => {
+            list = list.child(
+                row()
+                    .key("vphone-empty")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_muted)
+                    .child(icon(&oc::SMARTPHONE, 18.0).color(c.icon_muted))
+                    .child(
+                        text("vphone-linux is installed but has no completed VMs yet. Create one with ./setup/create-vm.sh in your vphone-linux checkout, then press Refresh.")
+                            .key("label")
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        Some(status) => {
+            let action_disabled = s.vphone_busy_vm.is_some();
+            let busy_action = s.vphone_busy_action.as_deref();
+            for (idx, vm) in status.vms.iter().enumerate() {
+                let is_busy = s.vphone_busy_vm.as_deref() == Some(vm.name.as_str());
+                let mut badges = row().key("vphone-badges").gap(6.0).center_y().flex_wrap();
+                if is_busy {
+                    let (label, variant) = if busy_action == Some("stop") {
+                        ("Stopping…", BadgeVariant::Warning)
+                    } else {
+                        ("Starting…", BadgeVariant::Accent)
+                    };
+                    badges = badges.child(Badge::new(label).variant(variant).build(k));
+                } else if vm.running {
+                    badges = badges.child(
+                        Badge::new("Running")
+                            .variant(BadgeVariant::Success)
+                            .icon(&oc::CIRCLE_CHECK)
+                            .build(k),
+                    );
+                } else {
+                    badges = badges.child(Badge::new("Stopped").variant(BadgeVariant::Neutral).build(k));
+                }
+                let cid = vm.cid.clone().unwrap_or_else(|| "3".to_string());
+                let meta = if let Some(pid) = vm.pid {
+                    format!("QEMU pid {pid} · vsock CID {cid}")
+                } else {
+                    format!("vPhone VM · vsock CID {cid}")
+                };
+                let mut row_el = row()
+                    .key(format!("vphone-vm-{idx}"))
+                    .w_full()
+                    .padding(12.0)
+                    .gap(11.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.layer_02)
+                    .border(1.0, if vm.running { c.border_strong } else { c.border_muted })
+                    .child(icon(&oc::SMARTPHONE, 19.0).color(if vm.running { c.text_accent } else { c.icon_muted }))
+                    .child(
+                        col()
+                            .key("vphone-vm-copy")
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .key("vphone-vm-title-row")
+                                    .gap(8.0)
+                                    .center_y()
+                                    .flex_wrap()
+                                    .child(
+                                        text(vm.name.clone())
+                                            .key("vphone-vm-name")
+                                            .font(k.ty.ui_medium)
+                                            .color(c.text_base),
+                                    )
+                                    .child(badges),
+                            )
+                            .child(
+                                text(meta)
+                                    .key("vphone-vm-meta")
+                                    .font(k.ty.mono)
+                                    .color(c.text_muted)
+                                    .wrap_anywhere(),
+                            ),
+                    );
+                if is_busy {
+                    row_el = row_el.child(
+                        Spinner::new()
+                            .size(14.0)
+                            .color(c.text_accent)
+                            .essential(true)
+                            .build(k)
+                            .key("vphone-spinner"),
+                    );
+                }
+                if vm.running {
+                    let vm_name = vm.name.clone();
+                    row_el = row_el.child(
+                        Button::new(if is_busy && busy_action == Some("stop") { "Stopping…" } else { "Stop" })
+                            .variant(ButtonVariant::Outline)
+                            .icon(&oc::STOP)
+                            .disabled(action_disabled)
+                            .on_press(move |s: &mut State| s.stop_vphone_vm(vm_name.clone()))
+                            .build(k)
+                            .key("vphone-stop-btn"),
+                    );
+                } else {
+                    let vm_name = vm.name.clone();
+                    row_el = row_el.child(
+                        Button::new(if is_busy && busy_action == Some("start") { "Starting…" } else { "Start" })
+                            .variant(ButtonVariant::Submit)
+                            .icon(&oc::PLAY)
+                            .disabled(action_disabled)
+                            .on_press(move |s: &mut State| s.start_vphone_vm(vm_name.clone()))
+                            .build(k)
+                            .key("vphone-start-btn"),
+                    );
+                }
+                list = list.child(row_el);
+            }
+            list = list.child(
+                text(format!(
+                    "Starts in its own QEMU window. Under x86 TCG emulation iOS boot/unlock takes 1–3 minutes and needs a Vulkan-capable GPU. Launcher: {}",
+                    status.binary
+                ))
+                .key("vphone-hint")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap_anywhere(),
+            );
+        }
+    }
+
+    let inner = col()
+        .key("vphone-card-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(header)
+        .child(list);
+    widgets::card(k, "vphone-card", inner)
 }
 
 fn emulator_card(s: &State, k: &Kit) -> El {
