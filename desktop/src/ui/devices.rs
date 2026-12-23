@@ -306,23 +306,6 @@ fn virtual_android_card(s: &State, k: &Kit) -> El {
             }
 
             if running {
-                let paired = paired_name.is_some();
-                let setup_label = if busy && action == Some("setup") {
-                    "Setting up…"
-                } else if paired {
-                    "Setup again"
-                } else {
-                    "Setup Octodroid"
-                };
-                row_el = row_el.child(
-                    Button::new(setup_label)
-                        .variant(if paired { ButtonVariant::Outline } else { ButtonVariant::Submit })
-                        .icon(&oc::LINK)
-                        .disabled(busy || s.usb_setup_busy)
-                        .on_press(|s: &mut State| s.setup_native_android())
-                        .build(k)
-                        .key("virtual-android-setup-btn"),
-                );
                 row_el = row_el.child(
                     Button::new(if busy && action == Some("stop") { "Stopping…" } else { "Stop" })
                         .variant(ButtonVariant::Outline)

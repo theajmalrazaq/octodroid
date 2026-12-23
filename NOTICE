@@ -72,3 +72,12 @@ Third-Party Components and Attribution
    Lucide Contributors 2022.
    `desktop/src/ui/lucide.rs` embeds SVG icon paths from lucide-static v1.94.0
    (the lucide-react icon set) under the ISC License.
+
+
+9. Lobe Icons
+   Source:   https://github.com/lobehub/lobe-icons
+   License:  MIT
+   Copyright (c) 2023 LobeHub.
+   `desktop/src/ui/provider_icons.rs` embeds provider brand SVG paths from
+   Lobe Icons (static-svg package). Provider logos remain trademarks of their
+   respective owners; TokenRouter's mark is drawn as a simple monochrome glyph.

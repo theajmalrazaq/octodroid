@@ -6,6 +6,7 @@ use rune_kit::{
     IconButtonVariant, Kit, TextArea, TextInput,
 };
 use crate::ui::lucide as oc;
+use crate::ui::provider_icons;
 
 use crate::core::config;
 use crate::core::providers;
@@ -84,7 +85,8 @@ fn provider_card(s: &State, k: &Kit) -> El {
                 .hover(c.hover)
                 .on_press(move |s: &mut State| s.select_provider(preset.id))
                 .child(
-                    el_dot(k, selected),
+                    icon(provider_icons::for_provider(preset.id), 15.0)
+                        .color(if selected { c.text_accent } else { c.text_muted }),
                 )
                 .child(
                     text(preset.name)
@@ -127,16 +129,6 @@ fn provider_card(s: &State, k: &Kit) -> El {
     widgets::card(k, "provider-card", card_inner)
 }
 
-fn el_dot(k: &Kit, selected: bool) -> El {
-    if selected {
-        icon(&oc::CIRCLE_CHECK, 14.0).color(k.c.text_accent)
-    } else {
-        rune::el()
-            .size(14.0, 14.0)
-            .center()
-            .child(rune::el().size(6.0, 6.0).radius(3.0).fill(k.c.icon_faint))
-    }
-}
 
 fn field_label(k: &Kit, title: &str, desc: &str) -> El {
     col()

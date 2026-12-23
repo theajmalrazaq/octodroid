@@ -3,6 +3,7 @@
 mod agent;
 mod apps;
 pub mod lucide;
+mod provider_icons;
 mod devices;
 mod settings;
 mod skills;
