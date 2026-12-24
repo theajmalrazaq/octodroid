@@ -564,7 +564,16 @@ pub fn send_approval_decision(
     Ok(())
 }
 
-    /// Check `/health` for a paired device and return the raw health payload.
+    /// Best-effort cancel of the phone's currently running `/act` batch or HITL wait.
+pub fn cancel_actions(url: &str, token: &str) -> Result<(), String> {
+    let (status, body) = http_request(url, token, "POST", "/cancel", Some("{}"))?;
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", truncate(&body, 200)));
+    }
+    Ok(())
+}
+
+/// Check `/health` for a paired device and return the raw health payload.
 pub fn check_health(url: &str, token: &str) -> Result<Value, String> {
     let (status, body) = http_request(url, token, "GET", "/health", None)?;
     if status >= 400 {

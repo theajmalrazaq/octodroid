@@ -1382,6 +1382,13 @@ pub fn run_agent(
             .map_err(|err| (true, err));
         let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
         llm_ms = llm_ms.saturating_add(llm_elapsed_ms);
+        if cancel.load(Ordering::SeqCst) {
+            final_status = "cancelled".to_string();
+            final_success = Some(false);
+            final_message = "Run cancelled".to_string();
+            on_event(AgentEvent::Cancelled);
+            break 'run;
+        }
 
         let reply = match reply_result {
             Ok(reply) => reply,
@@ -1502,6 +1509,13 @@ pub fn run_agent(
                 }
             };
             let exec_ms = exec_started.elapsed().as_millis() as u64;
+            if cancel.load(Ordering::SeqCst) {
+                final_status = "cancelled".to_string();
+                final_success = Some(false);
+                final_message = "Run cancelled".to_string();
+                on_event(AgentEvent::Cancelled);
+                break 'run;
+            }
             actions = actions.saturating_add(outcome.actions_count);
             let pending = backend.take_timing();
             sample.observe_ms = pending.observe_ms;

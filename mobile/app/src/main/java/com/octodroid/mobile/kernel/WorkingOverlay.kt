@@ -433,6 +433,23 @@ class WorkingOverlay(private val context: Context) {
         denyBtn?.visibility = View.GONE
     }
 
+    /** Abort any active Resume/Allow wait so desktop Stop returns immediately. */
+    fun cancelPendingInput() {
+        val hitl = hitlDeferred
+        hitlDeferred = null
+        if (hitl != null && !hitl.isCompleted) hitl.complete(false)
+        val confirm = confirmDeferred
+        confirmDeferred = null
+        confirmUiActive = false
+        if (confirm != null && !confirm.isCompleted) confirm.complete(false)
+        mainHandler.post {
+            if (bottomScrim != null) {
+                setWorkingVisuals("Octodroid is working…")
+                setTouchBlockingInternal(true)
+            }
+        }
+    }
+
     fun hide() {
         persistentSession = false
         confirmUiActive = false

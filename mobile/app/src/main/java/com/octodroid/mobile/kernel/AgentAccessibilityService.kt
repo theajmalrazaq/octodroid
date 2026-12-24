@@ -113,6 +113,18 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     @Volatile
     var pausedReason: String? = null
     @Volatile
+    var cancelRequested: Boolean = false
+
+    fun requestCancel() {
+        cancelRequested = true
+        pausedReason = null
+        overlay.cancelPendingInput()
+    }
+
+    fun clearCancel() {
+        cancelRequested = false
+    }
+    @Volatile
     private var lastWatchSnapshotMs: Long = 0L
     @Volatile
     private var lastEventPackage: String = ""
@@ -683,7 +695,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 } else {
                     dispatchMs = measureTimeMillis {
                         var attempts = 0
-                        while (found == null && attempts < 6) {
+                        while (found == null && attempts < 6 && !cancelRequested) {
                             if (autoDismissCount < 2) {
                                 val dismissed = autoDismissInterruption(lastNodes)
                                 if (dismissed != null) {
@@ -711,7 +723,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                         }
                     }
                 }
-                if (found != null) {
+                if (cancelRequested) {
+                    ok = false
+                    err = "Cancelled by user"
+                } else if (found != null) {
                     ok = true
                     matchedId = found!!.id
                 } else {
@@ -778,7 +793,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     var activeSince = 0L
                     val launchStart = System.currentTimeMillis()
                     val deadline = launchStart + maxOf(settleMs, 15000L)
-                    while (System.currentTimeMillis() < deadline) {
+                    while (System.currentTimeMillis() < deadline && !cancelRequested) {
                         checks++
                         val evPkg = lastEventPackage
                         val evMatches = if (targetPkg != null) {
@@ -840,7 +855,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     BridgeState.appendLog(
                         "launch '$query' -> ${targetPkg ?: query} ready=$ready checks=$checks waitMs=${System.currentTimeMillis() - launchStart}",
                     )
-                    if (!ready) {
+                    if (cancelRequested) {
+                        ok = false
+                        err = "Cancelled by user"
+                    } else if (!ready) {
                         ok = false
                         err = "Timed out waiting for '${targetPkg ?: query}' to open"
                     } else {
@@ -871,7 +889,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     var checks = 0
                     var lastSignalAt = 0L
                     val deadline = dispatchStart + maxOf(settleMs, 6000L)
-                    while (System.currentTimeMillis() < deadline) {
+                    while (System.currentTimeMillis() < deadline && !cancelRequested) {
                         checks++
                         val evPkg = lastEventPackage
                         val evChanged = evPkg.isNotBlank() && !evPkg.equals(prevPkg, ignoreCase = true)
@@ -934,7 +952,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                     BridgeState.appendLog(
                         "open_url '$url' ready=$ready checks=$checks waitMs=${System.currentTimeMillis() - dispatchStart}",
                     )
-                    if (!ready) {
+                    if (cancelRequested) {
+                        ok = false
+                        err = "Cancelled by user"
+                    } else if (!ready) {
                         if (prevInBrowser && rootInActiveWindow != null) {
                             ready = true
                         } else {
@@ -956,6 +977,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
                 var curNodes = uiNodes
                 while (true) {
+                    if (cancelRequested) {
+                        err = "Cancelled by user"
+                        break
+                    }
                     if (SelectorResolver.resolve(needle, curNodes) != null) {
                         ok = true
                         break
@@ -982,6 +1007,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
                 var curNodes = uiNodes
                 while (true) {
+                    if (cancelRequested) {
+                        err = "Cancelled by user"
+                        break
+                    }
                     val hit = rawPatterns.firstOrNull { SelectorResolver.resolve(it, curNodes) != null }
                     if (hit != null) {
                         ok = true
@@ -1010,6 +1039,10 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 val deadline = System.currentTimeMillis() + maxOf(settleMs, 5000L)
                 var curNodes = uiNodes
                 while (true) {
+                    if (cancelRequested) {
+                        err = "Cancelled by user"
+                        break
+                    }
                     if (SelectorResolver.resolve(needle, curNodes) == null) {
                         ok = true
                         break
@@ -1033,13 +1066,18 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             }
             "hitl", "wait_human" -> {
                 val reason = selector.ifBlank { text }.trim()
-                pausedReason = reason.ifBlank { "Waiting for user input" }
-                try {
-                    ok = overlay.awaitHumanInput(reason)
-                } finally {
-                    pausedReason = null
+                if (cancelRequested) {
+                    ok = false
+                    err = "Cancelled by user"
+                } else {
+                    pausedReason = reason.ifBlank { "Waiting for user input" }
+                    try {
+                        ok = overlay.awaitHumanInput(reason)
+                    } finally {
+                        pausedReason = null
+                    }
+                    if (!ok) err = if (cancelRequested) "Cancelled by user" else "Human-in-the-loop cancelled"
                 }
-                if (!ok) err = "Human-in-the-loop cancelled"
             }
             else -> err = "Unknown action type: $type"
         }

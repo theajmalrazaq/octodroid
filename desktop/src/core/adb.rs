@@ -637,9 +637,19 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
     ] {
         let _ = run_adb(Some(&serial), &["shell", "settings", "put", "global", key, "0"]);
     }
-    // Free device-side port 18999 from legacy reverse rules so the bridge binds it.
-    let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:18999"]);
-    let _ = run_adb(Some(&serial), &["reverse", "--remove", "tcp:19000"]);
+    // Clear stale forwards/reverse rules from previous runs so setup always
+    // picks a clean host port instead of accumulating dead listeners.
+    let _ = run_adb(Some(&serial), &["forward", "--remove-all"]);
+    let _ = run_adb(Some(&serial), &["reverse", "--remove-all"]);
+    let host_port = pick_host_port();
+    run_adb(
+        Some(&serial),
+        &[
+            "forward",
+            &format!("tcp:{host_port}"),
+            &format!("tcp:{BRIDGE_PORT}"),
+        ],
+    )?;
     let _ = run_adb(
         Some(&serial),
         &[
@@ -653,16 +663,6 @@ pub fn setup_usb_device(preferred_serial: Option<&str>) -> Result<UsbSetupOutcom
             "true",
         ],
     );
-
-    let host_port = pick_host_port();
-    run_adb(
-        Some(&serial),
-        &[
-            "forward",
-            &format!("tcp:{host_port}"),
-            &format!("tcp:{BRIDGE_PORT}"),
-        ],
-    )?;
 
     // The app writes the pairing token to SharedPreferences on start; wait for it.
     let deadline = Instant::now() + Duration::from_secs(12);

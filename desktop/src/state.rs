@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::core::adb::{self, InstalledApp};
 use crate::core::backend::{
-    check_health, fetch_pending_approval, fetch_snapshot, fetch_snapshot_tier2,
+    cancel_actions, check_health, fetch_pending_approval, fetch_snapshot, fetch_snapshot_tier2,
     send_approval_decision, LiveBackend, PendingApproval,
 };
 use crate::core::codemode::ActionRecord;
@@ -1381,6 +1381,13 @@ except Exception:
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::SeqCst);
             self.stopping = true;
+            if let Ok(device) = self.resolve_active() {
+                let url = device.url;
+                let token = device.token;
+                let _ = rune::task::spawn("agent-cancel-request", move || {
+                    let _ = cancel_actions(&url, &token);
+                });
+            }
         }
     }
 

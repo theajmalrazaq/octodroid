@@ -454,6 +454,11 @@ class PhoneBridgeServer(
                         keepAlive = keepAlive,
                     )
                 }
+                method == "POST" && path == "/cancel" -> {
+                    svc.requestCancel()
+                    approvals.values.forEach { if (!it.deferred.isCompleted) it.deferred.complete(false) }
+                    writeJson(output, 200, """{"ok":true}""", keepAlive = keepAlive)
+                }
                 !BridgeState.state.value.started && path != "/unlock" && !isAdminPath(path) -> {
                     writeJson(output, 503, """{"ok":false,"error":"Press Start in Octodroid to allow control"}""", keepAlive = keepAlive)
                 }
@@ -919,6 +924,7 @@ class PhoneBridgeServer(
                         if (!keepAlive) break
                         continue
                     }
+                    svc.clearCancel()
                     var userCancelled = false
                     svc.showWorkingOverlay("Octodroid is working…") {
                         userCancelled = true
@@ -930,7 +936,10 @@ class PhoneBridgeServer(
                             (System.nanoTime() / 1_000_000L) + it.coerceIn(500L, 60_000L)
                         }
                         for ((idx, act) in req.actions.withIndex()) {
-                            if (userCancelled) break
+                            if (userCancelled || svc.cancelRequested) {
+                                userCancelled = true
+                                break
+                            }
                             if (batchDeadlineMs != null && (System.nanoTime() / 1_000_000L) >= batchDeadlineMs) {
                                 BridgeState.appendLog("batch deadline reached before step $idx")
                                 break
@@ -1042,7 +1051,10 @@ class PhoneBridgeServer(
                                 durationMs = act.durationMs ?: 0L,
                             )
                             var attempt = 0
-                            while (!out.ok && attempt < maxRetries && !userCancelled) {
+                            if (svc.cancelRequested && out.ok) {
+                                out = out.copy(ok = false, code = "cancelled", error = "Cancelled by user", settledBy = "cancelled")
+                            }
+                            while (!out.ok && attempt < maxRetries && !userCancelled && !svc.cancelRequested) {
                                 if (batchDeadlineMs != null && (System.nanoTime() / 1_000_000L) >= batchDeadlineMs) break
                                 attempt++
                                 out = svc.execute(
@@ -1110,6 +1122,16 @@ class PhoneBridgeServer(
                             BridgeState.appendLog("${act.type}(${act.selector}) -> ${if (out.ok) "ok" else out.error} [${out.timings.totalMs}ms]")
                             if (!out.ok && !act.onFailure.equals("skip", ignoreCase = true)) break
                         }
+                    }
+                    if (svc.cancelRequested && outcomes.none { !it.ok && it.code == "cancelled" }) {
+                        outcomes += ActionOutcome(
+                            ok = false,
+                            action = "cancel",
+                            code = "cancelled",
+                            error = "Cancelled by user",
+                            settledBy = "cancelled",
+                            timings = ActionTimings(0, 0, 0, 0, 0),
+                        )
                     }
                     val failedIndex = outcomes.indexOfFirst { !it.ok }.takeIf { it >= 0 }
                     val allOk = failedIndex == null
