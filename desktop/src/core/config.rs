@@ -16,6 +16,10 @@ pub struct LlmSettings {
     pub fast_ocr: bool,
     pub max_steps: u32,
     pub temperature: f32,
+    pub jev_enabled: bool,
+    pub jev_base_url: String,
+    pub jev_model: String,
+    pub jev_min_confidence: f32,
     pub keys: BTreeMap<String, String>,
 }
 
@@ -29,6 +33,10 @@ impl Default for LlmSettings {
             fast_ocr: false,
             max_steps: 30,
             temperature: 0.0,
+            jev_enabled: false,
+            jev_base_url: "https://api.typesafe.ai".to_string(),
+            jev_model: "jev-latest".to_string(),
+            jev_min_confidence: 0.7,
             keys: BTreeMap::new(),
         }
     }
@@ -55,6 +63,32 @@ impl LlmSettings {
             self.keys.remove(&self.provider);
         } else {
             self.keys.insert(self.provider.clone(), trimmed);
+        }
+    }
+
+    /// TypeSafe Jev is a separate decision-model provider, so its key lives under
+    /// `keys["typesafe"]` and never replaces the chat provider key.
+    pub fn jev_api_key(&self) -> String {
+        if let Some(key) = self
+            .keys
+            .get("typesafe")
+            .filter(|k| !k.trim().is_empty())
+        {
+            return key.trim().to_string();
+        }
+        env::var("TYPESAFE_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default()
+    }
+
+    pub fn set_jev_api_key(&mut self, key: String) {
+        let trimmed = key.trim().to_string();
+        if trimmed.is_empty() {
+            self.keys.remove("typesafe");
+        } else {
+            self.keys.insert("typesafe".to_string(), trimmed);
         }
     }
 
@@ -119,6 +153,7 @@ pub fn env_var_name(provider: &str) -> Option<&'static str> {
         "mistral" => Some("MISTRAL_API_KEY"),
         "xai" => Some("XAI_API_KEY"),
         "together" => Some("TOGETHER_API_KEY"),
+        "typesafe" => Some("TYPESAFE_API_KEY"),
         _ => None,
     }
 }
@@ -212,6 +247,12 @@ mod tests {
         let loaded = load_config_from(&file);
         assert_eq!(loaded.llm.api_key(), "sk-secret");
         assert_eq!(loaded.llm.model, "deepseek-chat");
+        cfg.llm.jev_enabled = true;
+        cfg.llm.set_jev_api_key("ts-secret".into());
+        save_config_to(&file, &cfg).unwrap();
+        let loaded = load_config_from(&file);
+        assert_eq!(loaded.llm.jev_api_key(), "ts-secret");
+        assert!(loaded.llm.jev_enabled);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

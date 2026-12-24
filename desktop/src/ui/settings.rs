@@ -52,6 +52,7 @@ pub fn page(s: &State, k: &Kit) -> El {
     body = body
         .child(provider_card(s, k))
         .child(model_card(s, k))
+        .child(jev_card(s, k))
         .child(agent_card(s, k))
         .child(instructions_card(s, k));
 
@@ -304,6 +305,226 @@ fn model_card(s: &State, k: &Kit) -> El {
         );
 
     widgets::card(k, "model-card", inner)
+}
+
+
+fn jev_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let stored = s
+        .config
+        .llm
+        .keys
+        .get("typesafe")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let env_available = config::env_key_available("typesafe");
+
+    let mut key_badges = row().key("jev-key-badges").gap(6.0).center_y();
+    if stored {
+        key_badges = key_badges.child(
+            Badge::new("Key stored")
+                .variant(BadgeVariant::Success)
+                .icon(&oc::LOCK)
+                .build(k),
+        );
+    }
+    if env_available {
+        key_badges = key_badges.child(
+            Badge::new("TYPESAFE_API_KEY detected")
+                .variant(BadgeVariant::Subtle)
+                .icon(&oc::KEYBOARD)
+                .build(k),
+        );
+    }
+
+    let key_input = TextInput::new(&s.jev_api_key_edit)
+        .label("TypeSafe API key")
+        .placeholder("Paste your TypeSafe API key")
+        .width(None)
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.jev_api_key_edit);
+    let key_input = if s.show_jev_api_key {
+        key_input
+    } else {
+        key_input.secure()
+    }
+    .build(k);
+
+    let key_row = row()
+        .key("jev-api-key-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .key("jev-api-key-input")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(key_input),
+        )
+        .child(
+            IconButton::new(if s.show_jev_api_key {
+                &oc::EYE
+            } else {
+                &oc::LOCK
+            })
+            .variant(IconButtonVariant::Outline)
+            .label(if s.show_jev_api_key {
+                "Hide TypeSafe API key"
+            } else {
+                "Show TypeSafe API key"
+            })
+            .on_press(|s: &mut State| s.show_jev_api_key = !s.show_jev_api_key)
+            .build(k)
+            .key("toggle-jev-key-visibility"),
+        );
+
+    let confidence = s.config.llm.jev_min_confidence.clamp(0.0, 1.0);
+    let confidence_stepper = row()
+        .key("jev-confidence-stepper")
+        .gap(4.0)
+        .center_y()
+        .child(
+            Button::new("−")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(confidence <= 0.0)
+                .on_press(|s: &mut State| {
+                    s.config.llm.jev_min_confidence =
+                        ((s.config.llm.jev_min_confidence - 0.05).max(0.0) * 100.0).round() / 100.0;
+                    s.settings_saved = false;
+                })
+                .build(k)
+                .key("jev-confidence-dec"),
+        )
+        .child(
+            text(format!("{confidence:.2}"))
+                .key("jev-confidence-value")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(confidence >= 1.0)
+                .on_press(|s: &mut State| {
+                    s.config.llm.jev_min_confidence =
+                        ((s.config.llm.jev_min_confidence + 0.05).min(1.0) * 100.0).round() / 100.0;
+                    s.settings_saved = false;
+                })
+                .build(k)
+                .key("jev-confidence-inc"),
+        );
+
+    let inner = col()
+        .key("jev-inner")
+        .w_full()
+        .padding(16.0)
+        .gap(14.0)
+        .child(
+            row()
+                .key("jev-head")
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .key("jev-copy")
+                        .gap(3.0)
+                        .child(
+                            text("TypeSafe Jev decision model (optional)")
+                                .key("title")
+                                .font(widgets::CARD_TITLE)
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text("Jev is a typed next-action selector, not a chat model. Octodroid offers candidate actions from the current screen and Jev chooses one with calibrated confidence; typing or complex planning is delegated to the model above. Add a TypeSafe API key to enable it.")
+                                .key("desc")
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(key_badges.clone()),
+        )
+        .child(widgets::toggle_row(
+            k,
+            "jev-enabled-row",
+            "Use TypeSafe Jev for next-action decisions",
+            "Prefix each turn with a Jev choice call. Low confidence, abstain, or typing steps fall back to the planner model.",
+            s.config.llm.jev_enabled,
+            |s: &mut State| {
+                s.config.llm.jev_enabled = !s.config.llm.jev_enabled;
+                s.settings_saved = false;
+            },
+        ))
+        .child(widgets::divider(k, "jev-div-1"))
+        .child(
+            col()
+                .key("jev-base-url-field")
+                .w_full()
+                .gap(5.0)
+                .child(field_label(
+                    k,
+                    "TypeSafe base URL",
+                    "Default https://api.typesafe.ai. Requests go to /v1/systemone.",
+                ))
+                .child(
+                    TextInput::new(&s.jev_base_url_edit)
+                        .label("TypeSafe base URL")
+                        .placeholder("https://api.typesafe.ai")
+                        .leading_icon(&oc::LINK)
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jev_base_url_edit)
+                        .build(k)
+                        .key("jev-base-url-input"),
+                ),
+        )
+        .child(
+            col()
+                .key("jev-model-field")
+                .w_full()
+                .gap(5.0)
+                .child(field_label(
+                    k,
+                    "TypeSafe model",
+                    "Use jev-latest unless your TypeSafe account exposes another model alias.",
+                ))
+                .child(
+                    TextInput::new(&s.jev_model_edit)
+                        .label("TypeSafe model")
+                        .placeholder("jev-latest")
+                        .leading_icon(&oc::PROVIDERS)
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jev_model_edit)
+                        .build(k)
+                        .key("jev-model-input"),
+                ),
+        )
+        .child(
+            col()
+                .key("jev-api-key-field")
+                .w_full()
+                .gap(5.0)
+                .child(field_label(
+                    k,
+                    "TypeSafe API key",
+                    "Stored in ~/.config/octodroid/config.json with mode 0600, or read from TYPESAFE_API_KEY.",
+                ))
+                .child(key_row),
+        )
+        .child(widgets::divider(k, "jev-div-2"))
+        .child(widgets::setting_row(
+            k,
+            "jev-confidence-row",
+            "Minimum confidence",
+            "Below this threshold Octodroid delegates the step to the planner model instead.",
+            confidence_stepper,
+        ));
+
+    widgets::card(k, "jev-card", inner)
 }
 
 fn agent_card(s: &State, k: &Kit) -> El {

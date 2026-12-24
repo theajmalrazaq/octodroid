@@ -8,6 +8,7 @@ pub mod config;
 pub mod devices;
 pub mod experience;
 pub mod http;
+pub mod jev;
 pub mod llm;
 pub mod providers;
 pub mod screen;

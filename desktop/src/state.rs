@@ -234,12 +234,16 @@ pub struct State {
     pub base_url_edit: TextEdit,
     pub model_edit: TextEdit,
     pub api_key_edit: TextEdit,
+    pub jev_base_url_edit: TextEdit,
+    pub jev_model_edit: TextEdit,
+    pub jev_api_key_edit: TextEdit,
+    pub show_api_key: bool,
+    pub show_jev_api_key: bool,
     pub custom_instructions_edit: TextEdit,
     pub dev_name: TextEdit,
     pub dev_url: TextEdit,
     pub dev_token: TextEdit,
     pub dev_adb: TextEdit,
-    pub show_api_key: bool,
     pub selected_skill: usize,
 
     // Desktop HITL approval
@@ -355,6 +359,12 @@ impl State {
             .get(&config.llm.provider)
             .cloned()
             .unwrap_or_default();
+        let stored_jev_key = config
+            .llm
+            .keys
+            .get("typesafe")
+            .cloned()
+            .unwrap_or_default();
 
         let icon_pixels = rune::image::png_rgba_bytes(ICON_PNG)
             .map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba));
@@ -365,6 +375,11 @@ impl State {
             base_url_edit: TextEdit::new(config.llm.base_url.clone()),
             model_edit: TextEdit::new(config.llm.model.clone()),
             api_key_edit: TextEdit::new(stored_key),
+            jev_base_url_edit: TextEdit::new(config.llm.jev_base_url.clone()),
+            jev_model_edit: TextEdit::new(config.llm.jev_model.clone()),
+            jev_api_key_edit: TextEdit::new(stored_jev_key),
+            show_api_key: false,
+            show_jev_api_key: false,
             custom_instructions_edit: TextEdit::new(config.custom_instructions.clone()),
             config,
             bridge,
@@ -375,7 +390,6 @@ impl State {
             dev_url: TextEdit::new("http://127.0.0.1:8765"),
             dev_token: TextEdit::default(),
             dev_adb: TextEdit::default(),
-            show_api_key: false,
             selected_skill: 0,
             pending_approval: None,
             approval_busy: false,
@@ -533,8 +547,17 @@ impl State {
         self.config.llm.base_url = self.base_url_edit.text.trim().to_string();
         self.config.llm.model = self.model_edit.text.trim().to_string();
         self.config.llm.set_api_key(self.api_key_edit.text.clone());
+        self.config.llm.jev_base_url = self.jev_base_url_edit.text.trim().to_string();
+        self.config.llm.jev_model = self.jev_model_edit.text.trim().to_string();
+        self.config.llm.set_jev_api_key(self.jev_api_key_edit.text.clone());
         self.config.custom_instructions = self.custom_instructions_edit.text.clone();
-        self.settings_error = self.config.llm.validate().err();
+        let mut settings_error = self.config.llm.validate().err();
+        if settings_error.is_none() && self.config.llm.jev_enabled {
+            if let Err(err) = crate::core::jev::JevConfig::from_settings(&self.config.llm) {
+                settings_error = Some(err);
+            }
+        }
+        self.settings_error = settings_error;
         self.settings_saved = self.settings_error.is_none();
         match config::save_config_to(&self.config_path, &self.config) {
             Ok(()) => {
@@ -1246,6 +1269,15 @@ except Exception:
                 return;
             }
         };
+        let jev_cfg = match crate::core::jev::JevConfig::from_settings(&self.config.llm) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.agent_error = Some(format!(
+                    "TypeSafe Jev settings: {err}. Open Settings to fix them."
+                ));
+                return;
+            }
+        };
         let device = match self.resolve_active() {
             Ok(device) => device,
             Err(err) => {
@@ -1281,10 +1313,24 @@ except Exception:
                 }
             })
             .collect();
+        let mut known_apps: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| !a.is_system || !a.label.is_empty())
+            .take(60)
+            .map(|a| {
+                if a.label.is_empty() {
+                    a.package.clone()
+                } else {
+                    a.label.clone()
+                }
+            })
+            .collect();
         if installed_apps_lines.is_empty() {
             if let Ok(labels) = adb::fetch_bridge_app_labels(&device.url, &device.token) {
                 let mut pairs: Vec<(String, String)> = labels.into_iter().collect();
                 pairs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                known_apps = pairs.iter().take(60).map(|(_, name)| name.clone()).collect();
                 installed_apps_lines = pairs
                     .into_iter()
                     .take(60)
@@ -1313,6 +1359,7 @@ except Exception:
         options.temperature = self.config.llm.temperature;
         options.batch = false;
         options.context = context;
+        options.known_apps = known_apps;
 
         let model_name = if self.config.llm.model.trim().is_empty() {
             llm_cfg.model.clone()
@@ -1352,18 +1399,33 @@ except Exception:
         let spawn_result = rune::task::spawn("agent-run", move || {
             let mut backend = LiveBackend::new(backend_url, backend_token);
             let mut client = OpenAiLlm::new(llm_cfg);
+            let mut jev_client = jev_cfg.map(crate::core::jev::TypeSafeJev::new);
             let mut emit = |event: AgentEvent| {
                 Self::enqueue(&queue, &waker, UiEvent::Agent(event));
             };
-            let _summary = llm::run_agent(
-                &goal,
-                &mut backend,
-                &mut client,
-                &model,
-                &options,
-                cancel,
-                &mut emit,
-            );
+            if let Some(decider) = jev_client.as_mut() {
+                let _summary = llm::run_agent_with_decision(
+                    &goal,
+                    &mut backend,
+                    &mut client,
+                    &model,
+                    &options,
+                    cancel,
+                    &mut emit,
+                    Some(decider),
+                );
+            } else {
+                let _summary = llm::run_agent_with_decision(
+                    &goal,
+                    &mut backend,
+                    &mut client,
+                    &model,
+                    &options,
+                    cancel,
+                    &mut emit,
+                    None,
+                );
+            }
         });
         if let Err(err) = spawn_result {
             self.running = false;
