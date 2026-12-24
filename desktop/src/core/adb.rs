@@ -320,16 +320,29 @@ pub fn apk_cache_path() -> PathBuf {
         .join("octodroid-mobile.apk")
 }
 
-fn apk_candidate_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(explicit) = std::env::var("OCTODROID_APK") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            paths.push(PathBuf::from(trimmed));
-        }
+fn remote_apk_signature() -> Option<String> {
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .build()
+        .head(OCTODROID_APK_URL)
+        .call()
+        .ok()?;
+    let etag = response
+        .header("etag")
+        .or_else(|| response.header("ETag"))
+        .map(str::to_string);
+    let len = response.header("content-length").map(str::to_string);
+    match (etag, len) {
+        (Some(etag), Some(len)) => Some(format!("{etag}:{len}")),
+        (Some(etag), None) => Some(etag),
+        (None, Some(len)) => Some(format!("len:{len}")),
+        (None, None) => None,
     }
-    paths.push(apk_cache_path());
-    paths
+}
+
+fn apk_meta_path(dest: &Path) -> PathBuf {
+    dest.with_extension("apk.meta")
 }
 
 fn download_latest_apk(dest: &Path) -> Result<(), String> {
@@ -353,17 +366,51 @@ fn download_latest_apk(dest: &Path) -> Result<(), String> {
 }
 
 pub fn find_octodroid_apk() -> Result<PathBuf, String> {
-    for candidate in apk_candidate_paths() {
-        if candidate.is_file() {
-            return Ok(candidate);
+    if let Ok(explicit) = std::env::var("OCTODROID_APK") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Ok(path);
+            }
         }
     }
     let dest = apk_cache_path();
-    download_latest_apk(&dest)?;
+    let meta = apk_meta_path(&dest);
+    let remote_sig = remote_apk_signature();
     if dest.is_file() {
-        Ok(dest)
-    } else {
-        Err("Octodroid APK download did not produce a file.".to_string())
+        if let Some(sig) = &remote_sig {
+            let local_sig = fs::read_to_string(&meta)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default();
+            if local_sig == *sig {
+                return Ok(dest);
+            }
+        } else {
+            // Offline or GitHub unavailable: keep using the cached CI build.
+            return Ok(dest);
+        }
+    }
+    match download_latest_apk(&dest) {
+        Ok(()) => {
+            let sig = remote_sig.or_else(remote_apk_signature);
+            if let Some(sig) = sig {
+                let _ = fs::write(&meta, sig);
+            }
+            if dest.is_file() {
+                Ok(dest)
+            } else {
+                Err("Octodroid APK download did not produce a file.".to_string())
+            }
+        }
+        Err(err) => {
+            if dest.is_file() {
+                // Fall back to the existing cached CI APK when the refresh fails.
+                Ok(dest)
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 

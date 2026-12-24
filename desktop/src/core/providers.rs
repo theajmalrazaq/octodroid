@@ -33,7 +33,7 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         id: "google",
         name: "Google Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        default_model: "gemini-2.0-flash",
+        default_model: "gemini-3.5-flash",
         requires_key: true,
         note: "Gemini via OpenAI-compatible endpoint",
     },
