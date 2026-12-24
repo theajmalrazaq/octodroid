@@ -5,7 +5,7 @@ package com.octodroid.mobile.kernel
  * Pure JVM logic so the gate can be unit-tested without Android framework classes.
  *
  * Risky clicks/typing are never executed silently: the bridge asks the human on
- * the phone (Allow / Deny overlay) before dispatching them.
+ * the desktop app for confirmation before dispatching them. No phone-side Allow/Deny UI is shown.
  */
 enum class SafetyDecision {
     ALLOW,

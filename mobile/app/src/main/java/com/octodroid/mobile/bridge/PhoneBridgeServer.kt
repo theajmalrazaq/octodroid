@@ -258,7 +258,7 @@ class PhoneBridgeServer(
         val pausedText = "Waiting for desktop approval: $category"
         val prevPaused = svc?.pausedReason
         svc?.pausedReason = pausedText
-        svc?.updateWorkingOverlay("Approve on desktop: $prompt")
+        svc?.updateWorkingOverlay("Waiting on desktop: $prompt")
         try {
             return withTimeoutOrNull(120_000L) { deferred.await() } ?: false
         } finally {
@@ -976,6 +976,67 @@ class PhoneBridgeServer(
                                         detail = err,
                                     )
                                     BridgeState.appendLog("scope blocked ${act.type}(${act.selector})")
+                                    break
+                                }
+                            }
+                            if (lowerType == "hitl" || lowerType == "wait_human") {
+                                val reason = act.selector.ifBlank { act.text }.trim().ifBlank { "Waiting for user input" }
+                                val resumed = awaitDesktopApproval(
+                                    prompt = reason,
+                                    category = "resume",
+                                    reason = "Octodroid is paused until you choose Resume or Cancel on desktop.",
+                                    act = act,
+                                    currentPackage = currentPkg,
+                                )
+                                val cancelled = svc.cancelRequested
+                                if (resumed) {
+                                    val out = ActionOutcome(
+                                        ok = true,
+                                        action = act.type,
+                                        code = "resumed",
+                                        settledBy = "desktop",
+                                        timings = ActionTimings(0, 0, 0, 0, 0),
+                                    )
+                                    outcomes += out
+                                    security.audit.record(
+                                        tokenRecord.id,
+                                        tokenRecord.label,
+                                        method,
+                                        path,
+                                        action = act.type,
+                                        selector = actionSelector(act),
+                                        status = "resumed",
+                                        detail = "desktop resume",
+                                    )
+                                    BridgeState.appendLog("desktop resumed ${act.type}")
+                                    continue
+                                } else {
+                                    val err = if (cancelled) "Cancelled by user" else "Cancelled on desktop"
+                                    val out = if (cancelled) {
+                                        ActionOutcome(
+                                            ok = false,
+                                            action = act.type,
+                                            code = "cancelled",
+                                            error = err,
+                                            settledBy = "desktop",
+                                            timings = ActionTimings(0, 0, 0, 0, 0),
+                                        )
+                                    } else {
+                                        blockedOutcome(act.type, err)
+                                    }
+                                    outcomes += out
+                                    if (cancelled) userCancelled = true
+                                    security.audit.record(
+                                        tokenRecord.id,
+                                        tokenRecord.label,
+                                        method,
+                                        path,
+                                        action = act.type,
+                                        selector = actionSelector(act),
+                                        status = if (cancelled) "cancelled" else "human_denied",
+                                        detail = err,
+                                    )
+                                    BridgeState.appendLog("desktop cancelled ${act.type}")
                                     break
                                 }
                             }

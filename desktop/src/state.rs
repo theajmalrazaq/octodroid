@@ -1483,6 +1483,14 @@ except Exception:
                 result,
             } => {
                 self.approval_busy = false;
+                let was_resume = self
+                    .pending_approval
+                    .as_ref()
+                    .map(|p| {
+                        p.category.eq_ignore_ascii_case("resume")
+                            || p.category.eq_ignore_ascii_case("human")
+                    })
+                    .unwrap_or(false);
                 match result {
                     Ok(()) => {
                         if self
@@ -1495,9 +1503,15 @@ except Exception:
                         }
                         self.approval_error = None;
                         if approve {
-                            self.toast("Action approved", "Octodroid is continuing on your phone.");
+                            if was_resume {
+                                self.toast("Resumed", "Octodroid is continuing on your phone.");
+                            } else {
+                                self.toast("Action approved", "Octodroid is continuing on your phone.");
+                            }
+                        } else if was_resume {
+                            self.toast("Cancelled", "The waiting step was cancelled.");
                         } else {
-                            self.toast("Action rejected", "The action was blocked on your phone.");
+                            self.toast("Action rejected", "The action was blocked.");
                         }
                     }
                     Err(err) => {

@@ -118,7 +118,6 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
     fun requestCancel() {
         cancelRequested = true
         pausedReason = null
-        overlay.cancelPendingInput()
     }
 
     fun clearCancel() {
@@ -230,14 +229,6 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         overlay.hide()
     }
 
-    override suspend fun confirmRisk(prompt: String): Boolean {
-        pausedReason = "Safety confirmation: ${prompt.take(80)}"
-        return try {
-            overlay.awaitSafetyConfirmation(prompt)
-        } finally {
-            pausedReason = null
-        }
-    }
 
     fun currentPackageName(): String = activePackageName()
 
@@ -1065,19 +1056,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 }
             }
             "hitl", "wait_human" -> {
-                val reason = selector.ifBlank { text }.trim()
-                if (cancelRequested) {
-                    ok = false
-                    err = "Cancelled by user"
-                } else {
-                    pausedReason = reason.ifBlank { "Waiting for user input" }
-                    try {
-                        ok = overlay.awaitHumanInput(reason)
-                    } finally {
-                        pausedReason = null
-                    }
-                    if (!ok) err = if (cancelRequested) "Cancelled by user" else "Human-in-the-loop cancelled"
-                }
+                // Human-in-the-loop is handled by PhoneBridgeServer on the desktop.
+                ok = false
+                err = "Human-in-the-loop is handled on the desktop"
             }
             else -> err = "Unknown action type: $type"
         }

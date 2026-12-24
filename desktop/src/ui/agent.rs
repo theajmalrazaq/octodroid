@@ -980,7 +980,11 @@ fn cancelled_content(entry: &TimelineEntry, k: &Kit) -> El {
 fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
     let approval = s.pending_approval.as_ref()?;
     let c = &k.c;
-    let category = if approval.category.trim().is_empty() {
+    let is_resume = approval.category.eq_ignore_ascii_case("resume")
+        || approval.category.eq_ignore_ascii_case("human");
+    let category = if is_resume {
+        "Resume requested".to_string()
+    } else if approval.category.trim().is_empty() {
         "Sensitive action".to_string()
     } else {
         approval.category.trim().to_string()
@@ -1009,7 +1013,7 @@ fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
                         .build(k),
                 )
                 .child(
-                    Badge::new("Approval required")
+                    Badge::new("Desktop confirmation")
                         .variant(BadgeVariant::Subtle)
                         .icon(&oc::MONITOR)
                         .build(k),
@@ -1111,7 +1115,7 @@ fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
                         .build(k),
                 )
                 .child(
-                    text("Sending decision to the phone…")
+                    text("Sending decision…")
                         .key("label")
                         .font(k.ty.small)
                         .color(c.text_muted),
@@ -1119,12 +1123,16 @@ fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
         );
     } else {
         card = card.child(
-            text("The agent is paused until you approve or reject this action.")
-                .key("inline-approval-hint")
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .wrap()
-                .w_full(),
+            text(if is_resume {
+                "The agent is paused until you resume or cancel this step on desktop."
+            } else {
+                "The agent is paused until you approve or reject this action on desktop."
+            })
+            .key("inline-approval-hint")
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .wrap()
+            .w_full(),
         );
     }
 
@@ -1146,7 +1154,7 @@ fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
             .center_y()
             .child(spacer())
             .child(
-                Button::new("Reject")
+                Button::new(if is_resume { "Cancel" } else { "Reject" })
                     .variant(ButtonVariant::Outline)
                     .icon(&oc::CLOSE)
                     .control_size(ControlSize::Small)
@@ -1156,7 +1164,13 @@ fn approval_inline_card(s: &State, k: &Kit) -> Option<El> {
                     .key("inline-approval-reject"),
             )
             .child(
-                Button::new(if busy { "Approving…" } else { "Approve" })
+                Button::new(if busy {
+                    if is_resume { "Resuming…" } else { "Approving…" }
+                } else if is_resume {
+                    "Resume"
+                } else {
+                    "Approve"
+                })
                     .variant(ButtonVariant::Submit)
                     .icon(&oc::CHECK)
                     .control_size(ControlSize::Small)

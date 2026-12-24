@@ -13,7 +13,7 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 - **Built-in skills** — toggleable playbooks injected into the system prompt: **AndroidControl deterministic actions**, **Deterministic action API**, **Safe mobile automation**, **Reliable screen reading**, and **Efficient agent loop**. Add custom instructions in Settings.
 - **Live phone preview & timing** — a continuous screen-share preview in the sidebar shows what the agent is doing on the phone, with live/OCR badges, compact accessibility-tree text, and per-step latency breakdowns.
 - **Vision fallback (Android app)** — on-device ML Kit OCR and optional ONNX detector/visual boxes are merged into `/nodes?tier2=1`, tagged with `source` and `confidence`, with IoU > 0.5 duplicate filtering.
-- **Security controls** — per-device pairing tokens, constant-time auth, app allowlists (global + per-token), rate limits, audit log, and on-phone **Deny / Allow** SafetyGate confirmations for payment, send/publish, install, and other risky actions.
+- **Security controls** — per-device pairing tokens, constant-time auth, app allowlists (global + per-token), rate limits, audit log, and **desktop-side** Approval / Cancel confirmations for payment, send/publish, install, resume, and other risky or waiting actions (the phone shows status only).
 - **Free and open source (Apache 2.0)** — works with physical phones, the built-in virtual Android container, or hosted Android instances over Wi-Fi, USB port forwarding, or an optional HTTPS tunnel.
 
 ## How it works
@@ -22,7 +22,7 @@ Octodroid is a native Linux desktop agent that controls a real Android phone thr
 2. **Add a model** — open **Settings**, choose a provider, paste your API key, and save. You can also use `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, or `TOGETHER_API_KEY`.
 3. **Describe a goal in chat** — on **Agent**, type e.g. *"Open Settings, turn on Battery Saver, then go back home"* and press **Send**.
 4. **Watch it act** — the desktop app reads `/snapshot` (with fast on-device OCR), shows the phone live in the sidebar, runs the model's deterministic JSON actions through `/act` in fast batches, sends compact screen diffs back to the model, and displays timing/TTFT/tokens-per-second.
-5. **Hand off safely** — `ask_human(reason)` pauses for manual steps; risky actions wait for on-phone confirmation.
+5. **Hand off safely** — `ask_human(reason)` and risky permission actions pause and wait for **Resume / Cancel** or **Approve / Reject** on the desktop; the phone-side app has no Resume or Allow/Deny prompts.
 
 ## Built-in skills
 
@@ -40,7 +40,7 @@ A copy of the Android-control guidance is also available at [`skills/octodroid/S
 
 Every bridge request requires a per-device pairing token (`Authorization: Bearer ...`). Pairing files and desktop config/keys are created with owner-only permissions (`0600`). Requests and action batches are rate-limited, and auth failures are logged by the Android bridge.
 
-Risky actions are never silently executed: the on-device `SafetyGate` asks the human on the phone with a **Deny / Allow** overlay before clicking payment/purchase/checkout, send/post/publish/submit, or install/update/uninstall controls; before clicks in payment/banking apps; before coordinate taps or Enter in messaging apps; before `.apk`, `mailto:`, or `sms:` URLs; and before launching an app store/installer. Confirmation times out to deny after ~120 seconds. Ordinary navigation, search, and typing are not gated.
+Risky actions are never silently executed: the on-device `SafetyGate` reports them to the desktop app, which shows an in-chat **Approve / Reject** (or **Resume / Cancel**) card before clicking payment/purchase/checkout, send/post/publish/submit, install/update/uninstall controls, resume/wait-human steps, or bypassing permissions; before clicks in payment/banking apps; before coordinate taps or Enter in messaging apps; before `.apk`, `mailto:`, or `sms:` URLs; and before launching an app store/installer. Confirmation times out and cancels after ~120 seconds. Ordinary navigation, search, typing, and safe gestures are not gated.
 
 ## Vision fallback and games
 
