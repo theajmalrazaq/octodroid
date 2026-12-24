@@ -770,15 +770,15 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "actions",
-                "description": "Run 1-5 (max 8) deterministic AndroidControl-style actions in order, fail-fast. The actions execute in one batched /act request with no scripting or loops. The tool result already includes the fresh compact screen after execution — act directly from it instead of calling look. Use node ids from the latest screen (e.g. \"#12\") or visible labels (e.g. \"Display\", \"btn:Save\", \"id:search\", \"ocr:Sign in\"). Do not guess ids from earlier screens.",
+                "description": "Run 1-12 deterministic AndroidControl-style actions in order, fail-fast. Prefer 4-10 actions per call whenever the sequence is predictable from the current screen; every extra model turn costs another API request and quota. Batch sequences like open_app -> wait_for_text -> click -> input_text -> press -> wait_for_text in one call. Only return a single action when the next step depends on new UI. The actions execute in one batched /act request; the tool result includes the fresh compact screen after execution — act directly from it instead of calling look. Use node ids from the latest screen (e.g. \"#12\") or visible labels (e.g. \"Display\", \"btn:Save\", \"id:search\", \"ocr:Sign in\").",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "actions": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 8,
-                            "description": "Ordered actions for the next small step. Stops on the first failure.",
+                            "maxItems": 12,
+                            "description": "Ordered actions to execute now. Prefer 4-10 predictable actions per call to minimize model API requests; stops on first failure.",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -1097,7 +1097,7 @@ fn prune_agent_messages(
 
 fn build_goal_message(task: &str, context: Option<&str>) -> Value {
     let mut content = format!(
-        "Task goal:\n{task}\n\nWork step by step using the tools. When finished, call complete(success, message)."
+        "Task goal:\n{task}\n\nWork straight through with as few model calls as possible: put 4-10 predictable actions in each actions call (up to 12), and only split when the next action depends on new UI. When finished, call complete(success, message)."
     );
     if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
         content.push_str("\n\nPrevious attempt context:\n");
@@ -1394,7 +1394,11 @@ pub fn run_agent(
             Ok(reply) => reply,
             Err((request_failed, err)) => {
                 let message = if request_failed {
-                    format!("LLM request failed: {err}")
+                    if err.starts_with("LLM request failed:") {
+                        err
+                    } else {
+                        format!("LLM request failed: {err}")
+                    }
                 } else {
                     err
                 };

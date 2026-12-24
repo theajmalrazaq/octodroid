@@ -12,7 +12,7 @@ use super::codemode::ActionRecord;
 use super::ui::ScreenState;
 use serde_json::{json, Value};
 
-pub const MAX_ACTIONS_PER_CALL: usize = 8;
+pub const MAX_ACTIONS_PER_CALL: usize = 12;
 
 #[derive(Debug, Clone)]
 pub enum CompiledOp {
