@@ -432,6 +432,9 @@ fn jev_card(s: &State, k: &Kit) -> El {
                 .child(
                     col()
                         .key("jev-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .gap(3.0)
                         .child(
                             text("TypeSafe Jev decision model (optional)")
