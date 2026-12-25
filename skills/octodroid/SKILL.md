@@ -8,7 +8,8 @@ description: AndroidControl-inspired deterministic actions, fast OCR, and live s
 This reference mirrors the **AndroidControl deterministic actions** built into Octodroid
 Desktop (`Skills → AndroidControl deterministic actions`). It is based on Google's public
 AndroidControl research: reason from an accessibility tree plus OCR/screen observations,
-emit a short deterministic action batch, and verify the resulting screen before continuing.
+plan subgoals with observable `done_when` conditions, emit deterministic actions from a fresh
+observation, and verify the resulting screen before continuing.
 
 ## Observations
 
@@ -18,12 +19,15 @@ emit a short deterministic action batch, and verify the resulting screen before 
   sparse or fast OCR is enabled. OCR nodes look like `[14] TextView "Sign in" [ocr 0.85]`.
 - Prefer accessibility labels, resource ids, and OCR text over coordinates. Node ids change
   after every action — never reuse old ids after the tree changes.
-- Call the `look` tool for a fresh full-screen/OCR observation whenever a diff is unclear.
+- The runtime re-observes after effectful actions. Call `look` when the screen is missing,
+  unclear, or you need forced OCR (`mode="ocr"`). Indexed targets (`#12`) carry the
+  observation `snapshotId`; the bridge rejects them as `stale_snapshot` if the screen changed.
 
 ## Action space → `actions` tool
 
-Call `actions` with a JSON array of 1–5 actions (max 8). Batches run fail-fast in one
-batched `/act` request.
+Call `actions` with the exact deterministic sequence needed from the fresh observation —
+there is no hidden per-call maximum. Consecutive device actions run fail-fast in one `/act`
+request; split the list when a later step depends on UI you have not seen yet.
 
 | AndroidControl | `actions` JSON |
 | --- | --- |
@@ -44,20 +48,26 @@ resource ids (`id:search`), OCR text (`ocr:Sign in`), and spatial forms
 
 ## Agent loop
 
-1. Read the observation/diff (accessibility tree + fast OCR nodes).
-2. Pick one small, verifiable next goal.
-3. Call `actions` with the deterministic action list.
-4. Verify the returned screen diff; call `look` if something is unexpected.
+1. Plan with `set_plan`: concrete subgoals, each with an observable `done_when` condition.
+2. Read the fresh observation (accessibility tree + fast OCR nodes + optional Set-of-Mark
+   screenshot).
+3. Call `actions` with the deterministic sequence needed from that observation, or a typed
+   host tool (`download_file`, `install_apk`, `list_packages`, `app_info`, allowlisted
+   `android_shell`).
+4. Use `note` for durable facts. The runtime re-observes after effectful calls; update the
+   plan as subgoals complete. A progress guard warns then stops repeated no-change loops.
 5. Call `complete(true, "concise result")` when done, or `complete(false, "reason")` /
-   `{"action":"ask_human","reason":"..."}` if blocked.
+   `{"action":"ask_human","reason":"..."}` if blocked. Completion is verified against the
+   current screen. No arbitrary scripts or code execution are used.
 
 ## Safe automation
 
-- Never confirm payments, purchases, money transfers, or subscription checkouts.
-- Never send messages/emails/posts or submit third-party forms without explicit user
-  instruction in the current task.
-- Never install apps, accept unknown APKs, or change account/security settings without
-  asking a human.
+- The desktop runtime `SafetyGate` routes risky, irreversible, or ambiguous actions to one
+  approval card. Never try to bypass it or add approval flags yourself.
+- Payments, destructive deletes, and mutating ADB shell commands always need one explicit
+  confirmation, even when the goal mentions them.
+- Explicit user goals authorize ordinary reversible sends/posts/installs; ask via
+  `ask_human` for unclear third parties, unknown APKs, or account/security settings.
 - Read system dialogs before dismissing or accepting them.
 - If an action fails twice for the same reason, stop, report what you see, and ask for help.
-- Never print API keys or pairing tokens in messages.
+- Never print API keys, pairing tokens, or secrets in messages.

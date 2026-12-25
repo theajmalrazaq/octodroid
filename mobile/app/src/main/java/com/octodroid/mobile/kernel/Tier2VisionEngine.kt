@@ -195,7 +195,7 @@ object Tier2VisionEngine {
         screenW: Int,
         screenH: Int,
         startId: Int,
-        maxNodes: Int = 40,
+        maxNodes: Int = Int.MAX_VALUE,
     ): List<UiNode> {
         val sx = screenW.toFloat() / max(1, bmp.width).toFloat()
         val sy = screenH.toFloat() / max(1, bmp.height).toFloat()

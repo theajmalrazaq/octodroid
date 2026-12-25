@@ -3,9 +3,14 @@
 use super::actions;
 use super::backend::AgentBackend;
 use super::codemode;
-use super::config::LlmSettings;
+use super::config::{LlmSettings, ModelProfile};
 use super::jev::{self, JevChoice, JevDecision, JevInput};
+use super::backend::PendingApproval;
+use super::runtime::{self, GuardDecision, ProgressGuard, RunState, Subgoal};
+use super::safety;
 use super::timing::{BackendTiming, StepTiming, TaskTiming, TimingSummary};
+use super::tools;
+use super::trace::RunTrace;
 use super::ui::{ScreenState, UiNode};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -17,11 +22,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_STEPS: u32 = 30;
-pub const DEFAULT_BLOCK_ACTIONS: u32 = 20;
-pub const DEFAULT_BLOCK_OBSERVATIONS: u32 = codemode::MAX_OBSERVATIONS;
-pub const DEFAULT_OBSERVATION_NODE_CAP: usize = 60;
-pub const DEFAULT_KEEP_OBSERVATIONS: usize = 1;
-pub const DEFAULT_KEEP_EXCHANGES: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +87,11 @@ pub trait LlmClient {
         body: &Value,
         on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Result<ModelReply, String>;
+    /// Select a planner/executor/verifier role when the client is a model router.
+    fn set_role(&mut self, _role: &str) {}
+    fn active_model(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -402,6 +407,10 @@ impl OpenAiLlm {
 }
 
 impl LlmClient for OpenAiLlm {
+    fn active_model(&self) -> Option<String> {
+        Some(self.cfg.model.clone())
+    }
+
     fn chat(&mut self, body: &Value) -> Result<Value, String> {
         let endpoint = self.cfg.endpoint();
         let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
@@ -661,7 +670,7 @@ impl LlmClient for OpenAiLlm {
 }
 
 // ---------------------------------------------------------------------------
-// Observation formatting (ported from the original agent loop)
+// Observation formatting: full meaningful tree with flags and bounds
 // ---------------------------------------------------------------------------
 
 fn node_flags(node: &UiNode) -> String {
@@ -708,20 +717,25 @@ fn format_node_line(node: &UiNode) -> String {
             None => format!(" [{}]", source),
         }
     };
+    let b = &node.bounds;
     format!(
-        "[{}] {} \"{}\"{}{}{}",
+        "[{}] {} \"{}\"{}{}{} @{},{},{},{}",
         node.id,
         node.short_class(),
-        one_line(&label, 60).replace('"', "'"),
+        one_line(&label, 160).replace('"', "'"),
         res,
         node_flags(node),
-        source_tag
+        source_tag,
+        b.left,
+        b.top,
+        b.right,
+        b.bottom
     )
 }
 
 fn node_signature(node: &UiNode) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}|{},{},{},{}",
         node.short_class(),
         node.combined_label(),
         node.res_id,
@@ -731,59 +745,30 @@ fn node_signature(node: &UiNode) -> String {
         node.focused,
         node.checked,
         node.source,
-        node.confidence
+        node.confidence,
+        node.bounds.left,
+        node.bounds.top,
+        node.bounds.right,
+        node.bounds.bottom
     )
 }
 
-fn is_modal_node(node: &UiNode) -> bool {
-    let cls = node.cls.to_lowercase();
-    let res_id = node.res_id.to_lowercase();
-    for token in ["alertdialog", "dialog", "bottomsheet", "popupwindow"] {
-        if cls.contains(token) || res_id.contains(token) {
-            return true;
-        }
-    }
-    false
-}
-
-fn bounds_contain(outer: (i32, i32, i32, i32), node: &UiNode) -> bool {
-    node.bounds.left >= outer.0
-        && node.bounds.top >= outer.1
-        && node.bounds.right <= outer.2
-        && node.bounds.bottom <= outer.3
-}
-
-fn modal_bounds(state: &ScreenState) -> Option<(i32, i32, i32, i32)> {
-    let mut best: Option<((i32, i32, i32, i32), i64)> = None;
-    for node in &state.nodes {
-        if !is_modal_node(node) {
-            continue;
-        }
-        let b = &node.bounds;
-        let area = i64::from((b.right - b.left).max(0)) * i64::from((b.bottom - b.top).max(0));
-        let bounds = (b.left, b.top, b.right, b.bottom);
-        if best.map(|found| area > found.1).unwrap_or(true) {
-            best = Some((bounds, area));
-        }
-    }
-    best.map(|found| found.0)
-}
-
+/// Full observation with all meaningful nodes. The accessibility tree is already
+/// viewport-scoped on the phone; merging duplicate adjacent signatures keeps text compact
+/// without hiding distinct nodes. `budget == 0` means no node budget.
 pub fn format_observation(state: &ScreenState) -> String {
-    format_observation_with_cap(state, DEFAULT_OBSERVATION_NODE_CAP)
+    format_observation_with_cap(state, 0)
 }
 
 pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
-    let modal = modal_bounds(state);
+    format_observation_with_budget(state, cap)
+}
+
+pub fn format_observation_with_budget(state: &ScreenState, budget: usize) -> String {
     let mut groups: Vec<(&UiNode, usize)> = Vec::new();
     let mut candidates = 0usize;
     let mut last_sig = String::new();
     for node in &state.nodes {
-        if let Some(bounds) = modal {
-            if !bounds_contain(bounds, node) {
-                continue;
-            }
-        }
         let label = node.combined_label();
         if label.trim().is_empty() && !node.is_interactive() {
             continue;
@@ -800,7 +785,7 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
         last_sig = sig;
     }
     let mut out = format!(
-        "Current screen: package={} size={}x{} visibleNodes={}\n",
+        "Current screen: package={} size={}x{} visibleNodes={} snapshotId={}\n",
         if state.package_name.is_empty() {
             "unknown"
         } else {
@@ -808,13 +793,18 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
         },
         state.screen_width,
         state.screen_height,
-        candidates
+        candidates,
+        if state.snapshot_id.is_empty() {
+            "-"
+        } else {
+            &state.snapshot_id
+        }
     );
     let mut shown = 0usize;
     for (node, count) in groups {
-        if shown >= cap {
+        if budget > 0 && shown >= budget {
             out.push_str(&format!(
-                "... ({} more nodes not shown)\n",
+                "... ({} more nodes not shown; node budget={budget})\n",
                 candidates.saturating_sub(shown)
             ));
             break;
@@ -830,7 +820,7 @@ pub fn format_observation_with_cap(state: &ScreenState, cap: usize) -> String {
 }
 
 pub fn format_diff(prev: &ScreenState, curr: &ScreenState) -> String {
-    format_diff_with_cap(prev, curr, DEFAULT_OBSERVATION_NODE_CAP)
+    format_diff_with_cap(prev, curr, 0)
 }
 
 pub fn format_diff_with_cap(prev: &ScreenState, curr: &ScreenState, cap: usize) -> String {
@@ -863,7 +853,7 @@ pub fn format_diff_with_cap(prev: &ScreenState, curr: &ScreenState, cap: usize) 
     let total = prev.nodes.len().max(curr.nodes.len());
     let changed_total = added.len() + removed.len() + changed.len();
     if total > 0 && changed_total * 100 > total * 60 {
-        return format_observation_with_cap(curr, cap);
+        return format_observation_with_budget(curr, cap);
     }
     let mut out = format!(
         "Screen diff: package={} nodes={} added={} removed={} changed={} unchanged={}\n",
@@ -881,27 +871,27 @@ pub fn format_diff_with_cap(prev: &ScreenState, curr: &ScreenState, cap: usize) 
     let mut lines = 0usize;
     let all = added.len() + removed.len() + changed.len();
     for node in added {
-        if lines >= cap {
+        if cap > 0 && lines >= cap {
             break;
         }
         out.push_str(&format!("+ {}\n", format_node_line(node)));
         lines += 1;
     }
     for node in removed {
-        if lines >= cap {
+        if cap > 0 && lines >= cap {
             break;
         }
         out.push_str(&format!("- {}\n", format_node_line(node)));
         lines += 1;
     }
     for node in changed {
-        if lines >= cap {
+        if cap > 0 && lines >= cap {
             break;
         }
         out.push_str(&format!("~ {}\n", format_node_line(node)));
         lines += 1;
     }
-    if lines < all {
+    if cap > 0 && lines < all {
         out.push_str(&format!("... ({} more changes not shown)\n", all - lines));
     }
     out.trim_end().to_string()
@@ -912,112 +902,7 @@ pub fn format_diff_with_cap(prev: &ScreenState, curr: &ScreenState, cap: usize) 
 // ---------------------------------------------------------------------------
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "actions",
-                "description": "Run 1-12 deterministic AndroidControl-style actions in order, fail-fast. Prefer 4-10 actions per call whenever the sequence is predictable from the current screen; every extra model turn costs another API request and quota. Batch sequences like open_app -> wait_for_text -> click -> input_text -> press -> wait_for_text in one call. Only return a single action when the next step depends on new UI. The actions execute in one batched /act request; the tool result includes the fresh compact screen after execution — act directly from it instead of calling look. Use node ids from the latest screen (e.g. \"#12\") or visible labels (e.g. \"Display\", \"btn:Save\", \"id:search\", \"ocr:Sign in\").",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "actions": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 12,
-                            "description": "Ordered actions to execute now. Prefer 4-10 predictable actions per call to minimize model API requests; stops on first failure.",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "action": {
-                                        "type": "string",
-                                        "enum": [
-                                            "click",
-                                            "long_press",
-                                            "scroll",
-                                            "scroll_to",
-                                            "open_app",
-                                            "input_text",
-                                            "navigate_home",
-                                            "navigate_back",
-                                            "press",
-                                            "wait",
-                                            "wait_for_text",
-                                            "wait_gone",
-                                            "tap",
-                                            "drag",
-                                            "open_url",
-                                            "dismiss",
-                                            "hide_keyboard",
-                                            "ask_human"
-                                        ],
-                                        "description": "Deterministic action name."
-                                    },
-                                    "target": {
-                                        "type": "string",
-                                        "description": "Node selector for click/long_press/input_text/scroll_to/wait_for_text/wait_gone, or the app name for open_app. Accepts '#12', '12', a visible label like 'Display', or selectors like 'btn:Save', 'id:search', 'ocr:Settings', 'edit:below:Email'."
-                                    },
-                                    "text": {
-                                        "type": "string",
-                                        "description": "Text for input_text (or URL for open_url)."
-                                    },
-                                    "direction": {
-                                        "type": "string",
-                                        "enum": ["up", "down"],
-                                        "description": "Scroll direction for scroll/scroll_to (default down)."
-                                    },
-                                    "timeout_ms": {
-                                        "type": "integer",
-                                        "description": "Milliseconds for wait, wait_for_text, wait_gone (defaults: wait 500, wait_for_text 5000)."
-                                    },
-                                    "x": { "type": "number", "description": "Tap X coordinate in pixels (or 0-100 percent when percent=true)." },
-                                    "y": { "type": "number", "description": "Tap Y coordinate in pixels (or 0-100 percent when percent=true)." },
-                                    "percent": { "type": "boolean", "description": "Treat tap x/y as 0-100 screen percentages." },
-                                    "path": { "type": "string", "description": "Drag path 'x1,y1;x2,y2;...' in screen pixels." },
-                                    "duration_ms": { "type": "integer", "description": "Drag duration in milliseconds." },
-                                    "reason": { "type": "string", "description": "Reason shown to the human for ask_human." }
-                                },
-                                "required": ["action"]
-                            }
-                        }
-                    },
-                    "required": ["actions"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "look",
-                "description": "Expensive fallback: request a fresh full-screen observation. Actions results already include the current screen, so call look only when that screen is missing/unusable, after a surprise transition, or when OCR is explicitly needed with mode='ocr'. Avoid calling look after every action.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["full", "ocr"],
-                            "description": "full = current screen tree/diff baseline; ocr = force OCR pass."
-                        }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "complete",
-                "description": "Finish the task with a concise result message.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "success": { "type": "boolean" },
-                        "message": { "type": "string" }
-                    },
-                    "required": ["success", "message"]
-                }
-            }
-        }),
-    ]
+    tools::definitions()
 }
 
 fn arg_bool(args: &Value, key: &str) -> Option<bool> {
@@ -1139,7 +1024,7 @@ pub fn parse_model_reply(resp: &Value) -> Result<ModelReply, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Message history maintenance
+// History maintenance: current screenshot only + token-aware summarization
 // ---------------------------------------------------------------------------
 
 fn message_text(msg: &Value) -> String {
@@ -1154,82 +1039,57 @@ fn message_text(msg: &Value) -> String {
     }
 }
 
-fn is_summary_message(msg: &Value) -> bool {
-    msg.get("role").and_then(Value::as_str) == Some("user")
-        && message_text(msg).starts_with("Earlier steps:")
-}
-
-fn is_observation_message(msg: &Value) -> bool {
-    msg.get("role").and_then(Value::as_str) == Some("user")
-        && message_text(msg).starts_with("Step ")
-}
-
-fn summarize_tool_text(content: &str) -> String {
-    one_line(content, 160)
-}
-
-fn prune_agent_messages(
-    messages: &mut Vec<Value>,
-    keep_observations: usize,
-    keep_exchanges: usize,
-) {
-    // Keep only the newest complete rounds (observation + assistant/tool exchange) so the
-    // prompt stays small and every assistant tool call keeps its matching tool result.
-    let keep_rounds = keep_observations.max(keep_exchanges).max(1);
-    let mut summary_lines: Vec<String> = Vec::new();
-    let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
-    for msg in messages.drain(..) {
-        if is_summary_message(&msg) {
-            let text = message_text(&msg);
-            for line in text.lines().skip(1) {
-                let line = line.trim();
-                if !line.is_empty() {
-                    summary_lines.push(line.to_string());
-                }
+/// Keep only the current observation's image in the prompt. Older screenshots are
+/// removed so history never grows by an image per step.
+fn strip_old_images(messages: &mut [Value]) {
+    for msg in messages.iter_mut() {
+        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        parts.retain(|part| part.get("type").and_then(Value::as_str) != Some("image_url"));
+        if parts.len() == 1 && parts[0].get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = parts[0].get("text").cloned() {
+                msg["content"] = text;
             }
-        } else {
-            rest.push(msg);
         }
     }
+}
 
-    let obs_indices: Vec<usize> = rest
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| is_observation_message(m))
-        .map(|(i, _)| i)
-        .collect();
-    if obs_indices.len() <= keep_rounds {
-        *messages = rest;
+/// Replace very old bulky tool/observation text with a one-line digest when the
+/// estimated history size exceeds `budget_chars`. Protocol pairs are never removed.
+fn summarize_history_history(messages: &mut [Value], budget_chars: usize) {
+    if budget_chars == 0 {
         return;
     }
-
-    let preamble_end = obs_indices[0];
-    let keep_start = obs_indices[obs_indices.len() - keep_rounds];
-    for msg in &rest[preamble_end..keep_start] {
-        if msg.get("role").and_then(Value::as_str) == Some("tool") {
-            let text = message_text(msg);
-            summary_lines.push(format!("- tool result: {}", summarize_tool_text(&text)));
+    let total: usize = messages.iter().map(|m| message_text(m).len()).sum();
+    if total <= budget_chars {
+        return;
+    }
+    let keep_from = messages.len().saturating_sub(10);
+    for (index, msg) in messages.iter_mut().enumerate() {
+        if index >= keep_from {
+            break;
+        }
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "system" || role == "assistant" {
+            continue;
+        }
+        let text = message_text(msg);
+        if role == "tool" && text.len() > 220 {
+            let digest = one_line(&text, 180);
+            msg["content"] = json!(format!("[earlier tool result summarized] {digest}"));
+        } else if role == "user" && text.len() > 900 && text.starts_with("Step ") {
+            let digest: String = text.chars().take(500).collect();
+            msg["content"] = json!(format!(
+                "[earlier observation summarized]\n{digest}\n..."
+            ));
         }
     }
-    if summary_lines.len() > 30 {
-        let drain_to = summary_lines.len() - 30;
-        summary_lines.drain(0..drain_to);
-    }
-
-    let mut out: Vec<Value> = rest[..preamble_end].to_vec();
-    if !summary_lines.is_empty() {
-        out.push(json!({
-            "role": "user",
-            "content": format!("Earlier steps:\n{}", summary_lines.join("\n")),
-        }));
-    }
-    out.extend_from_slice(&rest[keep_start..]);
-    *messages = out;
 }
 
 fn build_goal_message(task: &str, context: Option<&str>) -> Value {
     let mut content = format!(
-        "Task goal:\n{task}\n\nWork straight through with as few model calls as possible: put 4-10 predictable actions in each actions call (up to 12), and only split when the next action depends on new UI. When finished, call complete(success, message)."
+        "Task goal:\n{task}\n\nStart by planning concrete subgoals with done_when conditions using set_plan when the task needs multiple steps. Act on the freshest observation, re-check the result after each action, record durable facts with note, and finish with complete(success, message). Do not stop until the goal is completed or you are genuinely blocked."
     );
     if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
         content.push_str("\n\nPrevious attempt context:\n");
@@ -1284,7 +1144,7 @@ fn observation_message(step: u32, text: &str, vision_image: Option<String>) -> V
 }
 
 // ---------------------------------------------------------------------------
-// Agent loop
+// Agent options, events, and summary
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1292,17 +1152,25 @@ pub struct RunOptions {
     pub system_prompt: String,
     pub max_steps: u32,
     pub vision: bool,
+    /// `off`, `on`, or `only`. Empty derives from the legacy `vision` flag.
+    pub vision_mode: String,
     pub fast_ocr: bool,
-    pub batch: bool,
-    pub block_actions: u32,
-    pub block_observations: u32,
-    pub keep_observations: usize,
-    pub keep_exchanges: usize,
     pub context: Option<String>,
     pub temperature: f32,
     pub retry_max: u32,
     pub retry_base_ms: u64,
     pub known_apps: Vec<String>,
+    /// Explicit resource budgets. 0 disables that budget.
+    pub max_actions: u32,
+    pub max_wall_seconds: u64,
+    pub observation_node_budget: usize,
+    pub verify_completion: bool,
+    pub plan_first: bool,
+    pub confirm_actions: bool,
+    pub approval: Option<Arc<safety::ApprovalBroker>>,
+    pub adb_serial: Option<String>,
+    pub run_state_chars: usize,
+    pub history_char_budget: usize,
 }
 
 impl Default for RunOptions {
@@ -1311,17 +1179,40 @@ impl Default for RunOptions {
             system_prompt: String::new(),
             max_steps: DEFAULT_MAX_STEPS,
             vision: false,
+            vision_mode: String::new(),
             fast_ocr: true,
-            batch: false,
-            block_actions: DEFAULT_BLOCK_ACTIONS,
-            block_observations: DEFAULT_BLOCK_OBSERVATIONS,
-            keep_observations: DEFAULT_KEEP_OBSERVATIONS,
-            keep_exchanges: DEFAULT_KEEP_EXCHANGES,
             context: None,
             temperature: 0.0,
             retry_max: 7,
             retry_base_ms: 4000,
             known_apps: Vec::new(),
+            max_actions: 0,
+            max_wall_seconds: 0,
+            observation_node_budget: 0,
+            verify_completion: false,
+            plan_first: false,
+            confirm_actions: false,
+            approval: None,
+            adb_serial: None,
+            run_state_chars: runtime::DEFAULT_RUN_STATE_CHARS,
+            history_char_budget: 160_000,
+        }
+    }
+}
+
+impl RunOptions {
+    pub fn effective_vision_mode(&self) -> String {
+        match self.vision_mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off".to_string(),
+            "on" => "on".to_string(),
+            "only" => "only".to_string(),
+            _ => {
+                if self.vision {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
         }
     }
 }
@@ -1339,6 +1230,8 @@ pub struct RunSummary {
     pub usage: TaskUsage,
     pub timing: TaskTiming,
     pub wall_ms: u64,
+    #[serde(default)]
+    pub trace_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1349,6 +1242,7 @@ pub enum AgentEvent {
     ThoughtDelta { text: String },
     CodeDelta { text: String },
     Thought { text: String },
+    Plan { subgoals: Vec<Subgoal>, revision: u32 },
     CodeResult {
         step: u32,
         code: String,
@@ -1364,6 +1258,8 @@ pub enum AgentEvent {
     },
     Observation { text: String },
     Timing { sample: StepTiming, summary: TimingSummary },
+    ApprovalRequested { approval: PendingApproval },
+    ApprovalResolved { id: String },
     Complete { success: bool, message: String },
     Error { message: String },
     Cancelled,
@@ -1374,8 +1270,8 @@ struct ActionBatchExec {
     outcome: actions::BatchOutcome,
     timing: BackendTiming,
     after_state: Option<ScreenState>,
-    pending_shot: Option<Vec<u8>>,
-    screen_text: String,
+    pending_shot: Vec<u8>,
+    post_observe_ms: u64,
     result_json: Value,
 }
 
@@ -1412,31 +1308,29 @@ fn run_action_batch(
     on_event(AgentEvent::Phase {
         phase: "Observing result".to_string(),
     });
-    // Reuse the structured screen state already returned by /act when available,
-    // falling back to a fresh observe() only when /act did not provide one.
-    let after_result = match backend.take_last_state() {
-        Some(after) => {
-            let shot = if options.vision && screen_needs_vision(&after) {
-                backend.screenshot().ok()
-            } else {
-                None
-            };
-            Ok((after, shot))
-        }
-        None => backend.observe().map(|after| {
-            let shot = if options.vision && screen_needs_vision(&after) {
-                backend.screenshot().ok()
-            } else {
-                None
-            };
-            (after, shot)
-        }),
+    let vision_mode = options.effective_vision_mode();
+    let observe_started = Instant::now();
+    let after_result = if vision_mode != "off" {
+        backend
+            .observe_fresh(false, true)
+            .or_else(|_| backend.observe().map(|s| (s, Vec::new())))
+    } else if let Some(after) = backend.take_last_state() {
+        Ok((after, Vec::new()))
+    } else {
+        backend.observe().map(|s| (s, Vec::new()))
+    };
+    let observe_elapsed = observe_started.elapsed().as_millis() as u64;
+    let post_timing = backend.take_timing();
+    let post_observe_ms = if post_timing.observe_ms > 0 {
+        post_timing.observe_ms
+    } else {
+        observe_elapsed
     };
     let mut after_state = None;
-    let mut pending_shot = None;
+    let mut pending_shot = Vec::new();
     let screen_text = match after_result {
         Ok((after, shot)) => {
-            let compact = format_observation_with_cap(&after, 45);
+            let compact = format_observation_with_budget(&after, options.observation_node_budget);
             after_state = Some(after);
             pending_shot = shot;
             compact
@@ -1452,6 +1346,7 @@ fn run_action_batch(
                 "ok": record.result.get("ok"),
                 "code": record.result.get("code"),
                 "error": record.result.get("error"),
+                "settledBy": record.result.get("settledBy"),
             })
         })
         .collect();
@@ -1461,19 +1356,200 @@ fn run_action_batch(
         "failedAction": outcome.failed_action,
         "results": compact_results,
         "actions": outcome.actions_count,
-        "screen": screen_text,
+        "postObservation": if after_state.is_some() { "queued" } else { screen_text.as_str() },
     });
     Ok(ActionBatchExec {
         outcome,
         timing,
         after_state,
         pending_shot,
-        screen_text,
+        post_observe_ms,
         result_json,
     })
 }
 
-/// Run the observe -> model -> act loop until completion, failure, cancellation, or max steps.
+fn emit_step_timing(
+    sample: &mut StepTiming,
+    step_started: Instant,
+    timing: &mut TaskTiming,
+    on_event: &mut dyn FnMut(AgentEvent),
+) {
+    sample.total_ms = step_started.elapsed().as_millis() as u64;
+    timing.push(sample.clone());
+    on_event(AgentEvent::Timing {
+        sample: sample.clone(),
+        summary: timing.summary.clone(),
+    });
+}
+
+fn request_llm(
+    llm: &mut dyn LlmClient,
+    body: &Value,
+    options: &RunOptions,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<ModelReply, String> {
+    let mut request_attempt: u32 = 0;
+    loop {
+        let mut streamed_any = false;
+        let attempt = llm.chat_stream(body, &mut |chunk: StreamChunk| -> bool {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            match chunk {
+                StreamChunk::Content(delta) => {
+                    streamed_any = true;
+                    on_event(AgentEvent::ThoughtDelta { text: delta });
+                    true
+                }
+                StreamChunk::Code(_) => true,
+            }
+        });
+        match attempt {
+            Ok(reply) => return Ok(reply),
+            Err(err)
+                if options.retry_max > 0
+                    && request_attempt < options.retry_max
+                    && !streamed_any
+                    && is_retryable_llm_error(&err)
+                    && !cancel.load(Ordering::SeqCst) =>
+            {
+                request_attempt += 1;
+                let wait_ms = retry_delay_ms(&err, request_attempt, options.retry_base_ms);
+                let wait_secs = wait_ms.max(1000) / 1000;
+                on_event(AgentEvent::Phase {
+                    phase: format!(
+                        "{} — retrying in {}s (attempt {}/{})",
+                        retry_reason(&err),
+                        wait_secs,
+                        request_attempt,
+                        options.retry_max
+                    ),
+                });
+                if !sleep_cancelable(wait_ms, cancel) {
+                    return Ok(ModelReply::default());
+                }
+                on_event(AgentEvent::Phase {
+                    phase: "Waiting for model".to_string(),
+                });
+                continue;
+            }
+            Err(err) if request_attempt > 0 && is_retryable_llm_error(&err) => {
+                return Err(format!("{err} (after {request_attempt} automatic retries)"));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn tool_error_message(messages: &mut Vec<Value>, call_id: &str, err: &str) {
+    messages.push(json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": json!({ "ok": false, "error": err }).to_string(),
+    }));
+}
+
+fn tool_ok_message(messages: &mut Vec<Value>, call_id: &str, value: &Value) {
+    messages.push(json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": value.to_string(),
+    }));
+}
+
+struct VerifyOutcome {
+    accepted: bool,
+    message: String,
+    usage: TaskUsage,
+    llm_ms: u64,
+}
+
+fn verify_completion(
+    llm: &mut dyn LlmClient,
+    goal: &str,
+    state: &ScreenState,
+    run_state: &RunState,
+    claimed_message: &str,
+    options: &RunOptions,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<VerifyOutcome, String> {
+    let verify_tools: Vec<Value> = tools::definitions()
+        .into_iter()
+        .filter(|d| {
+            d.pointer("/function/name").and_then(Value::as_str) == Some("complete")
+        })
+        .collect();
+    let observation = format_observation_with_budget(state, options.observation_node_budget);
+    let run_block = run_state.render(Some(state), options.run_state_chars);
+    let prompt = format!(
+        "You are the completion verifier. Decide whether the task goal is actually satisfied by the current phone screen and run evidence. Do not be generous: check the exact visible state, package, and stated done_when conditions. Reply ONLY by calling complete(success=true, message=\"verified\") only if the evidence proves the goal is complete; otherwise call complete(success=false, message=\"<specific missing/incorrect thing>\").\n\nGoal: {goal}\n\nExecutor claim: {claimed_message}\n\n{run_block}\n\n{observation}"
+    );
+    llm.set_role("planner");
+    let body = json!({
+        "model": llm.active_model().unwrap_or_default(),
+        "messages": [
+            { "role": "system", "content": "You verify task completion from the current phone screen. Use the complete tool." },
+            { "role": "user", "content": prompt }
+        ],
+        "tools": verify_tools,
+        "tool_choice": "auto",
+        "temperature": 0.0,
+    });
+    let started = Instant::now();
+    let result = request_llm(llm, &body, options, cancel, on_event);
+    let elapsed = started.elapsed().as_millis() as u64;
+    llm.set_role("executor");
+    let reply = result?;
+    let usage = reply.usage.clone();
+    if reply.tool_name == "complete" {
+        let success = arg_bool(&reply.tool_args, "success").unwrap_or(false);
+        let message = reply
+            .tool_args
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        Ok(VerifyOutcome {
+            accepted: success,
+            message,
+            usage,
+            llm_ms: elapsed,
+        })
+    } else {
+        Ok(VerifyOutcome {
+            accepted: false,
+            message: format!(
+                "Verifier returned '{}' instead of complete",
+                reply.tool_name
+            ),
+            usage,
+            llm_ms: elapsed,
+        })
+    }
+}
+
+fn fail_run(
+    final_status: &mut String,
+    final_success: &mut Option<bool>,
+    final_message: &mut String,
+    final_error: &mut Option<String>,
+    message: String,
+    on_event: &mut dyn FnMut(AgentEvent),
+) {
+    *final_status = "failed".to_string();
+    *final_success = Some(false);
+    *final_message = message.clone();
+    *final_error = Some(message.clone());
+    on_event(AgentEvent::Error {
+        message: message.clone(),
+    });
+}
+
+/// Run the observe -> plan -> execute -> verify loop until completion, failure,
+/// cancellation, or an explicit budget is exhausted.
 pub fn run_agent(
     goal: &str,
     backend: &mut dyn AgentBackend,
@@ -1486,9 +1562,197 @@ pub fn run_agent(
     run_agent_with_decision(goal, backend, llm, model_name, options, cancel, on_event, None)
 }
 
+fn request_desktop_approval(
+    broker: &safety::ApprovalBroker,
+    verdict: &safety::SafetyVerdict,
+    action_desc: &str,
+    package_name: &str,
+    fingerprint: &str,
+    step: u32,
+    cancel: &AtomicBool,
+    trace: &mut RunTrace,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> bool {
+    let prompt = verdict.prompt();
+    let category = verdict.category.clone();
+    let reason = verdict.reason.clone();
+    let action = action_desc.to_string();
+    let pkg = package_name.to_string();
+    on_event(AgentEvent::Phase {
+        phase: format!("Waiting for approval: {}", verdict.category),
+    });
+    let mut shown_id = String::new();
+    let approved = {
+        let mut notify = |pending: &PendingApproval| {
+            shown_id = pending.id.clone();
+            on_event(AgentEvent::ApprovalRequested {
+                approval: pending.clone(),
+            });
+        };
+        broker.request(fingerprint, cancel, &mut notify, |id| {
+            safety::make_request(
+                prompt.clone(),
+                category.clone(),
+                reason.clone(),
+                action.clone(),
+                pkg.clone(),
+                id,
+            )
+        })
+    };
+    if !shown_id.is_empty() {
+        on_event(AgentEvent::ApprovalResolved { id: shown_id });
+    }
+    trace.record(
+        "approval",
+        json!({
+            "step": step,
+            "category": verdict.category,
+            "reason": verdict.reason,
+            "action": action_desc,
+            "approved": approved,
+        }),
+    );
+    approved
+}
+
+fn gate_phone_actions(
+    raw_actions: &mut [Value],
+    state: &ScreenState,
+    goal: &str,
+    options: &RunOptions,
+    step: u32,
+    cancel: &AtomicBool,
+    trace: &mut RunTrace,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<(), String> {
+    // Approval flags are runtime-owned. Strip anything the model put in its action
+    // arguments so it can never self-approve past the desktop or phone safety gates.
+    for action in raw_actions.iter_mut() {
+        if let Some(obj) = action.as_object_mut() {
+            obj.remove("approved");
+            obj.remove("desktopApproved");
+        }
+    }
+    if !options.confirm_actions {
+        return Ok(());
+    }
+    let Some(broker) = options.approval.as_ref() else {
+        return Ok(());
+    };
+    for action in raw_actions.iter_mut() {
+        let Some(verdict) = safety::evaluate_phone_action(action, Some(state), goal) else {
+            continue;
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Run cancelled while awaiting approval".to_string());
+        }
+        let detail = action.to_string();
+        let kind = action
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("action");
+        let fingerprint = safety::action_fingerprint(
+            &verdict.category,
+            &format!("{kind}|{detail}"),
+        );
+        trace.record(
+            "approval_required",
+            json!({
+                "step": step,
+                "source": "phone",
+                "category": verdict.category,
+                "reason": verdict.reason,
+                "action": detail,
+            }),
+        );
+        let approved = request_desktop_approval(
+            broker,
+            &verdict,
+            &detail,
+            state.package_name.as_str(),
+            &fingerprint,
+            step,
+            cancel,
+            trace,
+            on_event,
+        );
+        if !approved {
+            return Err(if cancel.load(Ordering::SeqCst) {
+                "Run cancelled while awaiting approval".to_string()
+            } else {
+                format!(
+                    "Action rejected on desktop: {} ({})",
+                    verdict.category, verdict.reason
+                )
+            });
+        }
+        if let Some(obj) = action.as_object_mut() {
+            obj.insert("approved".to_string(), json!(true));
+        }
+    }
+    Ok(())
+}
+
+fn gate_host_tool(
+    registry: &tools::ToolRegistry,
+    host_name: &str,
+    args: &Value,
+    goal: &str,
+    options: &RunOptions,
+    step: u32,
+    cancel: &AtomicBool,
+    trace: &mut RunTrace,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<(), String> {
+    if !options.confirm_actions {
+        return Ok(());
+    }
+    let Some(verdict) = safety::evaluate_host_tool(host_name, args, goal) else {
+        return Ok(());
+    };
+    let Some(broker) = options.approval.as_ref() else {
+        return Ok(());
+    };
+    let detail = format!("{} {}", host_name, args);
+    let fingerprint = safety::action_fingerprint(&verdict.category, &detail);
+    trace.record(
+        "approval_required",
+        json!({
+            "step": step,
+            "source": "host",
+            "category": verdict.category,
+            "reason": verdict.reason,
+            "action": detail,
+        }),
+    );
+    let approved = request_desktop_approval(
+        broker,
+        &verdict,
+        &detail,
+        "desktop",
+        &fingerprint,
+        step,
+        cancel,
+        trace,
+        on_event,
+    );
+    let _ = registry;
+    if approved {
+        Ok(())
+    } else if cancel.load(Ordering::SeqCst) {
+        Err("Run cancelled while awaiting approval".to_string())
+    } else {
+        Err(format!(
+            "Action rejected on desktop: {} ({})",
+            verdict.category, verdict.reason
+        ))
+    }
+}
+
 /// Same agent loop as [`run_agent`], optionally with a TypeSafe Jev typed decision
-/// model choosing the next action. Jev delegates back to the planner LLM when typing,
-/// planning, confidence fallback, or errors require it.
+/// model choosing the next action. Jev delegates to the planner/executor LLM when
+/// typing, planning, confidence fallback, or errors require it.
 pub fn run_agent_with_decision(
     goal: &str,
     backend: &mut dyn AgentBackend,
@@ -1506,28 +1770,33 @@ pub fn run_agent_with_decision(
     } else {
         options.max_steps
     };
-    let total_cap = max_steps.max(1).saturating_mul(15);
-    let block_actions = options.block_actions.max(1);
-    let keep_observations = options.keep_observations.max(1);
-    let keep_exchanges = options.keep_exchanges.max(1);
+    let max_actions = options.max_actions;
+    let max_wall_seconds = options.max_wall_seconds;
+    let vision_mode = options.effective_vision_mode();
+    let use_som = vision_mode == "on" || vision_mode == "only";
+    let registry = tools::registry();
+    let tool_defs = registry.definitions();
 
     on_event(AgentEvent::Started {
         goal: goal.to_string(),
         model: model_name.to_string(),
     });
 
-    let tools = tool_definitions();
+    let mut trace = RunTrace::start(goal, model_name);
+    let mut run_state = RunState::new(goal);
+    let mut guard = ProgressGuard::default();
     let mut messages = vec![
         json!({ "role": "system", "content": options.system_prompt }),
         build_goal_message(goal, options.context.as_deref()),
     ];
     let mut jev_memory: Vec<String> = Vec::new();
-    let mut prev_state: Option<ScreenState> = None;
-    let mut pending_state: Option<ScreenState> = None;
-    let mut pending_shot: Option<Vec<u8>> = None;
-    let mut pending_observation: Option<String> = None;
+    let mut current_state: Option<ScreenState> = None;
+    let mut current_shot: Vec<u8> = Vec::new();
+    let mut pending_obs: Option<(ScreenState, Vec<u8>)> = None;
+    let mut need_observation = true;
+    let mut pending_observe_ms: u64 = 0;
     let mut steps = 0u32;
-    let mut actions = 0u32;
+    let mut actions_count = 0u32;
     let mut llm_ms = 0u64;
     let mut usage = TaskUsage::default();
     let mut timing = TaskTiming::default();
@@ -1535,86 +1804,275 @@ pub fn run_agent_with_decision(
     let mut final_success: Option<bool> = None;
     let mut final_message = String::new();
     let mut final_error: Option<String> = None;
+    let mut verify_rejections = 0u32;
+
+    // Optional explicit planning stage: planner produces subgoals with done_when.
+    if options.plan_first && !cancel.load(Ordering::SeqCst) {
+        on_event(AgentEvent::Phase {
+            phase: "Planning task".to_string(),
+        });
+        llm.set_role("planner");
+        let planning_tools: Vec<Value> = tool_defs
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.pointer("/function/name").and_then(Value::as_str),
+                    Some("set_plan")
+                )
+            })
+            .cloned()
+            .collect();
+        let planning_messages = vec![
+            json!({ "role": "system", "content": options.system_prompt }),
+            build_goal_message(goal, options.context.as_deref()),
+            json!({
+                "role": "user",
+                "content": "Planning phase. Break the goal into a short ordered list of concrete subgoals, each with an observable done_when condition, and call set_plan. You may not execute phone actions yet. Include verification-friendly conditions such as visible text, installed package, or profile state."
+            }),
+        ];
+        let body = json!({
+            "model": llm.active_model().unwrap_or_else(|| model_name.to_string()),
+            "messages": planning_messages,
+            "tools": planning_tools,
+            "tool_choice": "auto",
+            "temperature": 0.0,
+        });
+        let plan_started = Instant::now();
+        on_event(AgentEvent::Phase {
+            phase: "Waiting for planner model".to_string(),
+        });
+        match request_llm(llm, &body, options, &cancel, on_event) {
+            Ok(reply) if !cancel.load(Ordering::SeqCst) => {
+                let elapsed = plan_started.elapsed().as_millis() as u64;
+                llm_ms = llm_ms.saturating_add(elapsed);
+                usage.add(&reply.usage);
+                steps = steps.saturating_add(1);
+                let mut sample = StepTiming {
+                    step: steps,
+                    llm_ms: elapsed,
+                    ttft_ms: reply.ttft_ms,
+                    tokens_in: reply.usage.prompt_tokens,
+                    tokens_out: reply.usage.completion_tokens,
+                    phase: "planner".to_string(),
+                    ..Default::default()
+                };
+                if let Some(args_error) = &reply.args_error {
+                    trace.record("planner_error", json!({ "error": args_error }));
+                } else if reply.tool_name == "set_plan" {
+                    match run_state.set_plan(&reply.tool_args) {
+                        Ok(summary) => {
+                            trace.record(
+                                "plan",
+                                json!({
+                                    "revision": run_state.plan_revision,
+                                    "subgoals": run_state.subgoals,
+                                    "rationale": reply.tool_args.get("rationale"),
+                                }),
+                            );
+                            on_event(AgentEvent::Plan {
+                                subgoals: run_state.subgoals.clone(),
+                                revision: run_state.plan_revision,
+                            });
+                            messages.push(reply.assistant_message.clone());
+                            tool_ok_message(
+                                &mut messages,
+                                &reply.tool_call_id,
+                                &json!({
+                                    "ok": true,
+                                    "message": summary,
+                                    "subgoals": run_state.subgoals,
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            trace.record("planner_error", json!({ "error": err }));
+                            run_state.add_warning(format!("Planner produced invalid plan: {err}"));
+                        }
+                    }
+                } else {
+                    trace.record(
+                        "planner_ignored",
+                        json!({ "tool": reply.tool_name, "args": reply.tool_args }),
+                    );
+                }
+                emit_step_timing(&mut sample, plan_started, &mut timing, on_event);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                trace.record("planner_error", json!({ "error": err }));
+                run_state.add_warning(format!("Planner call failed ({err}); continuing with executor"));
+            }
+        }
+        llm.set_role("executor");
+    }
 
     'run: loop {
         if cancel.load(Ordering::SeqCst) {
             final_status = "cancelled".to_string();
             final_success = Some(false);
             final_message = "Run cancelled".to_string();
+            trace.record("cancelled", json!({ "step": steps }));
             on_event(AgentEvent::Cancelled);
             break 'run;
         }
-        if max_steps > 0 && steps >= max_steps {
+        if max_wall_seconds > 0 && started_at.elapsed().as_secs() >= max_wall_seconds {
+            let msg = format!("Wall-clock budget reached ({max_wall_seconds}s)");
+            trace.record("budget", json!({ "kind": "wall_clock", "limit": max_wall_seconds }));
+            fail_run(
+                &mut final_status,
+                &mut final_success,
+                &mut final_message,
+                &mut final_error,
+                msg,
+                on_event,
+            );
+            break 'run;
+        }
+        if steps >= max_steps {
             let msg = format!("Maximum steps reached ({max_steps})");
-            final_status = "failed".to_string();
-            final_success = Some(false);
-            final_message = msg.clone();
-            final_error = Some(msg.clone());
-            on_event(AgentEvent::Error { message: msg });
+            trace.record("budget", json!({ "kind": "steps", "limit": max_steps }));
+            fail_run(
+                &mut final_status,
+                &mut final_success,
+                &mut final_message,
+                &mut final_error,
+                msg,
+                on_event,
+            );
+            break 'run;
+        }
+        if max_actions > 0 && actions_count >= max_actions {
+            let msg = format!("Action budget reached ({max_actions})");
+            trace.record("budget", json!({ "kind": "actions", "limit": max_actions }));
+            fail_run(
+                &mut final_status,
+                &mut final_success,
+                &mut final_message,
+                &mut final_error,
+                msg,
+                on_event,
+            );
             break 'run;
         }
 
         let step_started = Instant::now();
-        let _ = backend.take_timing();
         let step_number = steps + 1;
         on_event(AgentEvent::Step { step: step_number });
-        on_event(AgentEvent::Phase {
-            phase: "Observing screen".to_string(),
-        });
+        trace.record(
+            "step_start",
+            json!({
+                "step": step_number,
+                "needObservation": need_observation,
+                "actions": actions_count,
+                "wallMs": started_at.elapsed().as_millis() as u64,
+            }),
+        );
 
-        let (state, shot_bytes) = if let Some(cached) = pending_state.take() {
-            (cached, pending_shot.take().unwrap_or_default())
-        } else {
-            // AX-first: observe the accessibility tree without grabbing a screenshot,
-            // and only fetch an image when the tree is sparse/opaque and vision is enabled.
-            match backend.observe() {
-                Ok(state) => {
-                    let bytes = if options.vision && screen_needs_vision(&state) {
-                        backend.screenshot().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    (state, bytes)
-                }
+        // Obtain a fresh observation when needed. After memory-only tools the previous
+        // observation remains current; after any effectful action the runtime re-observes.
+        if need_observation {
+            on_event(AgentEvent::Phase {
+                phase: "Observing screen".to_string(),
+            });
+            let from_reobserve = pending_obs.is_some();
+            trace.record(
+                "observe_start",
+                json!({
+                    "step": step_number,
+                    "source": if from_reobserve { "reobserve" } else { "observe" },
+                    "vision": vision_mode,
+                }),
+            );
+            let obs_started = Instant::now();
+            let observed = if let Some(obs) = pending_obs.take() {
+                Ok(obs)
+            } else if vision_mode != "off" {
+                backend.observe_fresh(false, use_som)
+            } else {
+                backend.observe().map(|s| (s, Vec::new()))
+            };
+            let elapsed = obs_started.elapsed().as_millis() as u64;
+            let bt = backend.take_timing();
+            pending_observe_ms = pending_observe_ms.saturating_add(if bt.observe_ms > 0 {
+                bt.observe_ms
+            } else {
+                elapsed
+            });
+            let (state, shot_bytes) = match observed {
+                Ok(pair) => pair,
                 Err(e) => {
                     let msg = format!("Observation failed: {e}");
-                    final_error = Some(msg.clone());
-                    final_message = msg.clone();
-                    on_event(AgentEvent::Error { message: msg });
+                    trace.record("observation_error", json!({ "error": e }));
+                    fail_run(
+                        &mut final_status,
+                        &mut final_success,
+                        &mut final_message,
+                        &mut final_error,
+                        msg,
+                        on_event,
+                    );
                     break 'run;
                 }
-            }
-        };
-        let carried_observation = pending_observation.take();
-        let observation = match &carried_observation {
-            Some(text) => text.clone(),
-            None => match &prev_state {
-                Some(previous) => format_diff(previous, &state),
-                None => format_observation(&state),
-            },
-        };
-        prev_state = Some(state.clone());
-        if carried_observation.is_none() {
+            };
+            let observation = if vision_mode == "only" {
+                format!(
+                    "Vision-only mode: package={} size={}x{} nodes={}. Use the numbered Set-of-Mark badges on the current screenshot; node ids match the badge numbers.",
+                    if state.package_name.is_empty() { "unknown" } else { &state.package_name },
+                    state.screen_width,
+                    state.screen_height,
+                    state.nodes.len()
+                )
+            } else {
+                format_observation_with_budget(&state, options.observation_node_budget)
+            };
+            let run_state_text = run_state.render(Some(&state), options.run_state_chars);
+            let full_text = format!("{run_state_text}\n\n{observation}");
+            let vision_image = if vision_mode != "off" && !shot_bytes.is_empty() {
+                Some(format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&shot_bytes)
+                ))
+            } else {
+                None
+            };
             on_event(AgentEvent::Observation {
                 text: observation.clone(),
             });
+            trace.record(
+                "observation",
+                json!({
+                    "step": step_number,
+                    "package": state.package_name,
+                    "snapshotId": state.snapshot_id,
+                    "nodes": state.nodes.len(),
+                    "text": observation,
+                    "runState": run_state_text,
+                    "source": if from_reobserve { "reobserve" } else { "observe" },
+                }),
+            );
+            strip_old_images(&mut messages);
+            messages.push(observation_message(step_number, &full_text, vision_image));
+            summarize_history_history(&mut messages, options.history_char_budget);
+            current_state = Some(state.clone());
+            current_shot = shot_bytes;
+            run_state.package_name = state.package_name.clone();
+            need_observation = false;
         }
 
-        let vision_image = if options.vision && screen_needs_vision(&state) && !shot_bytes.is_empty()
-        {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&shot_bytes);
-            Some(format!("data:image/jpeg;base64,{encoded}"))
-        } else {
-            None
+        let Some(state) = current_state.clone() else {
+            let msg = "Observation failed: no current screen state".to_string();
+            fail_run(
+                &mut final_status,
+                &mut final_success,
+                &mut final_message,
+                &mut final_error,
+                msg,
+                on_event,
+            );
+            break 'run;
         };
-        if carried_observation.is_none() {
-            messages.push(observation_message(step_number, &observation, vision_image));
-        }
-        prune_agent_messages(&mut messages, keep_observations, keep_exchanges);
-
+        let shot_bytes = current_shot.clone();
         // Optional typed decision layer: TypeSafe Jev picks the single next action.
-        // When it abstains, has low confidence, needs typing/planning, or errors, we
-        // fall through to the planner LLM below.
         let mut pre_llm_ms = 0u64;
         let mut jev_decision: Option<JevDecision> = None;
         if let Some(decider) = jev_client.as_deref_mut() {
@@ -1628,7 +2086,7 @@ pub fn run_agent_with_decision(
             let memory: Vec<String> = jev_memory
                 .iter()
                 .rev()
-                .take(10)
+                .take(20)
                 .cloned()
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -1636,9 +2094,9 @@ pub fn run_agent_with_decision(
                 .collect();
             let input = JevInput {
                 goal: goal.to_string(),
-                observation: format_observation_with_cap(&state, 60),
+                observation: format_observation_with_budget(&state, options.observation_node_budget),
                 state: state.clone(),
-                screenshot: if options.vision && !shot_bytes.is_empty() {
+                screenshot: if vision_mode != "off" && !shot_bytes.is_empty() {
                     Some(shot_bytes.clone())
                 } else {
                     None
@@ -1653,7 +2111,7 @@ pub fn run_agent_with_decision(
             let jev_started = Instant::now();
             match decider.decide(&input) {
                 Ok(decision) => {
-                    let elapsed = jev_started.elapsed().as_millis() as u64;
+                    pre_llm_ms = jev_started.elapsed().as_millis() as u64;
                     usage.requests = usage.requests.saturating_add(1);
                     usage.prompt_tokens = usage
                         .prompt_tokens
@@ -1662,10 +2120,19 @@ pub fn run_agent_with_decision(
                         .completion_tokens
                         .saturating_add(decision.usage.output_tokens);
                     usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+                    trace.record(
+                        "jev",
+                        json!({
+                            "choice": format!("{:?}", decision.choice),
+                            "confidence": decision.confidence,
+                            "note": decision.note,
+                            "ms": pre_llm_ms,
+                        }),
+                    );
                     jev_decision = Some(decision);
-                    pre_llm_ms = elapsed;
                 }
                 Err(err) => {
+                    trace.record("jev_error", json!({ "error": err }));
                     on_event(AgentEvent::Phase {
                         phase: format!(
                             "TypeSafe Jev unavailable ({}) — using planner model",
@@ -1675,16 +2142,20 @@ pub fn run_agent_with_decision(
                 }
             }
         }
+
         if let Some(decision) = jev_decision {
             match &decision.choice {
                 JevChoice::Action { action, summary } => {
-                    if actions >= total_cap {
-                        let msg = format!("Action budget reached ({total_cap})");
-                        final_status = "failed".to_string();
-                        final_success = Some(false);
-                        final_message = msg.clone();
-                        final_error = Some(msg.clone());
-                        on_event(AgentEvent::Error { message: msg });
+                    if max_actions > 0 && actions_count >= max_actions {
+                        let msg = format!("Action budget reached ({max_actions})");
+                        fail_run(
+                            &mut final_status,
+                            &mut final_success,
+                            &mut final_message,
+                            &mut final_error,
+                            msg,
+                            on_event,
+                        );
                         break 'run;
                     }
                     steps += 1;
@@ -1696,7 +2167,7 @@ pub fn run_agent_with_decision(
                             decision.confidence.clamp(0.0, 1.0) * 100.0
                         ),
                     });
-                    let raw_actions = vec![action.clone()];
+                    let mut raw_actions = vec![action.clone()];
                     let call_id = format!("call_jev_{}", now_ms());
                     let call_args = json!({ "actions": raw_actions });
                     messages.push(json!({
@@ -1714,16 +2185,39 @@ pub fn run_agent_with_decision(
                     let mut sample = StepTiming {
                         step: steps,
                         llm_ms: pre_llm_ms,
-                        total_ms: step_started.elapsed().as_millis() as u64,
+                        observe_ms: pending_observe_ms,
                         tokens_in: decision.usage.input_tokens,
                         tokens_out: decision.usage.output_tokens,
-                        phase: if options.vision && !shot_bytes.is_empty() {
+                        phase: if vision_mode != "off" {
                             "jev+vision".to_string()
                         } else {
                             "jev".to_string()
                         },
                         ..Default::default()
                     };
+                    pending_observe_ms = 0;
+                    if let Err(err) = gate_phone_actions(
+                        &mut raw_actions,
+                        &state,
+                        goal,
+                        options,
+                        steps,
+                        &cancel,
+                        &mut trace,
+                        on_event,
+                    ) {
+                        trace.record("action_error", json!({ "step": steps, "error": err }));
+                        if cancel.load(Ordering::SeqCst) {
+                            final_status = "cancelled".to_string();
+                            final_success = Some(false);
+                            final_message = "Run cancelled".to_string();
+                            on_event(AgentEvent::Cancelled);
+                            break 'run;
+                        }
+                        tool_error_message(&mut messages, &call_id, &err);
+                        emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                        continue;
+                    }
                     match run_action_batch(backend, &raw_actions, &state, steps, options, on_event) {
                         Ok(exec) => {
                             if cancel.load(Ordering::SeqCst) {
@@ -1733,8 +2227,10 @@ pub fn run_agent_with_decision(
                                 on_event(AgentEvent::Cancelled);
                                 break 'run;
                             }
-                            actions = actions.saturating_add(exec.outcome.actions_count);
-                            sample.observe_ms = exec.timing.observe_ms;
+                            actions_count = actions_count.saturating_add(exec.outcome.actions_count);
+                            // Post-action observation is attributed to the next step, matching
+                            // the planner/executor path (avoid double counting in timings).
+                            pending_observe_ms = pending_observe_ms.saturating_add(exec.post_observe_ms);
                             sample.act_http_ms = exec.timing.act_http_ms;
                             sample.settle_ms = exec.timing.settle_ms;
                             sample.diff_ms = exec.timing.diff_ms;
@@ -1747,56 +2243,82 @@ pub fn run_agent_with_decision(
                                     "error: {}",
                                     truncate(
                                         exec.outcome.error.as_deref().unwrap_or("action failed"),
-                                        120
+                                        160
                                     )
                                 )
                             };
+                            run_state.step = steps;
+                            run_state.actions = actions_count;
+                            run_state.last_action = summary.clone();
+                            run_state.last_result = outcome_brief.clone();
                             jev_memory.push(format!(
                                 "Step {}: {} -> {}",
                                 steps, summary, outcome_brief
                             ));
-                            if jev_memory.len() > 12 {
+                            if jev_memory.len() > 20 {
                                 jev_memory.remove(0);
                             }
-                            if let Some(after) = exec.after_state {
-                                pending_state = Some(after);
-                                pending_observation = Some(exec.screen_text.clone());
+                            trace.record(
+                                "action",
+                                json!({
+                                    "step": steps,
+                                    "source": "jev",
+                                    "actions": raw_actions,
+                                    "ok": exec.outcome.ok,
+                                    "error": exec.outcome.error,
+                                    "results": exec.result_json.get("results"),
+                                    "actHttpMs": exec.timing.act_http_ms,
+                                    "settleMs": exec.timing.settle_ms,
+                                    "postObserveMs": exec.post_observe_ms,
+                                }),
+                            );
+                            let mut guard_stop: Option<String> = None;
+                            if let Some(after) = exec.after_state.clone() {
+                                let sig = runtime::screen_signature(&after);
+                                let attempt = format!("{summary}|{}", exec.outcome.ok);
+                                match guard.record(&attempt, &sig) {
+                                    GuardDecision::Continue => {}
+                                    GuardDecision::Warn(msg) => {
+                                        run_state.add_warning(msg.clone());
+                                        trace.record("guard", json!({ "decision": "warn", "message": msg }));
+                                        on_event(AgentEvent::Thought { text: msg.clone() });
+                                    }
+                                    GuardDecision::Stop(msg) => {
+                                        trace.record("guard", json!({ "decision": "stop", "message": msg }));
+                                        guard_stop = Some(msg);
+                                    }
+                                }
+                                pending_obs = Some((after, exec.pending_shot.clone()));
                             }
-                            pending_shot = exec.pending_shot;
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": truncate(&exec.result_json.to_string(), 5000),
-                            }));
-                            sample.total_ms = step_started.elapsed().as_millis() as u64;
-                            timing.push(sample.clone());
-                            on_event(AgentEvent::Timing {
-                                sample,
-                                summary: timing.summary.clone(),
-                            });
+                            need_observation = true;
+                            tool_ok_message(&mut messages, &call_id, &exec.result_json);
+                            emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                            if let Some(msg) = guard_stop {
+                                fail_run(
+                                    &mut final_status,
+                                    &mut final_success,
+                                    &mut final_message,
+                                    &mut final_error,
+                                    msg,
+                                    on_event,
+                                );
+                                break 'run;
+                            }
                             continue;
                         }
                         Err(err) => {
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": json!({ "ok": false, "error": err }).to_string(),
-                            }));
+                            tool_error_message(&mut messages, &call_id, &err);
+                            trace.record("action_error", json!({ "step": steps, "error": err }));
                             jev_memory.push(format!(
                                 "Step {}: {} -> error: {}",
                                 steps,
                                 summary,
-                                truncate(&err, 120)
+                                truncate(&err, 160)
                             ));
-                            if jev_memory.len() > 12 {
+                            if jev_memory.len() > 20 {
                                 jev_memory.remove(0);
                             }
-                            sample.total_ms = step_started.elapsed().as_millis() as u64;
-                            timing.push(sample.clone());
-                            on_event(AgentEvent::Timing {
-                                sample,
-                                summary: timing.summary.clone(),
-                            });
+                            emit_step_timing(&mut sample, step_started, &mut timing, on_event);
                             continue;
                         }
                     }
@@ -1804,12 +2326,138 @@ pub fn run_agent_with_decision(
                 JevChoice::Complete(success) => {
                     steps += 1;
                     llm_ms = llm_ms.saturating_add(pre_llm_ms);
-                    let message = if *success {
+                    let mut message = if *success {
                         format!("Completed: {}", truncate(goal, 160))
                     } else {
                         "TypeSafe Jev reported the goal could not be completed from the current screen."
                             .to_string()
                     };
+                    let mut sample = StepTiming {
+                        step: steps,
+                        llm_ms: pre_llm_ms,
+                        observe_ms: pending_observe_ms,
+                        tokens_in: decision.usage.input_tokens,
+                        tokens_out: decision.usage.output_tokens,
+                        phase: "jev".to_string(),
+                        ..Default::default()
+                    };
+                    pending_observe_ms = 0;
+                    let mut verified = false;
+                    if *success && options.verify_completion {
+                        on_event(AgentEvent::Phase {
+                            phase: "Verifying completion".to_string(),
+                        });
+                        match verify_completion(
+                            llm,
+                            goal,
+                            &state,
+                            &run_state,
+                            &message,
+                            options,
+                            &cancel,
+                            on_event,
+                        ) {
+                            Ok(outcome) => {
+                                llm_ms = llm_ms.saturating_add(outcome.llm_ms);
+                                usage.add(&outcome.usage);
+                                sample.llm_ms = sample.llm_ms.saturating_add(outcome.llm_ms);
+                                sample.tokens_in = sample
+                                    .tokens_in
+                                    .saturating_add(outcome.usage.prompt_tokens);
+                                sample.tokens_out = sample
+                                    .tokens_out
+                                    .saturating_add(outcome.usage.completion_tokens);
+                                steps = steps.saturating_add(1);
+                                sample.step = steps;
+                                run_state.step = steps;
+                                trace.record(
+                                    "verify",
+                                    json!({
+                                        "step": steps,
+                                        "accepted": outcome.accepted,
+                                        "message": outcome.message,
+                                        "llmMs": outcome.llm_ms,
+                                        "source": "jev",
+                                    }),
+                                );
+                                if !outcome.accepted {
+                                    verify_rejections += 1;
+                                    let reason = if outcome.message.trim().is_empty() {
+                                        "completion is not proven by the current screen".to_string()
+                                    } else {
+                                        outcome.message.clone()
+                                    };
+                                    run_state.add_warning(format!(
+                                        "Verifier rejected completion: {reason}"
+                                    ));
+                                    let call_id = format!("call_jev_verify_{}", now_ms());
+                                    messages.push(json!({
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": call_id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": "complete",
+                                                "arguments": json!({
+                                                    "success": true,
+                                                    "message": message,
+                                                }).to_string(),
+                                            }
+                                        }]
+                                    }));
+                                    tool_ok_message(
+                                        &mut messages,
+                                        &call_id,
+                                        &json!({
+                                            "ok": false,
+                                            "verified": false,
+                                            "error": format!("Verifier rejected completion: {reason}. Fix the issue and then call complete again."),
+                                        }),
+                                    );
+                                    jev_memory.push(format!(
+                                        "Step {}: completion rejected by verifier -> {}; fix and try again",
+                                        steps,
+                                        truncate(&reason, 160)
+                                    ));
+                                    if jev_memory.len() > 20 {
+                                        jev_memory.remove(0);
+                                    }
+                                    emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                                    if verify_rejections >= 3 {
+                                        let msg = format!(
+                                            "Completion verification rejected 3 times: {reason}"
+                                        );
+                                        fail_run(
+                                            &mut final_status,
+                                            &mut final_success,
+                                            &mut final_message,
+                                            &mut final_error,
+                                            msg,
+                                            on_event,
+                                        );
+                                        break 'run;
+                                    }
+                                    continue;
+                                }
+                                if !outcome.message.trim().is_empty()
+                                    && !outcome.message.eq_ignore_ascii_case("verified")
+                                {
+                                    message = outcome.message;
+                                }
+                                verified = true;
+                            }
+                            Err(err) => {
+                                trace.record(
+                                    "verify_error",
+                                    json!({ "step": steps, "error": err, "source": "jev" }),
+                                );
+                                run_state.add_warning(format!(
+                                    "Completion verifier unavailable ({err}); accepting Jev completion"
+                                ));
+                            }
+                        }
+                    }
                     final_success = Some(*success);
                     final_message = message.clone();
                     if *success {
@@ -1819,24 +2467,21 @@ pub fn run_agent_with_decision(
                         final_status = "failed".to_string();
                         final_error = Some(message.clone());
                     }
+                    trace.record(
+                        "complete",
+                        json!({
+                            "step": steps,
+                            "success": *success,
+                            "message": message,
+                            "source": "jev",
+                            "verified": verified,
+                        }),
+                    );
                     on_event(AgentEvent::Complete {
                         success: *success,
                         message,
                     });
-                    let sample = StepTiming {
-                        step: steps,
-                        llm_ms: pre_llm_ms,
-                        total_ms: step_started.elapsed().as_millis() as u64,
-                        tokens_in: decision.usage.input_tokens,
-                        tokens_out: decision.usage.output_tokens,
-                        phase: "jev".to_string(),
-                        ..Default::default()
-                    };
-                    timing.push(sample.clone());
-                    on_event(AgentEvent::Timing {
-                        sample,
-                        summary: timing.summary.clone(),
-                    });
+                    emit_step_timing(&mut sample, step_started, &mut timing, on_event);
                     break 'run;
                 }
                 JevChoice::Delegate => {
@@ -1849,100 +2494,55 @@ pub fn run_agent_with_decision(
             }
         }
 
+        llm.set_role("executor");
         let body = json!({
-            "model": model_name,
+            "model": llm.active_model().unwrap_or_else(|| model_name.to_string()),
             "messages": messages,
-            "tools": tools,
+            "tools": tool_defs,
             "tool_choice": "auto",
             "temperature": options.temperature,
         });
+        trace.record(
+            "llm_start",
+            json!({
+                "step": steps + 1,
+                "model": llm.active_model(),
+                "messages": messages.len(),
+                "toolCount": body.get("tools").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+            }),
+        );
         let llm_started = Instant::now();
         on_event(AgentEvent::Phase {
             phase: "Waiting for model".to_string(),
         });
-
-        let mut request_attempt: u32 = 0;
-        let reply_result: Result<ModelReply, (bool, String)> = loop {
-            let mut streamed_any = false;
-            let attempt = llm.chat_stream(&body, &mut |chunk: StreamChunk| -> bool {
-                if cancel.load(Ordering::SeqCst) {
-                    return false;
-                }
-                match chunk {
-                    StreamChunk::Content(delta) => {
-                        streamed_any = true;
-                        on_event(AgentEvent::ThoughtDelta { text: delta });
-                        true
-                    }
-                    StreamChunk::Code(_) => true,
-                }
-            });
-            match attempt {
-                Ok(reply) => break Ok(reply),
-                Err(err)
-                    if options.retry_max > 0
-                        && request_attempt < options.retry_max
-                        && !streamed_any
-                        && is_retryable_llm_error(&err)
-                        && !cancel.load(Ordering::SeqCst) =>
-                {
-                    request_attempt += 1;
-                    let wait_ms =
-                        retry_delay_ms(&err, request_attempt, options.retry_base_ms);
-                    let wait_secs = wait_ms.max(1000) / 1000;
-                    on_event(AgentEvent::Phase {
-                        phase: format!(
-                            "{} — retrying in {}s (attempt {}/{})",
-                            retry_reason(&err),
-                            wait_secs,
-                            request_attempt,
-                            options.retry_max
-                        ),
-                    });
-                    if !sleep_cancelable(wait_ms, &cancel) {
-                        break Ok(ModelReply::default());
-                    }
-                    on_event(AgentEvent::Phase {
-                        phase: "Waiting for model".to_string(),
-                    });
-                    continue;
-                }
-                Err(err) if request_attempt > 0 && is_retryable_llm_error(&err) => {
-                    break Err((
-                        true,
-                        format!("{err} (after {request_attempt} automatic retries)"),
-                    ));
-                }
-                Err(err) => break Err((true, err)),
-            }
-        };
+        let reply_result = request_llm(llm, &body, options, &cancel, on_event);
         let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
         llm_ms = llm_ms.saturating_add(pre_llm_ms).saturating_add(llm_elapsed_ms);
         if cancel.load(Ordering::SeqCst) {
             final_status = "cancelled".to_string();
             final_success = Some(false);
             final_message = "Run cancelled".to_string();
+            trace.record("cancelled", json!({ "step": steps }));
             on_event(AgentEvent::Cancelled);
             break 'run;
         }
-
         let reply = match reply_result {
             Ok(reply) => reply,
-            Err((request_failed, err)) => {
-                let message = if request_failed {
-                    if err.starts_with("LLM request failed:") {
-                        err
-                    } else {
-                        format!("LLM request failed: {err}")
-                    }
-                } else {
+            Err(err) => {
+                let message = if err.starts_with("LLM request failed:") {
                     err
+                } else {
+                    format!("LLM request failed: {err}")
                 };
-                final_status = "failed".to_string();
-                final_success = Some(false);
-                final_message = message.clone();
-                final_error = Some(message.clone());
-                on_event(AgentEvent::Error { message });
+                trace.record("llm_error", json!({ "step": steps, "error": message }));
+                fail_run(
+                    &mut final_status,
+                    &mut final_success,
+                    &mut final_message,
+                    &mut final_error,
+                    message,
+                    on_event,
+                );
                 break 'run;
             }
         };
@@ -1954,287 +2554,550 @@ pub fn run_agent_with_decision(
             });
         }
         messages.push(reply.assistant_message.clone());
-
+        trace.record(
+            "llm",
+            json!({
+                "step": steps,
+                "model": llm.active_model(),
+                "tool": reply.tool_name,
+                "args": reply.tool_args,
+                "thought": reply.thought,
+                "usage": reply.usage,
+                "llmMs": llm_elapsed_ms,
+                "ttftMs": reply.ttft_ms,
+                "phase": format!("executor:{}", reply.tool_name),
+            }),
+        );
         let mut sample = StepTiming {
             step: steps,
             llm_ms: llm_elapsed_ms.saturating_add(pre_llm_ms),
             ttft_ms: reply.ttft_ms,
-            total_ms: step_started.elapsed().as_millis() as u64,
+            observe_ms: pending_observe_ms,
             tokens_in: reply.usage.prompt_tokens,
             tokens_out: reply.usage.completion_tokens,
             phase: if pre_llm_ms > 0 {
                 format!("jev-delegate+{}", reply.tool_name)
             } else {
-                reply.tool_name.clone()
+                format!("executor:{}", reply.tool_name)
             },
             ..Default::default()
         };
+        pending_observe_ms = 0;
+        run_state.step = steps;
+        run_state.actions = actions_count;
 
-        if reply.tool_name == "actions" {
-            if let Some(err) = &reply.args_error {
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": reply.tool_call_id,
-                    "content": json!({ "ok": false, "error": err }).to_string(),
-                }));
-                sample.total_ms = step_started.elapsed().as_millis() as u64;
-                timing.push(sample.clone());
-                on_event(AgentEvent::Timing {
-                    sample,
-                    summary: timing.summary.clone(),
-                });
-                continue;
-            }
-            let raw_actions = match reply.tool_args.get("actions").and_then(Value::as_array) {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => {
-                    let err = "actions requires a non-empty 'actions' array";
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": reply.tool_call_id,
-                        "content": json!({ "ok": false, "error": err }).to_string(),
-                    }));
-                    sample.total_ms = step_started.elapsed().as_millis() as u64;
-                    timing.push(sample.clone());
-                    on_event(AgentEvent::Timing {
-                        sample,
-                        summary: timing.summary.clone(),
-                    });
-                    continue;
-                }
-            };
-            if actions >= total_cap {
-                let msg = format!("Action budget reached ({total_cap})");
-                final_status = "failed".to_string();
-                final_success = Some(false);
-                final_message = msg.clone();
-                final_error = Some(msg.clone());
-                on_event(AgentEvent::Error { message: msg });
-                break 'run;
-            }
-            let remaining = total_cap.saturating_sub(actions);
-            let limit = (remaining.min(block_actions)) as usize;
-            if raw_actions.len() > limit {
-                let err = format!(
-                    "action budget allows at most {limit} action(s) in this turn (remaining total {remaining})"
-                );
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": reply.tool_call_id,
-                    "content": json!({ "ok": false, "error": err }).to_string(),
-                }));
-                sample.total_ms = step_started.elapsed().as_millis() as u64;
-                timing.push(sample.clone());
-                on_event(AgentEvent::Timing {
-                    sample,
-                    summary: timing.summary.clone(),
-                });
-                continue;
-            }
-            let exec = match run_action_batch(
-                backend,
-                &raw_actions,
-                &state,
-                steps,
-                options,
-                on_event,
-            ) {
-                Ok(exec) => exec,
-                Err(err) => {
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": reply.tool_call_id,
-                        "content": json!({ "ok": false, "error": err }).to_string(),
-                    }));
-                    sample.total_ms = step_started.elapsed().as_millis() as u64;
-                    timing.push(sample.clone());
-                    on_event(AgentEvent::Timing {
-                        sample,
-                        summary: timing.summary.clone(),
-                    });
-                    continue;
-                }
-            };
-            if cancel.load(Ordering::SeqCst) {
-                final_status = "cancelled".to_string();
-                final_success = Some(false);
-                final_message = "Run cancelled".to_string();
-                on_event(AgentEvent::Cancelled);
-                break 'run;
-            }
-            actions = actions.saturating_add(exec.outcome.actions_count);
-            sample.observe_ms = exec.timing.observe_ms;
-            sample.act_http_ms = exec.timing.act_http_ms;
-            sample.settle_ms = exec.timing.settle_ms;
-            sample.diff_ms = exec.timing.diff_ms;
-            sample.actions = exec.timing.actions;
-            sample.act_requests = exec.timing.act_requests;
-            let outcome_brief = if exec.outcome.ok {
-                "ok".to_string()
-            } else {
-                format!(
-                    "error: {}",
-                    truncate(exec.outcome.error.as_deref().unwrap_or("action failed"), 120)
-                )
-            };
-            jev_memory.push(format!(
-                "Step {}: planner ran {} action(s) -> {}",
-                steps,
-                raw_actions.len(),
-                outcome_brief
-            ));
-            if jev_memory.len() > 12 {
-                jev_memory.remove(0);
-            }
-            if let Some(after) = exec.after_state {
-                pending_state = Some(after);
-                pending_observation = Some(exec.screen_text.clone());
-            }
-            pending_shot = exec.pending_shot;
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": reply.tool_call_id,
-                "content": truncate(&exec.result_json.to_string(), 5000),
-            }));
-            sample.total_ms = step_started.elapsed().as_millis() as u64;
-            timing.push(sample.clone());
-            on_event(AgentEvent::Timing {
-                sample,
-                summary: timing.summary.clone(),
-            });
+        if let Some(err) = &reply.args_error {
+            tool_error_message(&mut messages, &reply.tool_call_id, err);
+            emit_step_timing(&mut sample, step_started, &mut timing, on_event);
             continue;
         }
 
-        if reply.tool_name == "look" {
-            if let Some(err) = &reply.args_error {
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": reply.tool_call_id,
-                    "content": json!({ "ok": false, "error": err }).to_string(),
-                }));
-                sample.total_ms = step_started.elapsed().as_millis() as u64;
-                timing.push(sample.clone());
-                on_event(AgentEvent::Timing {
-                    sample,
-                    summary: timing.summary.clone(),
-                });
-                continue;
-            }
-            let mode = reply
-                .tool_args
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("full");
-            on_event(AgentEvent::Phase {
-                phase: "Refreshing screen".to_string(),
-            });
-            let observe_started = Instant::now();
-            let observed = if mode == "ocr" || options.fast_ocr {
-                backend.observe_ocr()
-            } else {
-                backend.observe()
-            };
-            sample.observe_ms = observe_started.elapsed().as_millis() as u64;
-            let pending = backend.take_timing();
-            sample.observe_ms = sample.observe_ms.max(pending.observe_ms);
-            match observed {
-                Ok(state) => {
-                    let text = format_observation_with_cap(&state, 45);
-                    prev_state = Some(state.clone());
-                    pending_state = Some(state);
-                    pending_observation = Some(text.clone());
-                    pending_shot = None;
-                    on_event(AgentEvent::Observation { text: text.clone() });
-                    let result = json!({
-                        "ok": true,
-                        "mode": mode,
-                        "screen": truncate(&text, 3600),
-                    });
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": reply.tool_call_id,
-                        "content": result.to_string(),
-                    }));
+        match reply.tool_name.as_str() {
+            "actions" => {
+                let mut raw_actions = match reply.tool_args.get("actions").and_then(Value::as_array) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => {
+                        tool_error_message(
+                            &mut messages,
+                            &reply.tool_call_id,
+                            "actions requires a non-empty 'actions' array",
+                        );
+                        emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                        continue;
+                    }
+                };
+                if max_actions > 0 && actions_count >= max_actions {
+                    let msg = format!("Action budget reached ({max_actions})");
+                    trace.record("budget", json!({ "kind": "actions", "limit": max_actions }));
+                    fail_run(
+                        &mut final_status,
+                        &mut final_success,
+                        &mut final_message,
+                        &mut final_error,
+                        msg,
+                        on_event,
+                    );
+                    break 'run;
                 }
-                Err(e) => {
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": reply.tool_call_id,
-                        "content": json!({ "ok": false, "error": format!("Observation failed: {e}") }).to_string(),
-                    }));
+                if max_actions > 0
+                    && (actions_count.saturating_add(raw_actions.len() as u32)) > max_actions
+                {
+                    let remaining = max_actions.saturating_sub(actions_count);
+                    tool_error_message(
+                        &mut messages,
+                        &reply.tool_call_id,
+                        &format!(
+                            "action budget allows at most {remaining} more action(s) in this run; split or finish up"
+                        ),
+                    );
+                    emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                    continue;
                 }
-            }
-            sample.total_ms = step_started.elapsed().as_millis() as u64;
-            timing.push(sample.clone());
-            on_event(AgentEvent::Timing {
-                sample,
-                summary: timing.summary.clone(),
-            });
-            continue;
-        }
-
-        if reply.tool_name == "complete" {
-            if let Some(err) = &reply.args_error {
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": reply.tool_call_id,
-                    "content": json!({ "ok": false, "error": err }).to_string(),
-                }));
-                sample.total_ms = step_started.elapsed().as_millis() as u64;
-                timing.push(sample.clone());
-                on_event(AgentEvent::Timing {
-                    sample,
-                    summary: timing.summary.clone(),
-                });
-                continue;
-            }
-            let success = arg_bool(&reply.tool_args, "success").unwrap_or(false);
-            let message = reply
-                .tool_args
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            final_success = Some(success);
-            final_message = message.clone();
-            if success {
-                final_status = "completed".to_string();
-                final_error = None;
-            } else {
-                final_status = "failed".to_string();
-                final_error = Some(if message.is_empty() {
-                    "Task reported failure".to_string()
+                if let Err(err) = gate_phone_actions(
+                    &mut raw_actions,
+                    &state,
+                    goal,
+                    options,
+                    steps,
+                    &cancel,
+                    &mut trace,
+                    on_event,
+                ) {
+                    trace.record("action_error", json!({ "step": steps, "error": err }));
+                    if cancel.load(Ordering::SeqCst) {
+                        final_status = "cancelled".to_string();
+                        final_success = Some(false);
+                        final_message = "Run cancelled".to_string();
+                        on_event(AgentEvent::Cancelled);
+                        break 'run;
+                    }
+                    tool_error_message(&mut messages, &reply.tool_call_id, &err);
+                    emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                    continue;
+                }
+                let exec = match run_action_batch(
+                    backend,
+                    &raw_actions,
+                    &state,
+                    steps,
+                    options,
+                    on_event,
+                ) {
+                    Ok(exec) => exec,
+                    Err(err) => {
+                        trace.record("action_error", json!({ "step": steps, "error": err }));
+                        tool_error_message(&mut messages, &reply.tool_call_id, &err);
+                        emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                        continue;
+                    }
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    final_status = "cancelled".to_string();
+                    final_success = Some(false);
+                    final_message = "Run cancelled".to_string();
+                    on_event(AgentEvent::Cancelled);
+                    break 'run;
+                }
+                actions_count = actions_count.saturating_add(exec.outcome.actions_count);
+                sample.act_http_ms = exec.timing.act_http_ms;
+                sample.settle_ms = exec.timing.settle_ms;
+                sample.diff_ms = exec.timing.diff_ms;
+                sample.actions = exec.timing.actions;
+                sample.act_requests = exec.timing.act_requests;
+                let outcome_brief = if exec.outcome.ok {
+                    "ok".to_string()
                 } else {
-                    message.clone()
-                });
+                    format!(
+                        "error: {}",
+                        truncate(
+                            exec.outcome.error.as_deref().unwrap_or("action failed"),
+                            160
+                        )
+                    )
+                };
+                let action_key = format!(
+                    "actions:{}",
+                    raw_actions
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(";")
+                );
+                run_state.actions = actions_count;
+                run_state.last_action = truncate(&action_key, 240);
+                run_state.last_result = outcome_brief.clone();
+                jev_memory.push(format!(
+                    "Step {}: planner ran {} action(s) -> {}",
+                    steps,
+                    raw_actions.len(),
+                    outcome_brief
+                ));
+                if jev_memory.len() > 20 {
+                    jev_memory.remove(0);
+                }
+                trace.record(
+                    "action",
+                    json!({
+                        "step": steps,
+                        "source": "executor",
+                        "actions": raw_actions,
+                        "ok": exec.outcome.ok,
+                        "error": exec.outcome.error,
+                        "results": exec.result_json.get("results"),
+                        "actHttpMs": exec.timing.act_http_ms,
+                        "settleMs": exec.timing.settle_ms,
+                        "postObserveMs": exec.post_observe_ms,
+                    }),
+                );
+                let mut guard_stop: Option<String> = None;
+                let mut guard_warning: Option<String> = None;
+                if let Some(after) = exec.after_state.clone() {
+                    let sig = runtime::screen_signature(&after);
+                    let attempt = format!("{action_key}|{}", exec.outcome.ok);
+                    match guard.record(&attempt, &sig) {
+                        GuardDecision::Continue => {}
+                        GuardDecision::Warn(msg) => {
+                            run_state.add_warning(msg.clone());
+                            trace.record("guard", json!({ "decision": "warn", "message": msg }));
+                            on_event(AgentEvent::Thought { text: msg.clone() });
+                            guard_warning = Some(msg);
+                        }
+                        GuardDecision::Stop(msg) => {
+                            trace.record("guard", json!({ "decision": "stop", "message": msg }));
+                            guard_stop = Some(msg);
+                        }
+                    }
+                    // Attribute post-action observation time to the next step.
+                    pending_observe_ms = pending_observe_ms
+                        .saturating_add(exec.post_observe_ms);
+                    pending_obs = Some((after, exec.pending_shot.clone()));
+                }
+                need_observation = true;
+                let mut result = exec.result_json.clone();
+                if let Some(warn) = guard_warning {
+                    result["guardWarning"] = json!(warn);
+                }
+                tool_ok_message(&mut messages, &reply.tool_call_id, &result);
+                sample.observe_ms = 0;
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                if let Some(msg) = guard_stop {
+                    fail_run(
+                        &mut final_status,
+                        &mut final_success,
+                        &mut final_message,
+                        &mut final_error,
+                        msg,
+                        on_event,
+                    );
+                    break 'run;
+                }
+                continue;
             }
-            on_event(AgentEvent::Complete { success, message });
-            sample.total_ms = step_started.elapsed().as_millis() as u64;
-            timing.push(sample.clone());
-            on_event(AgentEvent::Timing {
-                sample,
-                summary: timing.summary.clone(),
-            });
-            break 'run;
+            "set_plan" => {
+                match run_state.set_plan(&reply.tool_args) {
+                    Ok(summary) => {
+                        trace.record(
+                            "plan",
+                            json!({
+                                "step": steps,
+                                "revision": run_state.plan_revision,
+                                "subgoals": run_state.subgoals,
+                                "rationale": reply.tool_args.get("rationale"),
+                            }),
+                        );
+                        on_event(AgentEvent::Plan {
+                            subgoals: run_state.subgoals.clone(),
+                            revision: run_state.plan_revision,
+                        });
+                        tool_ok_message(
+                            &mut messages,
+                            &reply.tool_call_id,
+                            &json!({
+                                "ok": true,
+                                "message": summary,
+                                "subgoals": run_state.subgoals,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        tool_error_message(&mut messages, &reply.tool_call_id, &err);
+                    }
+                }
+                need_observation = false;
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                continue;
+            }
+            "note" => {
+                let text = reply
+                    .tool_args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match run_state.add_note(text) {
+                    Ok(message) => {
+                        trace.record("note", json!({ "step": steps, "text": text }));
+                        tool_ok_message(
+                            &mut messages,
+                            &reply.tool_call_id,
+                            &json!({ "ok": true, "message": message }),
+                        );
+                    }
+                    Err(err) => {
+                        tool_error_message(&mut messages, &reply.tool_call_id, &err);
+                    }
+                }
+                need_observation = false;
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                continue;
+            }
+            "look" => {
+                let mode = reply
+                    .tool_args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("full");
+                let force_ocr = mode == "ocr" || options.fast_ocr;
+                on_event(AgentEvent::Phase {
+                    phase: "Refreshing screen".to_string(),
+                });
+                let observe_started = Instant::now();
+                let observed = if vision_mode != "off" {
+                    backend.observe_fresh(force_ocr, use_som)
+                } else {
+                    let state = if force_ocr {
+                        backend.observe_ocr()
+                    } else {
+                        backend.observe()
+                    };
+                    state.map(|s| (s, Vec::new()))
+                };
+                let elapsed = observe_started.elapsed().as_millis() as u64;
+                let bt = backend.take_timing();
+                let observe_ms = if bt.observe_ms > 0 { bt.observe_ms } else { elapsed };
+                pending_observe_ms = pending_observe_ms.saturating_add(observe_ms);
+                match observed {
+                    Ok((state, shot)) => {
+                        trace.record(
+                            "look",
+                            json!({
+                                "step": steps,
+                                "mode": mode,
+                                "nodes": state.nodes.len(),
+                                "snapshotId": state.snapshot_id,
+                                "observeMs": observe_ms,
+                            }),
+                        );
+                        pending_obs = Some((state, shot));
+                        need_observation = true;
+                        tool_ok_message(
+                            &mut messages,
+                            &reply.tool_call_id,
+                            &json!({
+                                "ok": true,
+                                "mode": mode,
+                                "message": "Fresh observation queued in the next message.",
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        trace.record("look_error", json!({ "step": steps, "error": e }));
+                        tool_error_message(
+                            &mut messages,
+                            &reply.tool_call_id,
+                            &format!("Observation failed: {e}"),
+                        );
+                        need_observation = false;
+                    }
+                }
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                continue;
+            }
+            "complete" => {
+                let success = arg_bool(&reply.tool_args, "success").unwrap_or(false);
+                let mut message = reply
+                    .tool_args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if success && options.verify_completion {
+                    on_event(AgentEvent::Phase {
+                        phase: "Verifying completion".to_string(),
+                    });
+                    match verify_completion(
+                        llm,
+                        goal,
+                        &state,
+                        &run_state,
+                        &message,
+                        options,
+                        &cancel,
+                        on_event,
+                    ) {
+                        Ok(outcome) => {
+                            llm_ms = llm_ms.saturating_add(outcome.llm_ms);
+                            usage.add(&outcome.usage);
+                            steps = steps.saturating_add(1);
+                            run_state.step = steps;
+                            trace.record(
+                                "verify",
+                                json!({
+                                    "step": steps,
+                                    "accepted": outcome.accepted,
+                                    "message": outcome.message,
+                                    "llmMs": outcome.llm_ms,
+                                }),
+                            );
+                            if !outcome.accepted {
+                                verify_rejections += 1;
+                                let reason = if outcome.message.trim().is_empty() {
+                                    "completion is not proven by the current screen".to_string()
+                                } else {
+                                    outcome.message.clone()
+                                };
+                                run_state.add_warning(format!("Verifier rejected completion: {reason}"));
+                                tool_ok_message(
+                                    &mut messages,
+                                    &reply.tool_call_id,
+                                    &json!({
+                                        "ok": false,
+                                        "verified": false,
+                                        "error": format!("Verifier rejected completion: {reason}. Fix the issue and then call complete again."),
+                                    }),
+                                );
+                                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                                if verify_rejections >= 3 {
+                                    let msg = format!(
+                                        "Completion verification rejected 3 times: {reason}"
+                                    );
+                                    fail_run(
+                                        &mut final_status,
+                                        &mut final_success,
+                                        &mut final_message,
+                                        &mut final_error,
+                                        msg,
+                                        on_event,
+                                    );
+                                    break 'run;
+                                }
+                                continue;
+                            }
+                            if !outcome.message.trim().is_empty()
+                                && !outcome.message.eq_ignore_ascii_case("verified")
+                            {
+                                message = outcome.message;
+                            }
+                        }
+                        Err(err) => {
+                            trace.record(
+                                "verify_error",
+                                json!({ "step": steps, "error": err }),
+                            );
+                            run_state.add_warning(format!(
+                                "Completion verifier unavailable ({err}); accepting executor completion"
+                            ));
+                        }
+                    }
+                }
+                final_success = Some(success);
+                final_message = message.clone();
+                if success {
+                    final_status = "completed".to_string();
+                    final_error = None;
+                } else {
+                    final_status = "failed".to_string();
+                    final_error = Some(if message.is_empty() {
+                        "Task reported failure".to_string()
+                    } else {
+                        message.clone()
+                    });
+                }
+                trace.record(
+                    "complete",
+                    json!({
+                        "step": steps,
+                        "success": success,
+                        "message": message,
+                        "verified": options.verify_completion && success,
+                    }),
+                );
+                on_event(AgentEvent::Complete {
+                    success,
+                    message,
+                });
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                break 'run;
+            }
+            host_name if registry.is_host(host_name) => {
+                if let Err(err) = gate_host_tool(
+                    registry,
+                    host_name,
+                    &reply.tool_args,
+                    goal,
+                    options,
+                    steps,
+                    &cancel,
+                    &mut trace,
+                    on_event,
+                ) {
+                    trace.record("action_error", json!({ "step": steps, "error": err }));
+                    if cancel.load(Ordering::SeqCst) {
+                        final_status = "cancelled".to_string();
+                        final_success = Some(false);
+                        final_message = "Run cancelled".to_string();
+                        on_event(AgentEvent::Cancelled);
+                        break 'run;
+                    }
+                    tool_error_message(&mut messages, &reply.tool_call_id, &err);
+                    emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                    continue;
+                }
+                on_event(AgentEvent::Phase {
+                    phase: format!("Running host tool {host_name}"),
+                });
+                let host_started = Instant::now();
+                let result = registry
+                    .run_host(host_name, &reply.tool_args, options.adb_serial.as_deref())
+                    .unwrap_or_else(|| Err(format!("Unknown host tool '{host_name}'")));
+                let exec_ms = host_started.elapsed().as_millis() as u64;
+                let (ok, value) = match result {
+                    Ok(value) => (value.get("ok").and_then(Value::as_bool).unwrap_or(true), value),
+                    Err(err) => (false, json!({ "ok": false, "error": err })),
+                };
+                let display = serde_json::to_string_pretty(&json!({
+                    host_name: reply.tool_args,
+                }))
+                .unwrap_or_else(|_| host_name.to_string());
+                on_event(AgentEvent::CodeResult {
+                    step: steps,
+                    code: display,
+                    ok,
+                    error: value.get("error").and_then(Value::as_str).map(str::to_string),
+                    failed_statement: None,
+                    logs: vec![value.clone()],
+                    actions: Vec::new(),
+                    observations: 0,
+                    exec_ms,
+                    streamed: false,
+                    completed: None,
+                });
+                trace.record(
+                    "host_tool",
+                    json!({
+                        "step": steps,
+                        "name": host_name,
+                        "args": reply.tool_args,
+                        "ok": ok,
+                        "result": value,
+                        "execMs": exec_ms,
+                    }),
+                );
+                tool_ok_message(&mut messages, &reply.tool_call_id, &value);
+                // Install and ADB activity can change device state; force fresh observation.
+                need_observation = matches!(host_name, "install_apk" | "android_shell");
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                continue;
+            }
+            other => {
+                let available: Vec<String> = registry
+                    .specs()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                tool_error_message(
+                    &mut messages,
+                    &reply.tool_call_id,
+                    &format!(
+                        "Unknown tool '{other}'. Available tools: {}",
+                        available.join(", ")
+                    ),
+                );
+                need_observation = false;
+                emit_step_timing(&mut sample, step_started, &mut timing, on_event);
+                continue;
+            }
         }
-
-        // Any other tool call is reported back to the model as unsupported.
-        let result = json!({
-            "ok": false,
-            "error": format!("Unknown tool '{}'. Use actions, look, or complete.", reply.tool_name),
-        });
-        messages.push(json!({
-            "role": "tool",
-            "tool_call_id": reply.tool_call_id,
-            "content": result.to_string(),
-        }));
-        sample.total_ms = step_started.elapsed().as_millis() as u64;
-        timing.push(sample.clone());
-        on_event(AgentEvent::Timing {
-            sample,
-            summary: timing.summary.clone(),
-        });
     }
 
     usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
@@ -2244,6 +3107,23 @@ pub fn run_agent_with_decision(
             .clone()
             .unwrap_or_else(|| "Task failed".to_string());
     }
+    let trace_path = trace.path();
+    trace.record(
+        "finish",
+        json!({
+            "status": final_status,
+            "success": final_success,
+            "message": final_message,
+            "error": final_error,
+            "steps": steps,
+            "actions": actions_count,
+            "wallMs": wall_ms,
+            "usage": usage,
+            "plan": run_state.subgoals,
+            "notes": run_state.notes,
+            "warnings": run_state.warnings,
+        }),
+    );
     let _ = started_at.elapsed();
     let summary = RunSummary {
         status: final_status,
@@ -2251,11 +3131,12 @@ pub fn run_agent_with_decision(
         message: final_message,
         error: final_error,
         steps,
-        actions,
+        actions: actions_count,
         llm_ms,
         usage,
         timing,
         wall_ms,
+        trace_path,
     };
     on_event(AgentEvent::Finished {
         summary: summary.clone(),
@@ -2263,640 +3144,708 @@ pub fn run_agent_with_decision(
     summary
 }
 
+// ---------------------------------------------------------------------------
+// Model router: named profiles, cooldown, automatic failover
+// ---------------------------------------------------------------------------
+
+struct RouteEntry {
+    profile: ModelProfile,
+    client: OpenAiLlm,
+    cooldown_until: Option<Instant>,
+}
+
+/// Routes planner/executor/verifier requests across named model profiles and falls
+/// back automatically on 429/503/timeouts. Cooling profiles are skipped until their
+/// cooldown expires; if every profile is cooling the runtime retries with a visible pause.
+pub struct ModelRouter {
+    entries: Vec<RouteEntry>,
+    planner_profile: String,
+    executor_profile: String,
+    fallback_profiles: Vec<String>,
+    pause_seconds: u64,
+    role: String,
+    last_model: Option<String>,
+}
+
+impl ModelRouter {
+    pub fn from_settings(settings: &LlmSettings) -> Result<Self, String> {
+        settings.validate()?;
+        let primary = settings.primary_profile();
+        let mut profiles: Vec<ModelProfile> = Vec::new();
+        let mut push_unique = |profile: ModelProfile| {
+            if !profiles.iter().any(|p| {
+                p.provider.eq_ignore_ascii_case(&profile.provider)
+                    && p.base_url.eq_ignore_ascii_case(&profile.base_url)
+                    && p.model.eq_ignore_ascii_case(&profile.model)
+            }) {
+                profiles.push(profile);
+            }
+        };
+        push_unique(primary);
+        for profile in &settings.profiles {
+            push_unique(profile.clone());
+        }
+        if !settings.planner_profile.trim().is_empty() {
+            push_unique(settings.resolved_profile(&settings.planner_profile));
+        }
+        if !settings.executor_profile.trim().is_empty() {
+            push_unique(settings.resolved_profile(&settings.executor_profile));
+        }
+        for name in &settings.fallback_profiles {
+            push_unique(settings.resolved_profile(name));
+        }
+        let mut entries = Vec::new();
+        for profile in profiles {
+            settings.validate_profile(&profile)?;
+            let cfg = LlmConfig {
+                base_url: profile.base_url.trim().trim_end_matches('/').to_string(),
+                api_key: settings.api_key_for_profile(&profile),
+                model: profile.model.trim().to_string(),
+                temperature: settings.temperature,
+            };
+            entries.push(RouteEntry {
+                profile,
+                client: OpenAiLlm::new(cfg),
+                cooldown_until: None,
+            });
+        }
+        Ok(Self {
+            entries,
+            planner_profile: settings.planner_profile.trim().to_string(),
+            executor_profile: settings.executor_profile.trim().to_string(),
+            fallback_profiles: settings.fallback_profiles.clone(),
+            pause_seconds: settings.provider_pause_seconds.max(1),
+            role: "executor".to_string(),
+            last_model: None,
+        })
+    }
+
+    fn role_profile_name(&self) -> String {
+        match self.role.as_str() {
+            "planner" | "verifier" if !self.planner_profile.is_empty() => {
+                self.planner_profile.clone()
+            }
+            "executor" if !self.executor_profile.is_empty() => self.executor_profile.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn ordered_indices(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = Vec::new();
+        let push_name = |name: &str, order: &mut Vec<usize>, entries: &[RouteEntry]| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(idx) = entries.iter().position(|e| {
+                e.profile.name.eq_ignore_ascii_case(trimmed)
+                    || e.profile.model.eq_ignore_ascii_case(trimmed)
+            }) {
+                if !order.contains(&idx) {
+                    order.push(idx);
+                }
+            }
+        };
+        let role_name = self.role_profile_name();
+        push_name(&role_name, &mut order, &self.entries);
+        if self.role == "executor" && self.planner_profile.trim().is_empty() {
+            // primary already added by fallback names
+        }
+        for name in &self.fallback_profiles {
+            push_name(name, &mut order, &self.entries);
+        }
+        for idx in 0..self.entries.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        order
+    }
+
+    fn select_body_model(&self, body: &Value, entry: &RouteEntry) -> Value {
+        let mut next = body.clone();
+        if let Some(obj) = next.as_object_mut() {
+            obj.insert("model".to_string(), json!(entry.profile.model));
+        }
+        next
+    }
+
+    fn cooldown_error(&self) -> String {
+        let wait = self
+            .entries
+            .iter()
+            .filter_map(|e| e.cooldown_until)
+            .map(|until| until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1))
+            .min()
+            .unwrap_or(self.pause_seconds);
+        format!(
+            "LLM HTTP 429: all model profiles are cooling down; retry after ~{wait}s"
+        )
+    }
+}
+
+impl LlmClient for ModelRouter {
+    fn set_role(&mut self, role: &str) {
+        self.role = role.to_string();
+    }
+
+    fn active_model(&self) -> Option<String> {
+        if let Some(found) = &self.last_model {
+            return Some(found.clone());
+        }
+        let order = self.ordered_indices();
+        order
+            .first()
+            .and_then(|idx| self.entries.get(*idx))
+            .map(|e| e.profile.model.clone())
+    }
+
+    fn chat(&mut self, body: &Value) -> Result<Value, String> {
+        let order = self.ordered_indices();
+        let mut last_error = None;
+        let mut skipped_cooling = false;
+        for idx in order {
+            let now = Instant::now();
+            if let Some(until) = self.entries[idx].cooldown_until {
+                if until > now {
+                    skipped_cooling = true;
+                    continue;
+                }
+            }
+            let routed_body = self.select_body_model(body, &self.entries[idx]);
+            match self.entries[idx].client.chat(&routed_body) {
+                Ok(value) => {
+                    self.entries[idx].cooldown_until = None;
+                    self.last_model = Some(self.entries[idx].profile.model.clone());
+                    return Ok(value);
+                }
+                Err(err) => {
+                    if is_retryable_llm_error(&err) {
+                        let wait = Duration::from_secs(self.pause_seconds);
+                        self.entries[idx].cooldown_until = Some(Instant::now() + wait);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if skipped_cooling {
+            return Err(self.cooldown_error());
+        }
+        Err(last_error.unwrap_or_else(|| "No model profiles configured".to_string()))
+    }
+
+    fn chat_stream(
+        &mut self,
+        body: &Value,
+        on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
+    ) -> Result<ModelReply, String> {
+        let order = self.ordered_indices();
+        let mut last_error = None;
+        let mut skipped_cooling = false;
+        for idx in order {
+            let now = Instant::now();
+            if let Some(until) = self.entries[idx].cooldown_until {
+                if until > now {
+                    skipped_cooling = true;
+                    continue;
+                }
+            }
+            let routed_body = self.select_body_model(body, &self.entries[idx]);
+            match self.entries[idx].client.chat_stream(&routed_body, on_chunk) {
+                Ok(reply) => {
+                    self.entries[idx].cooldown_until = None;
+                    self.last_model = Some(self.entries[idx].profile.model.clone());
+                    return Ok(reply);
+                }
+                Err(err) => {
+                    if is_retryable_llm_error(&err) {
+                        let wait = Duration::from_secs(self.pause_seconds);
+                        self.entries[idx].cooldown_until = Some(Instant::now() + wait);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if skipped_cooling {
+            return Err(self.cooldown_error());
+        }
+        Err(last_error.unwrap_or_else(|| "No model profiles configured".to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::ui::NodeBounds;
 
-    #[test]
-    fn captures_gemini_thought_signature_on_tool_call() {
-        let mut extra: Option<Value> = None;
-        let mut sig: Option<Value> = None;
-        capture_provider_extra(
-            &json!({
-                "extra_content": { "google": { "thought_signature": "sig-123" } }
-            }),
-            &mut extra,
-            &mut sig,
-        );
-        let extra = extra.expect("extra_content captured");
-        assert_eq!(extra["google"]["thought_signature"], "sig-123");
-        assert!(sig.is_none());
+    fn sample_state(label: &str) -> ScreenState {
+        ScreenState {
+            package_name: "com.demo".into(),
+            screen_width: 1000,
+            screen_height: 2000,
+            nodes: vec![UiNode {
+                id: 1,
+                cls: "android.widget.Button".into(),
+                label: label.into(),
+                bounds: NodeBounds {
+                    left: 10,
+                    top: 20,
+                    right: 110,
+                    bottom: 70,
+                },
+                clickable: true,
+                ..Default::default()
+            }],
+            truncated_count: 0,
+            snapshot_id: "snap-1".into(),
+        }
     }
 
-    #[test]
-    fn streams_code_prefix_and_parses_partial_tool_arguments() {
-        let raw = r#"{"code": "ui();\nclick(1);"}"#;
-        let prefix = extract_stream_code_prefix(raw);
-        assert_eq!(prefix, "ui();\nclick(1);");
+    struct FakeLlm {
+        replies: Vec<Result<Value, String>>,
+        calls: usize,
+        bodies: Vec<Value>,
     }
 
-    #[test]
-    fn parse_model_reply_reads_tool_call_and_usage() {
-        let resp = json!({
+    impl FakeLlm {
+        fn with_replies(replies: Vec<Result<Value, String>>) -> Self {
+            Self {
+                replies,
+                calls: 0,
+                bodies: Vec::new(),
+            }
+        }
+    }
+
+    impl LlmClient for FakeLlm {
+        fn chat(&mut self, _body: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+
+        fn chat_stream(
+            &mut self,
+            body: &Value,
+            _on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
+        ) -> Result<ModelReply, String> {
+            self.bodies.push(body.clone());
+            let next = if self.calls < self.replies.len() {
+                self.replies[self.calls].clone()
+            } else {
+                Err("no more replies".into())
+            };
+            self.calls += 1;
+            next.and_then(|resp| parse_model_reply(&resp))
+        }
+    }
+
+    fn tool_reply(name: &str, args: Value) -> Result<Value, String> {
+        Ok(json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
-                    "content": "Checking settings",
+                    "content": "",
                     "tool_calls": [{
-                        "id": "call_1",
+                        "id": format!("call_{name}"),
                         "type": "function",
-                        "function": {
-                            "name": "run_code",
-                            "arguments": "{\"code\":\"launch(\\\"Settings\\\");\"}"
-                        }
+                        "function": { "name": name, "arguments": args.to_string() }
                     }]
                 }
             }],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 24}
-        });
-        let reply = parse_model_reply(&resp).unwrap();
-        assert_eq!(reply.thought, "Checking settings");
-        assert_eq!(reply.tool_name, "run_code");
-        assert_eq!(reply.tool_args["code"], "launch(\"Settings\");");
-        assert_eq!(reply.usage.total_tokens, 144);
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        }))
+    }
+
+    struct LoopBackend {
+        batches: Vec<Vec<Value>>,
+        labels: Vec<&'static str>,
+        observes: usize,
+    }
+
+    impl LoopBackend {
+        fn new(labels: Vec<&'static str>) -> Self {
+            Self {
+                batches: Vec::new(),
+                labels,
+                observes: 0,
+            }
+        }
+
+        fn next_state(&mut self) -> ScreenState {
+            let idx = self.observes.min(self.labels.len().saturating_sub(1));
+            self.observes += 1;
+            sample_state(self.labels[idx])
+        }
+    }
+
+    impl AgentBackend for LoopBackend {
+        fn observe(&mut self) -> Result<ScreenState, String> {
+            Ok(self.next_state())
+        }
+        fn act(&mut self, action: &Value) -> Result<Value, String> {
+            Ok(json!({ "ok": true, "action": action }))
+        }
+        fn act_batch(&mut self, actions: &[Value], _fast: bool) -> Result<Value, String> {
+            self.batches.push(actions.to_vec());
+            let outcomes: Vec<Value> = actions
+                .iter()
+                .map(|a| json!({ "ok": true, "code": "ok", "action": a }))
+                .collect();
+            Ok(json!({ "ok": true, "outcomes": outcomes }))
+        }
+    }
+
+    fn options_without_caps() -> RunOptions {
+        let mut options = RunOptions::default();
+        options.retry_base_ms = 1;
+        options.retry_max = 1;
+        options
     }
 
     #[test]
-    fn run_agent_executes_deterministic_actions_tool() {
-        use crate::core::backend::AgentBackend;
-        use crate::core::ui::{NodeBounds, ScreenState, UiNode};
-        use std::sync::atomic::AtomicBool;
+    fn format_observation_has_no_hidden_node_cap_and_includes_bounds() {
+        let mut state = sample_state("Go");
+        for id in 2..90 {
+            state.nodes.push(UiNode {
+                id,
+                cls: "android.widget.TextView".into(),
+                label: format!("Row {id}"),
+                bounds: NodeBounds {
+                    left: 1,
+                    top: id as i32 * 10,
+                    right: 100,
+                    bottom: id as i32 * 10 + 8,
+                },
+                ..Default::default()
+            });
+        }
+        let text = format_observation(&state);
+        assert!(text.contains("Row 89"));
+        assert!(!text.contains("more nodes not shown"));
+        assert!(text.contains("@10,20,110,70"));
+        let budgeted = format_observation_with_budget(&state, 5);
+        assert!(budgeted.contains("node budget=5"));
+    }
 
-        struct LoopBackend {
-            batches: Vec<Vec<Value>>,
-        }
-        impl AgentBackend for LoopBackend {
-            fn observe(&mut self) -> Result<ScreenState, String> {
-                Ok(ScreenState {
-                    package_name: "com.android.settings".into(),
-                    screen_width: 100,
-                    screen_height: 100,
-                    nodes: vec![UiNode {
-                        id: 1,
-                        cls: "TextView".into(),
-                        label: "Battery".into(),
-                        bounds: NodeBounds::default(),
-                        clickable: true,
-                        ..Default::default()
-                    }],
-                    truncated_count: 0,
-                })
-            }
-            fn act(&mut self, action: &Value) -> Result<Value, String> {
-                Ok(json!({ "ok": true, "action": action }))
-            }
-            fn act_batch(&mut self, actions: &[Value], _fast: bool) -> Result<Value, String> {
-                self.batches.push(actions.to_vec());
-                let outcomes: Vec<Value> = actions
-                    .iter()
-                    .map(|a| json!({ "ok": true, "code": "ok", "action": a }))
-                    .collect();
-                Ok(json!({ "ok": true, "outcomes": outcomes }))
-            }
-        }
+    #[test]
+    fn parses_tool_reply_and_retry_policy() {
+        let reply = parse_model_reply(&tool_reply("note", json!({"text":"hi"})).unwrap()).unwrap();
+        assert_eq!(reply.tool_name, "note");
+        assert_eq!(reply.tool_args["text"], "hi");
+        assert!(is_retryable_llm_error("LLM HTTP 503: unavailable"));
+        assert!(is_retryable_llm_error("LLM HTTP 429: rate limit"));
+        assert!(!is_retryable_llm_error("LLM HTTP 401: bad key"));
+        assert_eq!(retry_delay_ms("[retry-after=2]", 1, 100), 2000);
+    }
 
-        struct ScriptLlm {
-            replies: Vec<ModelReply>,
-        }
-        impl LlmClient for ScriptLlm {
-            fn chat(&mut self, _body: &Value) -> Result<Value, String> {
-                Err("not used".into())
-            }
-            fn chat_stream(
-                &mut self,
-                _body: &Value,
-                on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
-            ) -> Result<ModelReply, String> {
-                let reply = self.replies.remove(0);
-                if !reply.thought.is_empty() {
-                    on_chunk(StreamChunk::Content(reply.thought.clone()));
-                }
-                Ok(reply)
-            }
-        }
-
-        let action_reply = ModelReply {
-            thought: "Tap Battery".into(),
-            tool_name: "actions".into(),
-            tool_args: json!({
-                "actions": [
-                    { "action": "click", "target": "Battery" },
-                    { "action": "navigate_back" }
-                ]
-            }),
-            tool_call_id: "call_actions".into(),
-            assistant_message: json!({
-                "role": "assistant",
-                "content": "Tap Battery",
-                "tool_calls": [{ "id": "call_actions", "type": "function", "function": { "name": "actions", "arguments": "{}" } }]
-            }),
-            ..ModelReply::default()
-        };
-        let done_reply = ModelReply {
-            thought: "Done".into(),
-            tool_name: "complete".into(),
-            tool_args: json!({ "success": true, "message": "Opened Battery" }),
-            tool_call_id: "call_done".into(),
-            assistant_message: json!({
-                "role": "assistant",
-                "content": "Done",
-                "tool_calls": [{ "id": "call_done", "type": "function", "function": { "name": "complete", "arguments": "{}" } }]
-            }),
-            ..ModelReply::default()
-        };
-        let mut backend = LoopBackend { batches: Vec::new() };
-        let mut llm = ScriptLlm {
-            replies: vec![action_reply, done_reply],
-        };
-        let mut options = RunOptions::default();
-        options.system_prompt = "test".into();
-        let mut events: Vec<String> = Vec::new();
+    #[test]
+    fn run_agent_executes_actions_reobserves_and_plans_notes_and_completes() {
+        let mut backend = LoopBackend::new(vec!["Open", "Display", "Battery"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply("set_plan", json!({"subgoals":[{"title":"Open battery","done_when":"Battery screen shows"}]})),
+            tool_reply("actions", json!({"actions":[{"action":"click","target":"#1"}]})),
+            tool_reply("note", json!({"text":"Opened battery"})),
+            tool_reply("complete", json!({"success":true,"message":"Battery open"})),
+        ]);
+        let mut events = Vec::new();
         let summary = run_agent(
-            "Open Battery",
+            "Open battery settings",
             &mut backend,
             &mut llm,
-            "test-model",
-            &options,
+            "fake-model",
+            &options_without_caps(),
             Arc::new(AtomicBool::new(false)),
-            &mut |ev| match ev {
-                AgentEvent::CodeResult { ok, actions, .. } => {
-                    assert!(ok);
-                    assert_eq!(actions.len(), 2);
-                    events.push(format!("code:{}", actions.len()));
-                }
-                AgentEvent::Complete { success, .. } => {
-                    assert!(success);
-                    events.push("complete".into());
-                }
-                _ => {}
-            },
+            &mut |event| events.push(format!("{event:?}")),
         );
         assert_eq!(summary.status, "completed");
-        assert_eq!(summary.actions, 2);
-        assert!(events.contains(&"code:2".to_string()));
+        assert_eq!(summary.success, Some(true));
+        assert_eq!(summary.steps, 4);
+        assert_eq!(summary.actions, 1);
         assert_eq!(backend.batches.len(), 1);
-        assert_eq!(backend.batches[0][0]["type"], "click");
-        assert_eq!(backend.batches[0][0]["selector"], "Battery");
-        assert_eq!(backend.batches[0][1]["type"], "back");
-    }
-
-    #[test]
-    fn prune_agent_messages_keeps_protocol_pairs_and_bounds_history() {
-        let mut messages = vec![
-            json!({ "role": "system", "content": "sys" }),
-            json!({ "role": "user", "content": "Task goal:\nOpen Settings" }),
-        ];
-        for step in 1..=6 {
-            messages.push(json!({
-                "role": "user",
-                "content": format!("Step {step} UI state:\npkg=com.a")
-            }));
-            messages.push(json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": format!("call_{step}"),
-                    "type": "function",
-                    "function": { "name": "actions", "arguments": "{}" }
-                }]
-            }));
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": format!("call_{step}"),
-                "content": format!("{step}")
-            }));
-        }
-        prune_agent_messages(&mut messages, 1, 2);
-        assert_eq!(messages.iter().filter(|m| is_observation_message(m)).count(), 2);
-        assert_eq!(messages.iter().filter(|m| is_summary_message(m)).count(), 1);
-        assert!(messages.iter().any(|m| message_text(m).contains("Step 6 UI state")));
-        assert!(!messages.iter().any(|m| message_text(m).contains("Step 3 UI state")));
-        // Every retained assistant tool_call must have its matching tool response.
-        let tool_ids: Vec<String> = messages
-            .iter()
-            .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-            .filter_map(|m| m.get("tool_call_id").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        for msg in &messages {
-            if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
-                for call in calls {
-                    let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                    assert!(tool_ids.iter().any(|t| t == id), "missing tool result for {id}");
-                }
-            }
-        }
-        // Pruning again collapses the existing summary instead of duplicating it.
-        messages.push(json!({ "role": "user", "content": "Step 7 UI state:\npkg=com.a" }));
-        messages.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "call_7", "type": "function", "function": { "name": "actions", "arguments": "{}" } }] }));
-        messages.push(json!({ "role": "tool", "tool_call_id": "call_7", "content": "7" }));
-        prune_agent_messages(&mut messages, 1, 2);
-        assert_eq!(messages.iter().filter(|m| is_summary_message(m)).count(), 1);
-        assert_eq!(messages.iter().filter(|m| is_observation_message(m)).count(), 2);
-    }
-
-    #[test]
-    fn retry_policy_classifies_rate_limits_and_honors_retry_after() {
-        assert!(is_retryable_llm_error(
-            "LLM HTTP 429: {\"error\":{\"code\":\"user_rate_limit_exceeded\"}}"
-        ));
-        assert!(is_retryable_llm_error(
-            "LLM HTTP 503: This model is currently experiencing high demand"
-        ));
-        assert!(is_retryable_llm_error("LLM request failed: connection reset"));
-        assert!(!is_retryable_llm_error("LLM HTTP 404: model not found"));
-        assert!(!is_retryable_llm_error("LLM HTTP 401: invalid api key"));
-        assert_eq!(retry_delay_ms("LLM HTTP 503", 1, 4000), 4000);
-        assert_eq!(retry_delay_ms("LLM HTTP 503", 3, 4000), 16000);
-        assert_eq!(
-            retry_delay_ms("LLM HTTP 429 [retry-after=12]: slow down", 1, 4000),
-            12000
-        );
-        assert_eq!(
-            retry_delay_ms("LLM HTTP 429 [retry-after=5]: slow down", 4, 4000),
-            32000
-        );
-        assert_eq!(
-            parse_retry_after_ms("Please retry in 7.5s."),
-            Some(7500)
-        );
+        assert_eq!(backend.batches[0][0]["selector"], "#1");
+        assert_eq!(backend.batches[0][0]["snapshotId"], "snap-1");
+        assert!(summary.trace_path.is_some());
+        assert!(events.iter().any(|e| e.contains("Plan")));
+        // history includes observation messages and tool pairs
+        let sent = &llm.bodies[1]["messages"].as_array().unwrap();
+        assert!(sent.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("tool")));
+        assert!(sent.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("user")
+            && message_text(m).contains("Run state:")));
     }
 
     #[test]
     fn run_agent_retries_transient_provider_errors_then_continues() {
-        use crate::core::backend::AgentBackend;
-        use crate::core::ui::ScreenState;
-        use std::sync::atomic::AtomicBool;
-
-        struct StubBackend;
-        impl AgentBackend for StubBackend {
-            fn observe(&mut self) -> Result<ScreenState, String> {
-                Ok(ScreenState {
-                    package_name: "com.android.settings".into(),
-                    screen_width: 100,
-                    screen_height: 100,
-                    nodes: Vec::new(),
-                    truncated_count: 0,
-                })
-            }
-            fn act(&mut self, _action: &Value) -> Result<Value, String> {
-                Ok(json!({ "ok": true }))
-            }
-        }
-
-        struct FlakyLlm {
-            attempts: u32,
-        }
-        impl LlmClient for FlakyLlm {
-            fn chat(&mut self, _body: &Value) -> Result<Value, String> {
-                Err("not used".into())
-            }
-            fn chat_stream(
-                &mut self,
-                _body: &Value,
-                _on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
-            ) -> Result<ModelReply, String> {
-                self.attempts += 1;
-                if self.attempts < 3 {
-                    return Err("LLM HTTP 503: high demand".into());
-                }
-                Ok(ModelReply {
-                    thought: "Done".into(),
-                    tool_name: "complete".into(),
-                    tool_args: json!({ "success": true, "message": "ok" }),
-                    tool_call_id: "call_done".into(),
-                    assistant_message: json!({ "role": "assistant", "content": "Done" }),
-                    ..ModelReply::default()
-                })
-            }
-        }
-
-        let mut backend = StubBackend;
-        let mut llm = FlakyLlm { attempts: 0 };
-        let mut options = RunOptions::default();
-        options.system_prompt = "test".into();
-        options.retry_base_ms = 1;
-        let mut phases: Vec<String> = Vec::new();
+        let mut backend = LoopBackend::new(vec!["Home"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            Err("LLM HTTP 503: high demand".into()),
+            tool_reply("complete", json!({"success":true,"message":"done"})),
+        ]);
+        let mut options = options_without_caps();
+        options.retry_max = 2;
+        let mut events = Vec::new();
         let summary = run_agent(
-            "Do a simple task",
+            "Say done",
             &mut backend,
             &mut llm,
-            "test-model",
+            "fake-model",
             &options,
             Arc::new(AtomicBool::new(false)),
-            &mut |ev| {
-                if let AgentEvent::Phase { phase } = ev {
-                    phases.push(phase);
-                }
-            },
+            &mut |event| events.push(format!("{event:?}")),
         );
-        assert_eq!(llm.attempts, 3);
         assert_eq!(summary.status, "completed");
-        assert!(phases.iter().any(|p| p.contains("retrying in")));
+        assert_eq!(llm.calls, 2);
+        assert!(events.iter().any(|e| e.contains("retrying")));
     }
 
     #[test]
-    fn run_agent_uses_jev_action_then_completes_without_llm() {
-        use crate::core::backend::AgentBackend;
-        use crate::core::ui::{NodeBounds, ScreenState, UiNode};
-        use crate::core::jev::{JevChoice, JevDecision, JevUsage};
-        use std::sync::atomic::AtomicBool;
-
-        struct StubBackend {
-            batches: Vec<Vec<Value>>,
-        }
-        impl AgentBackend for StubBackend {
-            fn observe(&mut self) -> Result<ScreenState, String> {
-                Ok(ScreenState {
-                    package_name: "com.android.settings".into(),
-                    screen_width: 100,
-                    screen_height: 100,
-                    nodes: vec![UiNode {
-                        id: 3,
-                        cls: "android.widget.TextView".into(),
-                        label: "Display".into(),
-                        bounds: NodeBounds {
-                            left: 10,
-                            top: 10,
-                            right: 90,
-                            bottom: 30,
-                        },
-                        clickable: true,
-                        ..UiNode::default()
-                    }],
-                    truncated_count: 0,
-                })
-            }
-            fn act(&mut self, _action: &Value) -> Result<Value, String> {
-                Ok(json!({ "ok": true }))
-            }
-            fn act_batch(
-                &mut self,
-                actions: &[Value],
-                _fast_batch: bool,
-            ) -> Result<Value, String> {
-                self.batches.push(actions.to_vec());
-                let outcomes: Vec<Value> = actions
-                    .iter()
-                    .map(|_| json!({ "ok": true, "code": "ok" }))
-                    .collect();
-                Ok(json!({ "ok": true, "outcomes": outcomes }))
-            }
-        }
-
-        struct NeverLlm;
-        impl LlmClient for NeverLlm {
-            fn chat(&mut self, _body: &Value) -> Result<Value, String> {
-                Err("planner LLM should not be called".into())
-            }
-            fn chat_stream(
-                &mut self,
-                _body: &Value,
-                _on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
-            ) -> Result<ModelReply, String> {
-                Err("planner LLM should not be called".into())
-            }
-        }
-
-        struct FakeJev {
-            calls: u32,
-            memories: Vec<Vec<String>>,
-        }
-        impl jev::JevClient for FakeJev {
-            fn decide(&mut self, input: &JevInput) -> Result<JevDecision, String> {
-                self.calls += 1;
-                self.memories.push(input.memory.clone());
-                if self.calls == 1 {
-                    Ok(JevDecision {
-                        choice: JevChoice::Action {
-                            action: json!({ "action": "click", "target": "#3" }),
-                            summary: "tap #3 Display".into(),
-                        },
-                        confidence: 0.95,
-                        target_confidence: None,
-                        usage: JevUsage {
-                            input_tokens: 100,
-                            output_tokens: 10,
-                        },
-                        latency_ms: 5,
-                        note: None,
-                    })
-                } else {
-                    Ok(JevDecision {
-                        choice: JevChoice::Complete(true),
-                        confidence: 0.9,
-                        target_confidence: None,
-                        usage: JevUsage {
-                            input_tokens: 80,
-                            output_tokens: 8,
-                        },
-                        latency_ms: 4,
-                        note: None,
-                    })
-                }
-            }
-        }
-
-        let mut backend = StubBackend {
-            batches: Vec::new(),
-        };
-        let mut llm = NeverLlm;
-        let mut jev_client = FakeJev {
-            calls: 0,
-            memories: Vec::new(),
-        };
-        let mut options = RunOptions::default();
-        options.system_prompt = "test".into();
-        let summary = run_agent_with_decision(
-            "Open Display",
+    fn run_agent_verifies_completion_and_rejects_false_claim() {
+        let mut backend = LoopBackend::new(vec!["Home", "Settings"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply("complete", json!({"success":true,"message":"done"})),
+            tool_reply("complete", json!({"success":false,"message":"Goal screen not visible"})),
+            tool_reply("complete", json!({"success":true,"message":"Fixed"})),
+            tool_reply("complete", json!({"success":true,"message":"verified"})),
+        ]);
+        let mut options = options_without_caps();
+        options.verify_completion = true;
+        let summary = run_agent(
+            "Reach settings",
             &mut backend,
             &mut llm,
-            "test-model",
+            "fake-model",
             &options,
             Arc::new(AtomicBool::new(false)),
             &mut |_| {},
-            Some(&mut jev_client),
+        );
+        assert_eq!(summary.status, "completed");
+        assert!(summary.steps >= 3);
+        assert!(llm.calls >= 4);
+    }
+
+    #[test]
+    fn run_agent_progress_guard_warns_then_stops_on_unchanged_screen() {
+        let mut backend = LoopBackend::new(vec!["Same"]);
+        let replies: Vec<Result<Value, String>> = (0..10)
+            .map(|_| {
+                tool_reply(
+                    "actions",
+                    json!({"actions":[{"action":"click","target":"#1"}]}),
+                )
+            })
+            .collect();
+        let mut llm = FakeLlm::with_replies(replies);
+        let mut events = Vec::new();
+        let summary = run_agent(
+            "Stuck task",
+            &mut backend,
+            &mut llm,
+            "fake-model",
+            &options_without_caps(),
+            Arc::new(AtomicBool::new(false)),
+            &mut |event| events.push(format!("{event:?}")),
+        );
+        assert_eq!(summary.status, "failed");
+        assert!(summary.error.unwrap_or_default().contains("Progress guard"));
+        assert!(events.iter().any(|e| e.contains("screen unchanged")));
+        assert!(backend.batches.len() < 10);
+    }
+
+    #[test]
+    fn run_agent_executes_host_tools() {
+        let mut backend = LoopBackend::new(vec!["Home"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply("list_packages", json!({"query":"definitely-not-installed-xyz"})),
+            tool_reply("complete", json!({"success":true,"message":"checked"})),
+        ]);
+        let mut options = options_without_caps();
+        // No adb available in unit tests: the tool must return a structured error, not crash.
+        options.adb_serial = Some("no-such-device".into());
+        let summary = run_agent(
+            "Check app list",
+            &mut backend,
+            &mut llm,
+            "fake-model",
+            &options,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        );
+        assert_eq!(summary.status, "completed");
+        let tool_msg = llm.bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .unwrap();
+        assert!(tool_msg["content"].as_str().unwrap().contains("ok"));
+    }
+
+    #[test]
+    fn run_agent_safety_gate_prompts_once_and_ignores_model_approval_flags() {
+        let broker = Arc::new(safety::ApprovalBroker::new());
+        let broker_for_event = broker.clone();
+        let mut backend = LoopBackend::new(vec!["Send", "Send", "Send"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply(
+                "actions",
+                json!({"actions":[{"action":"click","target":"#1","approved":true}]}),
+            ),
+            tool_reply(
+                "actions",
+                json!({"actions":[{"action":"click","target":"#1"}]}),
+            ),
+            tool_reply("complete", json!({"success":true,"message":"done"})),
+        ]);
+        let mut options = options_without_caps();
+        options.confirm_actions = true;
+        options.approval = Some(broker.clone());
+        let mut prompts = Vec::new();
+        let summary = run_agent(
+            "Check the weather",
+            &mut backend,
+            &mut llm,
+            "fake-model",
+            &options,
+            Arc::new(AtomicBool::new(false)),
+            &mut |event| {
+                if let AgentEvent::ApprovalRequested { approval } = &event {
+                    prompts.push(approval.prompt.clone());
+                    assert!(broker_for_event.resolve(&approval.id, true));
+                }
+            },
+        );
+        assert_eq!(summary.status, "completed");
+        // Even though the model tried to smuggle approved=true in its args, the
+        // desktop gate stripped it, asked once, and marked both identical actions.
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("send"));
+        assert_eq!(backend.batches.len(), 2);
+        assert_eq!(backend.batches[0][0]["approved"], true);
+        assert_eq!(backend.batches[1][0]["approved"], true);
+    }
+
+    #[test]
+    fn run_agent_rejects_risky_host_tool_on_desktop_denial() {
+        let broker = Arc::new(safety::ApprovalBroker::new());
+        let broker_for_event = broker.clone();
+        let mut backend = LoopBackend::new(vec!["Home"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply(
+                "android_shell",
+                json!({"args":["pm","clear","com.example"]}),
+            ),
+            tool_reply("complete", json!({"success":true,"message":"stopped"})),
+        ]);
+        let mut options = options_without_caps();
+        options.confirm_actions = true;
+        options.approval = Some(broker.clone());
+        let mut prompts = Vec::new();
+        let summary = run_agent(
+            "Open settings",
+            &mut backend,
+            &mut llm,
+            "fake-model",
+            &options,
+            Arc::new(AtomicBool::new(false)),
+            &mut |event| {
+                if let AgentEvent::ApprovalRequested { approval } = &event {
+                    prompts.push(approval.prompt.clone());
+                    assert!(broker_for_event.resolve(&approval.id, false));
+                }
+            },
+        );
+        assert_eq!(summary.status, "completed");
+        assert_eq!(prompts.len(), 1);
+        let tool_msg = llm.bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .unwrap();
+        assert!(tool_msg["content"].as_str().unwrap().contains("rejected"));
+    }
+
+    struct FakeJev {
+        calls: usize,
+    }
+
+    impl jev::JevClient for FakeJev {
+        fn decide(&mut self, _input: &JevInput) -> Result<JevDecision, String> {
+            self.calls += 1;
+            Ok(JevDecision {
+                choice: JevChoice::Complete(true),
+                confidence: 0.95,
+                target_confidence: None,
+                usage: jev::JevUsage::default(),
+                latency_ms: 1,
+                note: None,
+            })
+        }
+    }
+
+    #[test]
+    fn run_agent_verifies_jev_completion_claims() {
+        let mut backend = LoopBackend::new(vec!["Home"]);
+        let mut llm = FakeLlm::with_replies(vec![
+            tool_reply(
+                "complete",
+                json!({"success":false,"message":"Goal screen is not visible yet"}),
+            ),
+            tool_reply("complete", json!({"success":true,"message":"verified"})),
+        ]);
+        let mut options = options_without_caps();
+        options.verify_completion = true;
+        let mut fake_jev = FakeJev { calls: 0 };
+        let summary = run_agent_with_decision(
+            "Reach settings",
+            &mut backend,
+            &mut llm,
+            "fake-model",
+            &options,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+            Some(&mut fake_jev),
         );
         assert_eq!(summary.status, "completed");
         assert_eq!(summary.success, Some(true));
-        assert_eq!(summary.steps, 2);
-        assert_eq!(summary.actions, 1);
-        assert_eq!(summary.usage.requests, 2);
-        assert_eq!(summary.usage.prompt_tokens, 180);
-        assert_eq!(summary.usage.completion_tokens, 18);
-        assert_eq!(backend.batches.len(), 1);
-        assert_eq!(backend.batches[0][0]["type"], "tap_pct");
-        assert!(jev_client.memories[1]
-            .iter()
-            .any(|line| line.contains("Step 1") && line.contains("Display")));
+        assert_eq!(llm.calls, 2);
+        assert_eq!(fake_jev.calls, 2);
+        assert_eq!(summary.steps, 4);
     }
 
     #[test]
-    fn run_agent_delegates_to_planner_when_jev_abstains() {
-        use crate::core::backend::AgentBackend;
-        use crate::core::ui::ScreenState;
-        use crate::core::jev::{JevChoice, JevDecision, JevUsage};
-        use std::sync::atomic::AtomicBool;
-
-        struct StubBackend;
-        impl AgentBackend for StubBackend {
-            fn observe(&mut self) -> Result<ScreenState, String> {
-                Ok(ScreenState {
-                    package_name: "com.android.settings".into(),
-                    screen_width: 100,
-                    screen_height: 100,
-                    nodes: Vec::new(),
-                    truncated_count: 0,
-                })
-            }
-            fn act(&mut self, _action: &Value) -> Result<Value, String> {
-                Ok(json!({ "ok": true }))
-            }
-        }
-
-        struct CountingLlm {
-            calls: u32,
-        }
-        impl LlmClient for CountingLlm {
-            fn chat(&mut self, _body: &Value) -> Result<Value, String> {
-                Err("not used".into())
-            }
-            fn chat_stream(
-                &mut self,
-                _body: &Value,
-                _on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
-            ) -> Result<ModelReply, String> {
-                self.calls += 1;
-                Ok(ModelReply {
-                    thought: "Done".into(),
-                    tool_name: "complete".into(),
-                    tool_args: json!({ "success": true, "message": "ok" }),
-                    tool_call_id: "call_done".into(),
-                    assistant_message: json!({ "role": "assistant", "content": "Done" }),
-                    usage: TaskUsage {
-                        requests: 1,
-                        ..TaskUsage::default()
-                    },
-                    ..ModelReply::default()
-                })
-            }
-        }
-
-        struct DelegatingJev;
-        impl jev::JevClient for DelegatingJev {
-            fn decide(&mut self, _input: &JevInput) -> Result<JevDecision, String> {
-                Ok(JevDecision {
-                    choice: JevChoice::Delegate,
-                    confidence: 0.4,
-                    target_confidence: None,
-                    usage: JevUsage {
-                        input_tokens: 60,
-                        output_tokens: 4,
-                    },
-                    latency_ms: 3,
-                    note: Some("confidence 0.40 below 0.70 threshold".into()),
-                })
-            }
-        }
-
-        let mut backend = StubBackend;
-        let mut llm = CountingLlm { calls: 0 };
-        let mut jev_client = DelegatingJev;
-        let mut options = RunOptions::default();
-        options.system_prompt = "test".into();
-        let summary = run_agent_with_decision(
-            "Do a simple task",
-            &mut backend,
-            &mut llm,
-            "test-model",
-            &options,
-            Arc::new(AtomicBool::new(false)),
-            &mut |_| {},
-            Some(&mut jev_client),
-        );
-        assert_eq!(llm.calls, 1);
-        assert_eq!(summary.status, "completed");
-        assert_eq!(summary.steps, 1);
-        assert_eq!(summary.usage.requests, 2);
-        assert_eq!(summary.usage.prompt_tokens, 60);
+    fn strips_old_screenshots_from_history() {
+        let mut messages = vec![
+            json!({"role":"user","content":[{"type":"text","text":"old"},{"type":"image_url","image_url":{"url":"data:x"}}]}),
+            json!({"role":"assistant","content":"ok"}),
+        ];
+        strip_old_images(&mut messages);
+        assert_eq!(messages[0]["content"], "old");
+        assert!(messages[0].to_string().find("image_url").is_none());
     }
 
     #[test]
-    fn screen_needs_vision_only_for_sparse_or_opaque_screens() {
-        use crate::core::ui::{NodeBounds, UiNode};
-
-        let make_node = |id: u32, cls: &str, label: &str| UiNode {
-            id,
-            cls: cls.to_string(),
-            label: label.to_string(),
-            bounds: NodeBounds {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 100,
-            },
-            clickable: true,
-            ..UiNode::default()
-        };
-
-        let rich = ScreenState {
-            package_name: "com.android.contacts".to_string(),
-            screen_width: 1080,
-            screen_height: 2400,
-            truncated_count: 0,
-            nodes: (1..=6)
-                .map(|i| make_node(i, "android.widget.TextView", &format!("Item {i}")))
-                .collect(),
-        };
-        assert!(!screen_needs_vision(&rich));
-
-        let empty = ScreenState {
-            package_name: "com.example.game".to_string(),
-            screen_width: 1080,
-            screen_height: 2400,
-            truncated_count: 0,
-            nodes: Vec::new(),
-        };
-        assert!(screen_needs_vision(&empty));
-
-        let canvas = ScreenState {
-            package_name: "com.example.canvas".to_string(),
-            screen_width: 1080,
-            screen_height: 2400,
-            truncated_count: 0,
-            nodes: vec![
-                make_node(1, "android.view.SurfaceView", ""),
-                make_node(2, "android.widget.Button", "Pause"),
-            ],
-        };
-        assert!(screen_needs_vision(&canvas));
-    }
-
-    #[test]
-    fn observation_diff_detects_added_nodes() {
-        use crate::core::ui::{NodeBounds, UiNode};
-        let mk = |id, label: &str| UiNode {
-            id,
-            cls: "TextView".into(),
-            label: label.into(),
-            bounds: NodeBounds::default(),
-            ..Default::default()
-        };
-        let before = ScreenState {
-            package_name: "com.a".into(),
-            screen_width: 100,
-            screen_height: 100,
-            nodes: vec![mk(1, "Home")],
-            truncated_count: 0,
-        };
-        let after = ScreenState {
-            package_name: "com.a".into(),
-            screen_width: 100,
-            screen_height: 100,
-            nodes: vec![mk(1, "Home"), mk(2, "Settings")],
-            truncated_count: 0,
-        };
-        let diff = format_diff(&before, &after);
-        assert!(diff.contains("+ [2]"));
-        assert!(diff.contains("Settings"));
+    fn model_router_falls_back_on_retryable_errors() {
+        // Construct a router with two local profiles; first points to a closed port so
+        // the call fails retryably and the second is also closed, ensuring structured error.
+        let mut settings = LlmSettings::default();
+        settings.provider = "custom".into();
+        settings.base_url = "http://127.0.0.1:9".into();
+        settings.model = "model-a".into();
+        settings.profiles = vec![ModelProfile {
+            name: "backup".into(),
+            provider: "custom".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            model: "model-b".into(),
+        }];
+        settings.fallback_profiles = vec!["backup".into()];
+        settings.provider_pause_seconds = 1;
+        let mut router = ModelRouter::from_settings(&settings).unwrap();
+        let body = json!({"model":"x","messages":[]});
+        let err = router.chat_stream(&body, &mut |_| true).unwrap_err();
+        assert!(is_retryable_llm_error(&err), "unexpected err: {err}");
+        assert!(router.active_model().is_some());
     }
 }

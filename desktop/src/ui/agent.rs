@@ -1714,6 +1714,51 @@ pub(super) fn metrics_card(s: &State, k: &Kit) -> El {
                 )),
         );
 
+    let trace_path = s
+        .last_summary
+        .as_ref()
+        .and_then(|summary| summary.trace_path.clone());
+    let mut body = body;
+    if let Some(path) = trace_path {
+        let file = std::path::Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        body = body.child(
+            row()
+                .key("metric-trace-row")
+                .w_full()
+                .gap(5.0)
+                .px(7.0)
+                .py(5.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(icon(&oc::CODE, 12.0).color(k.c.icon_muted))
+                .child(
+                    col()
+                        .key("metric-trace-copy")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text("Trace saved")
+                                .key("metric-trace-label")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text(file)
+                                .key("metric-trace-file")
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap_anywhere(),
+                        ),
+                ),
+        );
+    }
+
     let header = row()
         .key("metrics-header")
         .w_full()

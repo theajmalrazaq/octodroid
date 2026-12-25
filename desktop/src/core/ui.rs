@@ -68,7 +68,7 @@ impl UiNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenState {
     pub package_name: String,
@@ -76,6 +76,10 @@ pub struct ScreenState {
     pub screen_height: u32,
     pub nodes: Vec<UiNode>,
     pub truncated_count: u32,
+    /// Deterministic identity of the snapshot on the phone. Indexed actions carry it
+    /// so the bridge can reject stale `#id` selectors after the UI changed.
+    #[serde(default)]
+    pub snapshot_id: String,
 }
 
 pub fn parse_nodes_response(body: &str) -> Result<ScreenState, String> {
@@ -106,6 +110,11 @@ pub fn parse_nodes_response(body: &str) -> Result<ScreenState, String> {
             .unwrap_or(2400) as u32,
         nodes,
         truncated_count: v.get("truncatedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        snapshot_id: v
+            .get("snapshotId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -199,6 +208,7 @@ pub fn parse_formatted_dump(text: &str) -> ScreenState {
         screen_height: 2400,
         nodes,
         truncated_count: 0,
+        snapshot_id: String::new(),
     }
 }
 
@@ -414,6 +424,7 @@ mod tests {
             screen_height: 2000,
             nodes: nodes(),
             truncated_count: 0,
+            snapshot_id: String::new(),
         };
         let text = format_ui_state(&st);
         assert!(text.contains("pkg=com.foo"));
@@ -443,6 +454,7 @@ mod tests {
                 ..Default::default()
             }],
             truncated_count: 0,
+            snapshot_id: String::new(),
         };
         let text = format_ui_state(&st);
         assert!(text.contains("[ocr 0.85]"));

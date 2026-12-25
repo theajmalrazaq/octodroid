@@ -2726,6 +2726,7 @@ mod tests {
                 .map(|(i, l)| node(i as u32 + 1, "android.widget.TextView", l, true))
                 .collect(),
             truncated_count: 0,
+            snapshot_id: String::new(),
         }
     }
 
@@ -2866,6 +2867,7 @@ mod tests {
             screen_height: 2400,
             nodes: vec![editable, result, filler],
             truncated_count: 0,
+            snapshot_id: String::new(),
         };
         let mut backend = fake(vec![st.clone()]);
         let code = r#"

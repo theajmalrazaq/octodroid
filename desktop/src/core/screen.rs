@@ -257,6 +257,7 @@ mod tests {
             screen_height: 1280,
             nodes,
             truncated_count: 0,
+            snapshot_id: String::new(),
         }
     }
 

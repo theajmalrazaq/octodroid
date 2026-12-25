@@ -62,6 +62,7 @@ interface ScreenController {
         skipDiff: Boolean = false,
         path: String = "",
         durationMs: Long = 0L,
+        snapshotId: String = "",
     ): ActionOutcome
     fun launchPackage(packageName: String): Boolean
     fun listInstalledApps(forceRefresh: Boolean = false): List<Pair<String, String>> = emptyList()
@@ -368,12 +369,12 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
                 node.getChild(idx)
             }
 
-        fun collectNode(node: AccessibilityNodeInfo, target: MutableList<Pair<UiNode, AccessibilityNodeInfo>>, cap: Int): Boolean {
-            if (!node.isVisibleToUser) return false
+        fun collectNode(node: AccessibilityNodeInfo, target: MutableList<Pair<UiNode, AccessibilityNodeInfo>>) {
+            if (!node.isVisibleToUser) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (viewportOnly) {
-                if (!rect.intersect(0, 0, w, h) || rect.isEmpty) return false
+                if (!rect.intersect(0, 0, w, h) || rect.isEmpty) return
             }
             val bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
             val label = node.text?.toString().orEmpty().trim()
@@ -385,48 +386,40 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             val keepByRole = !interactiveOnly || interactive || (label.isNotEmpty() && bounds.height > 0)
 
             if (keepByViewport && keepByRole && (interactive || label.isNotEmpty() || desc.isNotEmpty())) {
-                if (target.size < cap) {
-                    val ui = UiNode(
-                        id = nextId++,
-                        cls = cls,
-                        label = label,
-                        desc = desc,
-                        resId = resId,
-                        bounds = bounds,
-                        clickable = node.isClickable,
-                        editable = node.isEditable,
-                        scrollable = node.isScrollable,
-                        checked = if (node.isCheckable) node.isChecked else null,
-                        focused = node.isFocused,
-                    )
-                    target += ui to node
-                    return true
-                } else {
-                    truncated++
-                }
+                val ui = UiNode(
+                    id = nextId++,
+                    cls = cls,
+                    label = label,
+                    desc = desc,
+                    resId = resId,
+                    bounds = bounds,
+                    clickable = node.isClickable,
+                    editable = node.isEditable,
+                    scrollable = node.isScrollable,
+                    checked = if (node.isCheckable) node.isChecked else null,
+                    focused = node.isFocused,
+                )
+                target += ui to node
             }
-            return false
         }
 
         fun walkNative(node: AccessibilityNodeInfo?, depth: Int = 0) {
-            if (node == null || depth > 75 || nativeNodes.size >= 120) return
+            if (node == null || depth > 75) return
             val cls = node.className?.toString().orEmpty()
             if (cls.contains("WebView", ignoreCase = true)) {
                 webViewRoots += node
                 return
             }
-            collectNode(node, nativeNodes, 120)
+            collectNode(node, nativeNodes)
             for (i in 0 until node.childCount) {
-                if (nativeNodes.size >= 120) return
                 walkNative(childAt(node, i), depth + 1)
             }
         }
 
         fun walkWeb(node: AccessibilityNodeInfo?, depth: Int = 0) {
-            if (node == null || depth > 75 || nativeNodes.size >= 120) return
-            collectNode(node, nativeNodes, 120)
+            if (node == null || depth > 75) return
+            collectNode(node, nativeNodes)
             for (i in 0 until node.childCount) {
-                if (nativeNodes.size >= 120) return
                 walkWeb(childAt(node, i), depth + 1)
             }
         }
@@ -446,11 +439,9 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             ?.toList()
             .orEmpty()
         for (extra in extraRoots) {
-            if (nativeNodes.size >= 120) break
             walkNative(extra)
         }
         for (wv in webViewRoots) {
-            if (nativeNodes.size >= 120) break
             walkWeb(wv)
         }
         val snapshot = ScreenSnapshot(
@@ -526,6 +517,7 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
         skipDiff: Boolean,
         path: String,
         durationMs: Long,
+        snapshotId: String,
     ): ActionOutcome {
         val totalStart = System.currentTimeMillis()
         var actionBaselineSeq = settler.currentSeq()
@@ -544,13 +536,30 @@ class AgentAccessibilityService : AccessibilityService(), ScreenController {
             "launch", "open_url", "back", "home", "recents",
             "wait", "tap", "tap_pct", "drag", "drag_pct", "hitl", "wait_human", "hide_keyboard",
         )
+        val indexedWithSnapshot = snapshotId.isNotBlank() && selector.trim().startsWith("#")
         val snap = if (needsPreSnapshot) {
             val freshTypes = setOf("wait_for", "wait_text", "wait_any", "wait_gone", "scroll_to")
-            snapshotForSelector(selector, ifVisible, expect, forceFresh = lowerType in freshTypes)
+            snapshotForSelector(
+                selector,
+                ifVisible,
+                expect,
+                forceFresh = lowerType in freshTypes || indexedWithSnapshot,
+            )
         } else {
             emptySnapshot()
         }
         val uiNodes = snap.nodes
+        if (indexedWithSnapshot && snapshotIdOf(snap) != snapshotId) {
+            return ActionOutcome(
+                ok = false,
+                action = type,
+                code = "stale_snapshot",
+                error = "UI changed since observation; observe again before acting on $selector",
+                settledBy = "revalidated",
+                diffText = diffEngine.formatObservation(snap),
+                timings = ActionTimings(0, 0, 0, 0, System.currentTimeMillis() - totalStart),
+            )
+        }
 
         // Conditional guard: if_visible only runs when needle is present on screen
         if (ifVisible.isNotBlank() && SelectorResolver.resolve(ifVisible, uiNodes) == null) {

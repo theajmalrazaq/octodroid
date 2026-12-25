@@ -8,6 +8,7 @@ import com.octodroid.mobile.kernel.InterruptionRulesResponse
 import com.octodroid.mobile.kernel.PixelResponse
 import com.octodroid.mobile.kernel.RegionResponse
 import com.octodroid.mobile.kernel.SafetyAction
+import com.octodroid.mobile.kernel.SafetyVerdict
 import com.octodroid.mobile.kernel.TemplateCropRequest
 import com.octodroid.mobile.kernel.TemplateCropResponse
 import com.octodroid.mobile.kernel.TemplateDeleteResponse
@@ -67,6 +68,8 @@ data class BridgeAction(
     val fast: Boolean = false,
     val path: String = "",
     val durationMs: Long? = null,
+    val snapshotId: String = "",
+    val approved: Boolean = false,
 )
 
 @Serializable
@@ -126,6 +129,7 @@ data class BridgeNodesResponse(
     val truncatedCount: Int,
     val tier: Int = 1,
     val cnnStatus: String = "",
+    val snapshotId: String = "",
 )
 
 @Serializable
@@ -138,6 +142,7 @@ data class BridgeSnapshotResponse(
     val truncatedCount: Int,
     val tier: Int = 1,
     val screenshotBase64: String = "",
+    val snapshotId: String = "",
 )
 
 @Serializable
@@ -684,6 +689,7 @@ class PhoneBridgeServer(
                         truncatedCount = snap.truncatedCount,
                         tier = tier,
                         cnnStatus = if (tier == 2) com.octodroid.mobile.kernel.OnnxUiDetector.lastStatus else "",
+                        snapshotId = com.octodroid.mobile.kernel.snapshotIdOf(snap),
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }
@@ -718,6 +724,7 @@ class PhoneBridgeServer(
                         truncatedCount = snap.truncatedCount,
                         tier = tier,
                         screenshotBase64 = shotB64,
+                        snapshotId = com.octodroid.mobile.kernel.snapshotIdOf(snap),
                     )
                     writeJson(output, 200, json.encodeToString(resp), keepAlive = keepAlive)
                 }
@@ -1040,15 +1047,21 @@ class PhoneBridgeServer(
                                     break
                                 }
                             }
-                            val verdict = security.safetyGate.evaluate(
-                                SafetyAction(
-                                    type = act.type,
-                                    selector = act.selector,
-                                    text = act.text,
-                                    currentPackage = currentPkg,
-                                    targetPackage = targetPkg,
+                            // Desktop-approved actions already showed one confirmation card;
+                            // never ask the human a second time for the same action.
+                            val verdict = if (act.approved) {
+                                SafetyVerdict.ALLOWED
+                            } else {
+                                security.safetyGate.evaluate(
+                                    SafetyAction(
+                                        type = act.type,
+                                        selector = act.selector,
+                                        text = act.text,
+                                        currentPackage = currentPkg,
+                                        targetPackage = targetPkg,
+                                    )
                                 )
-                            )
+                            }
                             var confirmedRisk: String? = null
                             if (verdict.requiresConfirmation) {
                                 val prompt = security.safetyGate.promptFor(verdict)
@@ -1110,6 +1123,7 @@ class PhoneBridgeServer(
                                 skipDiff = skipDiff && act.expectGone.isBlank() && act.expectNotIn.isBlank(),
                                 path = act.path,
                                 durationMs = act.durationMs ?: 0L,
+                                snapshotId = act.snapshotId,
                             )
                             var attempt = 0
                             if (svc.cancelRequested && out.ok) {
@@ -1135,6 +1149,7 @@ class PhoneBridgeServer(
                                     skipDiff = skipDiff && act.expectGone.isBlank() && act.expectNotIn.isBlank(),
                                     path = act.path,
                                     durationMs = act.durationMs ?: 0L,
+                                    snapshotId = act.snapshotId,
                                 )
                             }
                             if (out.ok && (act.expectGone.isNotBlank() || act.expectNotIn.isNotBlank())) {

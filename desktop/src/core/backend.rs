@@ -197,6 +197,28 @@ pub trait AgentBackend {
         let bytes = self.screenshot().unwrap_or_default();
         Ok((state, bytes))
     }
+    /// Fetch nodes + the current screenshot in one round trip. `som` asks the phone
+    /// to draw numbered Set-of-Mark badges matching node ids onto the image.
+    fn observe_fresh(
+        &mut self,
+        force_ocr: bool,
+        som: bool,
+    ) -> Result<(ScreenState, Vec<u8>), String> {
+        if som {
+            let state = if force_ocr {
+                self.observe_ocr()?
+            } else {
+                self.observe()?
+            };
+            let bytes = self.screenshot_som().unwrap_or_default();
+            Ok((state, bytes))
+        } else {
+            self.observe_snapshot(force_ocr)
+        }
+    }
+    fn screenshot_som(&mut self) -> Result<Vec<u8>, String> {
+        self.screenshot()
+    }
     fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
         let state = self.observe()?;
         let needle_lower = needle.to_lowercase();
@@ -366,10 +388,17 @@ impl LiveBackend {
     }
 
     fn post_act(&mut self, actions: &[Value], fast_batch: bool) -> Result<Value, String> {
+        let deadline_ms: u64 = std::env::var("OCTODROID_ACT_DEADLINE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(30_000)
+            .clamp(500, 60_000);
         let payload = json!({
             "actions": actions,
             "fastBatch": fast_batch,
             "verbose": false,
+            "deadlineMs": deadline_ms,
         })
         .to_string();
         let started = Instant::now();
@@ -427,6 +456,38 @@ impl AgentBackend for LiveBackend {
             }
         }
         result
+    }
+
+    fn observe_fresh(
+        &mut self,
+        force_ocr: bool,
+        som: bool,
+    ) -> Result<(ScreenState, Vec<u8>), String> {
+        let started = Instant::now();
+        let result = fetch_snapshot_tier2(&self.url, &self.token, false, som, force_ocr)
+            .map(|(state, _tier, bytes)| (state, bytes));
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.pending_timing.observe_ms = self.pending_timing.observe_ms.saturating_add(elapsed);
+        if let Ok((ref state, _)) = result {
+            if state.nodes.is_empty() {
+                self.empty_observations = self.empty_observations.saturating_add(1);
+            } else {
+                self.empty_observations = 0;
+            }
+        }
+        result
+    }
+
+    fn screenshot_som(&mut self) -> Result<Vec<u8>, String> {
+        let (status, _w, _h, bytes) =
+            http_request_raw(&self.url, &self.token, "GET", "/screenshot?som=1", None)?;
+        if status >= 400 {
+            return Err(format!(
+                "Screenshot failed (HTTP {status}): {}",
+                truncate(&String::from_utf8_lossy(&bytes), 200)
+            ));
+        }
+        Ok(bytes)
     }
 
     fn observe_text(&mut self, needle: &str) -> Result<Option<ScreenState>, String> {
@@ -656,6 +717,7 @@ mod tests {
                 ..Default::default()
             }],
             truncated_count: 0,
+            snapshot_id: String::new(),
         };
         assert!(screen_has_opaque_surface(&state));
         assert!(screen_needs_ocr_fallback(&state));

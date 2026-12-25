@@ -12,8 +12,6 @@ use super::codemode::ActionRecord;
 use super::ui::ScreenState;
 use serde_json::{json, Value};
 
-pub const MAX_ACTIONS_PER_CALL: usize = 12;
-
 #[derive(Debug, Clone)]
 pub enum CompiledOp {
     Device(Value),
@@ -112,6 +110,37 @@ fn node_index_from_target(target: &str) -> Option<u32> {
     }
 }
 
+fn indexed_device_action(native: &str, target: &str, state: Option<&ScreenState>) -> Value {
+    let mut action = json!({ "type": native, "selector": target });
+    if let Some(index) = node_index_from_target(target) {
+        if let Some(state) = state {
+            if !state.snapshot_id.trim().is_empty()
+                && state.nodes.iter().any(|node| node.id == index)
+            {
+                action["snapshotId"] = json!(state.snapshot_id.trim());
+            }
+        }
+    }
+    action
+}
+
+fn indexed_summary(verb: &str, target: &str, state: Option<&ScreenState>) -> String {
+    if let Some(index) = node_index_from_target(target) {
+        if let Some(state) = state {
+            if let Some(node) = state.nodes.iter().find(|node| node.id == index) {
+                let label = node.combined_label();
+                if !label.trim().is_empty() {
+                    return format!(
+                        "{verb} #{index} \"{}\"",
+                        compact_target(label.trim())
+                    );
+                }
+            }
+        }
+    }
+    format!("{verb} {}", compact_target(target))
+}
+
 /// Compile one model action object (`{ "action": "...", ... }`) to a phone action.
 pub fn compile_action(raw: &Value) -> Result<CompiledAction, String> {
     compile_action_with_state(raw, None)
@@ -138,52 +167,29 @@ pub fn compile_action_with_state(
     let (display, op, summary) = match tool.as_str() {
         "click" | "tap_node" => {
             let target = require_target(raw, &tool)?;
-            // If the target is a node index from the latest screen, convert it to a fast
-            // coordinate tap so the phone skips a pre-action accessibility snapshot.
-            if let (Some(state), Some(index)) = (state, node_index_from_target(&target)) {
-                if state.screen_width > 0 && state.screen_height > 0 {
-                    if let Some(node) = state.nodes.iter().find(|n| n.id == index) {
-                        let cx = node.bounds.center_x().max(0) as f64;
-                        let cy = node.bounds.center_y().max(0) as f64;
-                        let x_pct = ((cx / state.screen_width as f64) * 100.0).clamp(0.0, 100.0);
-                        let y_pct = ((cy / state.screen_height as f64) * 100.0).clamp(0.0, 100.0);
-                        let x_pct = (x_pct * 100.0).round() / 100.0;
-                        let y_pct = (y_pct * 100.0).round() / 100.0;
-                        let label = node.combined_label();
-                        let summary = if label.trim().is_empty() {
-                            format!("tap #{index} ({x_pct:.1}%, {y_pct:.1}%)")
-                        } else {
-                            format!("tap #{index} \"{}\" ({x_pct:.1}%, {y_pct:.1}%)", compact_target(label.trim()))
-                        };
-                        return Ok(CompiledAction {
-                            tool: tool.clone(),
-                            summary,
-                            display: json!({ "type": "tap_pct", "xPct": x_pct, "yPct": y_pct }),
-                            op: CompiledOp::Device(json!({ "type": "tap_pct", "xPct": x_pct, "yPct": y_pct })),
-                        });
-                    }
-                }
-            }
-            (
-                json!({ "type": "click", "selector": target }),
-                CompiledOp::Device(json!({ "type": "click", "selector": target })),
-                format!("click {}", compact_target(&target)),
-            )
+            // Indexed targets keep their node identity and carry the snapshot id so the
+            // bridge can revalidate them server-side instead of blindly tapping cached
+            // coordinates after the UI changed.
+            let device = indexed_device_action("click", &target, state);
+            let summary = indexed_summary("click", &target, state);
+            (device.clone(), CompiledOp::Device(device), summary)
         }
         "long_press" | "long_click" => {
             let target = require_target(raw, &tool)?;
-            (
-                json!({ "type": "long_click", "selector": target }),
-                CompiledOp::Device(json!({ "type": "long_click", "selector": target })),
-                format!("long_press {}", compact_target(&target)),
-            )
+            let device = indexed_device_action("long_click", &target, state);
+            let summary = indexed_summary("long_press", &target, state);
+            (device.clone(), CompiledOp::Device(device), summary)
         }
         "input_text" | "fill" => {
             let target = require_target(raw, &tool)?;
             let text = text_field(raw, "text").unwrap_or_default();
+            let mut device = indexed_device_action("fill", &target, state);
+            if let Some(obj) = device.as_object_mut() {
+                obj.insert("text".to_string(), json!(text));
+            }
             (
-                json!({ "type": "fill", "selector": target, "text": text }),
-                CompiledOp::Device(json!({ "type": "fill", "selector": target, "text": text })),
+                device.clone(),
+                CompiledOp::Device(device),
                 format!(
                     "input_text {} = \"{}\"",
                     compact_target(&target),
@@ -399,6 +405,15 @@ pub fn compile_action_with_state(
         }
     };
 
+    let mut op = op;
+    if raw.get("approved").and_then(Value::as_bool) == Some(true) {
+        if let CompiledOp::Device(device) = &mut op {
+            if let Some(obj) = device.as_object_mut() {
+                obj.insert("approved".to_string(), json!(true));
+            }
+        }
+    }
+
     Ok(CompiledAction {
         tool,
         summary,
@@ -418,12 +433,6 @@ pub fn compile_actions_with_state(
 ) -> Result<Vec<CompiledAction>, String> {
     if raw_actions.is_empty() {
         return Err("actions must contain at least one action".to_string());
-    }
-    if raw_actions.len() > MAX_ACTIONS_PER_CALL {
-        return Err(format!(
-            "too many actions ({}); send at most {MAX_ACTIONS_PER_CALL} per turn",
-            raw_actions.len()
-        ));
     }
     raw_actions
         .iter()
@@ -555,6 +564,7 @@ mod tests {
                 screen_height: 100,
                 nodes: Vec::new(),
                 truncated_count: 0,
+            snapshot_id: String::new(),
             })
         }
         fn act(&mut self, _action: &Value) -> Result<Value, String> {
@@ -609,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn click_on_index_compiles_to_fast_coordinate_tap() {
+    fn click_on_index_keeps_identity_and_snapshot_id() {
         use crate::core::ui::{NodeBounds, UiNode};
         let state = ScreenState {
             package_name: "com.demo".into(),
@@ -624,30 +634,32 @@ mod tests {
                 ..Default::default()
             }],
             truncated_count: 0,
+            snapshot_id: "abc123".into(),
         };
         let compiled = compile_action_with_state(
             &json!({"action":"click","target":"#7"}),
             Some(&state),
         )
         .unwrap();
-        assert!(compiled.summary.starts_with("tap #7"));
+        assert_eq!(compiled.summary, "click #7 \"Send\"");
         match compiled.op {
             CompiledOp::Device(v) => {
-                assert_eq!(v["type"], "tap_pct");
-                assert_eq!(v["xPct"], 20.0);
-                assert_eq!(v["yPct"], 15.0);
+                assert_eq!(v["type"], "click");
+                assert_eq!(v["selector"], "#7");
+                assert_eq!(v["snapshotId"], "abc123");
+                assert!(v.get("xPct").is_none());
             }
             _ => panic!("expected device action"),
         }
     }
 
     #[test]
-    fn rejects_unknown_and_oversized_action_lists() {
+    fn rejects_unknown_actions_and_allows_large_sequences_within_budget() {
         assert!(compile_action(&json!({"action":"while_true"})).is_err());
-        let many: Vec<Value> = (0..MAX_ACTIONS_PER_CALL + 1)
+        let many: Vec<Value> = (0..40)
             .map(|_| json!({"action":"navigate_back"}))
             .collect();
-        assert!(compile_actions(&many).is_err());
+        assert!(compile_actions(&many).unwrap().len() == 40);
     }
 
     #[test]

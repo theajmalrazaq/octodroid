@@ -222,6 +222,81 @@ fn scene_settings(s: &mut State) {
     s.settings_error = None;
 }
 
+fn cli_benchmark() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(pos) = args.iter().position(|a| a == "--benchmark") else {
+        return false;
+    };
+    let suite_path = args
+        .get(pos + 1)
+        .filter(|s| !s.starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::core::benchmark::default_suite_path);
+    let flag_value = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let output = flag_value("--benchmark-output").map(std::path::PathBuf::from);
+    let device = flag_value("--benchmark-device");
+    let strict = args.iter().any(|a| a == "--benchmark-strict");
+
+    let suite = match crate::core::benchmark::load_suite(&suite_path) {
+        Ok(suite) => suite,
+        Err(err) => {
+            eprintln!("Benchmark error: {err}");
+            std::process::exit(1);
+        }
+    };
+    match crate::core::benchmark::execute_suite(&suite, device.as_deref(), output.as_deref()) {
+        Ok((report, path)) => {
+            println!(
+                "Benchmark {}: {}/{} passed ({:.0}%) in {:.1}s · {} steps · {} actions · {} tokens · report: {}",
+                report.suite,
+                report.passed,
+                report.task_count,
+                report.success_rate * 100.0,
+                report.duration_ms as f64 / 1000.0,
+                report.total_steps,
+                report.total_actions,
+                report.total_tokens,
+                path.display()
+            );
+            for task in &report.tasks {
+                println!(
+                    "  [{}] {} · {:.1}s · {} steps · {} tokens{}",
+                    if task.success { "PASS" } else { "FAIL" },
+                    task.id,
+                    task.wall_ms as f64 / 1000.0,
+                    task.steps,
+                    task.total_tokens,
+                    task.error
+                        .as_deref()
+                        .map(|e| format!(" · {e}"))
+                        .unwrap_or_default()
+                );
+            }
+            if !report.gate_passed {
+                eprintln!(
+                    "Benchmark gate failed: success rate {:.2} is below minSuccessRate {:.2}",
+                    report.success_rate, report.min_success_rate
+                );
+                std::process::exit(2);
+            }
+            if strict && report.failed > 0 {
+                eprintln!("Benchmark strict mode: {} task(s) failed", report.failed);
+                std::process::exit(2);
+            }
+        }
+        Err(err) => {
+            eprintln!("Benchmark error: {err}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
+
 fn cli_setup_usb() -> bool {
     let args: Vec<String> = std::env::args().collect();
     let Some(pos) = args.iter().position(|a| a == "--setup-usb") else {
@@ -286,6 +361,9 @@ fn cli_setup_usb() -> bool {
 }
 
 fn main() {
+    if cli_benchmark() {
+        return;
+    }
     if cli_setup_usb() {
         return;
     }

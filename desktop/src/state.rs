@@ -18,7 +18,7 @@ use crate::core::backend::{
 use crate::core::codemode::ActionRecord;
 use crate::core::config::{self, AppConfig};
 use crate::core::devices::{self, BridgeConfig, DeviceProfile};
-use crate::core::llm::{self, AgentEvent, LlmConfig, OpenAiLlm, RunOptions, RunSummary, TaskUsage};
+use crate::core::llm::{self, AgentEvent, RunOptions, RunSummary, TaskUsage};
 use crate::core::screen;
 use crate::core::skills;
 use crate::core::timing::{format_duration_ms, TimingSummary};
@@ -237,6 +237,10 @@ pub struct State {
     pub jev_base_url_edit: TextEdit,
     pub jev_model_edit: TextEdit,
     pub jev_api_key_edit: TextEdit,
+    pub profile_name_edit: TextEdit,
+    pub profile_provider_edit: TextEdit,
+    pub profile_base_url_edit: TextEdit,
+    pub profile_model_edit: TextEdit,
     pub show_api_key: bool,
     pub show_jev_api_key: bool,
     pub custom_instructions_edit: TextEdit,
@@ -250,6 +254,7 @@ pub struct State {
     pub pending_approval: Option<PendingApproval>,
     pub approval_busy: bool,
     pub approval_error: Option<String>,
+    pub approval_broker: Arc<crate::core::safety::ApprovalBroker>,
 
     // Agent runtime
     pub running: bool,
@@ -378,6 +383,10 @@ impl State {
             jev_base_url_edit: TextEdit::new(config.llm.jev_base_url.clone()),
             jev_model_edit: TextEdit::new(config.llm.jev_model.clone()),
             jev_api_key_edit: TextEdit::new(stored_jev_key),
+            profile_name_edit: TextEdit::default(),
+            profile_provider_edit: TextEdit::new("openai"),
+            profile_base_url_edit: TextEdit::new("https://api.openai.com/v1"),
+            profile_model_edit: TextEdit::new("gpt-4o-mini"),
             show_api_key: false,
             show_jev_api_key: false,
             custom_instructions_edit: TextEdit::new(config.custom_instructions.clone()),
@@ -394,6 +403,7 @@ impl State {
             pending_approval: None,
             approval_busy: false,
             approval_error: None,
+            approval_broker: Arc::new(crate::core::safety::ApprovalBroker::new()),
             running: false,
             stopping: false,
             cancel: None,
@@ -540,6 +550,93 @@ impl State {
         self.api_key_edit.replace_text(stored);
         self.show_api_key = false;
         self.settings_error = None;
+        self.settings_saved = false;
+    }
+
+    pub fn add_profile(&mut self) {
+        let name = self.profile_name_edit.text.trim().to_string();
+        if name.is_empty() {
+            self.settings_error = Some("Give the model profile a short name.".to_string());
+            self.settings_saved = false;
+            return;
+        }
+        if self.config.llm.profiles.iter().any(|p| p.name == name) {
+            self.settings_error = Some(format!("A model profile named '{name}' already exists."));
+            self.settings_saved = false;
+            return;
+        }
+        let profile = crate::core::config::ModelProfile {
+            name: name.clone(),
+            provider: self.profile_provider_edit.text.trim().to_string(),
+            base_url: self.profile_base_url_edit.text.trim().to_string(),
+            model: self.profile_model_edit.text.trim().to_string(),
+        };
+        if let Err(err) = self.config.llm.validate_profile(&profile) {
+            self.settings_error = Some(err);
+            self.settings_saved = false;
+            return;
+        }
+        self.config.llm.profiles.push(profile);
+        self.profile_name_edit = TextEdit::default();
+        self.settings_error = None;
+        self.settings_saved = false;
+        self.toast("Profile added", format!("Added model profile '{name}'."));
+    }
+
+    pub fn remove_profile(&mut self, name: &str) {
+        self.config.llm.profiles.retain(|p| p.name != name);
+        if self.config.llm.planner_profile == name {
+            self.config.llm.planner_profile.clear();
+        }
+        if self.config.llm.executor_profile == name {
+            self.config.llm.executor_profile.clear();
+        }
+        self.config.llm.fallback_profiles.retain(|p| p != name);
+        self.settings_saved = false;
+    }
+
+    pub fn use_profile(&mut self, name: &str) {
+        let Some(profile) = self.config.llm.profile_named(name) else {
+            return;
+        };
+        self.config.llm.provider = profile.provider.clone();
+        self.config.llm.base_url = profile.base_url.clone();
+        self.config.llm.model = profile.model.clone();
+        self.base_url_edit.replace_text(profile.base_url.clone());
+        self.model_edit.replace_text(profile.model.clone());
+        let stored = self
+            .config
+            .llm
+            .keys
+            .get(&profile.provider)
+            .cloned()
+            .unwrap_or_default();
+        self.api_key_edit.replace_text(stored);
+        self.show_api_key = false;
+        self.settings_error = None;
+        self.settings_saved = false;
+    }
+
+    pub fn toggle_profile_role(&mut self, name: &str, role: &str) {
+        let target = match role {
+            "planner" => &mut self.config.llm.planner_profile,
+            "executor" => &mut self.config.llm.executor_profile,
+            _ => return,
+        };
+        if target == name {
+            target.clear();
+        } else {
+            *target = name.to_string();
+        }
+        self.settings_saved = false;
+    }
+
+    pub fn toggle_fallback_profile(&mut self, name: &str) {
+        if let Some(pos) = self.config.llm.fallback_profiles.iter().position(|p| p == name) {
+            self.config.llm.fallback_profiles.remove(pos);
+        } else {
+            self.config.llm.fallback_profiles.push(name.to_string());
+        }
         self.settings_saved = false;
     }
 
@@ -1256,14 +1353,23 @@ except Exception:
         if self.running {
             return;
         }
+        self.approval_broker.reset();
+        self.pending_approval = None;
+        self.approval_busy = false;
+        self.approval_error = None;
         self.agent_error = None;
         let goal = self.goal.text.trim().to_string();
         if goal.is_empty() {
             self.agent_error = Some("Describe what you want the phone to do first.".into());
             return;
         }
-        let llm_cfg = match LlmConfig::from_settings(&self.config.llm) {
-            Ok(cfg) => cfg,
+        let llm_settings = self.config.llm.clone();
+        if let Err(err) = llm_settings.validate() {
+            self.agent_error = Some(format!("Model settings: {err}. Open Settings to fix them."));
+            return;
+        }
+        let router = match llm::ModelRouter::from_settings(&llm_settings) {
+            Ok(router) => router,
             Err(err) => {
                 self.agent_error = Some(format!("Model settings: {err}. Open Settings to fix them."));
                 return;
@@ -1355,14 +1461,22 @@ except Exception:
             self.config.llm.max_steps
         };
         options.vision = self.config.llm.vision;
+        options.vision_mode = self.config.llm.effective_vision_mode();
         options.fast_ocr = self.config.llm.fast_ocr;
         options.temperature = self.config.llm.temperature;
-        options.batch = false;
         options.context = context;
         options.known_apps = known_apps;
+        options.max_actions = self.config.llm.max_actions;
+        options.max_wall_seconds = self.config.llm.max_wall_seconds;
+        options.observation_node_budget = self.config.llm.observation_node_budget;
+        options.verify_completion = self.config.llm.verify_completion;
+        options.plan_first = options.max_steps > 1;
+        options.confirm_actions = self.config.confirm_actions;
+        options.approval = Some(self.approval_broker.clone());
+        options.adb_serial = device.adb_serial.clone();
 
         let model_name = if self.config.llm.model.trim().is_empty() {
-            llm_cfg.model.clone()
+            llm_settings.model.trim().to_string()
         } else {
             self.config.llm.model.trim().to_string()
         };
@@ -1398,7 +1512,7 @@ except Exception:
         let model = model_name.clone();
         let spawn_result = rune::task::spawn("agent-run", move || {
             let mut backend = LiveBackend::new(backend_url, backend_token);
-            let mut client = OpenAiLlm::new(llm_cfg);
+            let mut client = router;
             let mut jev_client = jev_cfg.map(crate::core::jev::TypeSafeJev::new);
             let mut emit = |event: AgentEvent| {
                 Self::enqueue(&queue, &waker, UiEvent::Agent(event));
@@ -1442,6 +1556,10 @@ except Exception:
     pub fn stop_run(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::SeqCst);
+            self.approval_broker.cancel();
+            self.pending_approval = None;
+            self.approval_busy = false;
+            self.approval_error = None;
             self.stopping = true;
             if let Ok(device) = self.resolve_active() {
                 let url = device.url;
@@ -1478,6 +1596,17 @@ except Exception:
             return;
         };
         if self.approval_busy {
+            return;
+        }
+        if self.approval_broker.resolve(&pending.id, approve) {
+            self.pending_approval = None;
+            self.approval_busy = false;
+            self.approval_error = None;
+            if approve {
+                self.toast("Action approved", "Octodroid is continuing on your phone.");
+            } else {
+                self.toast("Action rejected", "The action was blocked.");
+            }
             return;
         }
         let device = match self.resolve_active() {
@@ -1518,26 +1647,37 @@ except Exception:
 
     pub fn apply_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::Approval { result } => match result {
-                Ok(Some(info)) => {
-                    let same = self
-                        .pending_approval
-                        .as_ref()
-                        .map(|p| p.id == info.id)
-                        .unwrap_or(false);
-                    if !same {
-                        self.pending_approval = Some(info);
-                        self.approval_busy = false;
-                        self.approval_error = None;
-                    }
+            UiEvent::Approval { result } => {
+                let local_pending = self
+                    .pending_approval
+                    .as_ref()
+                    .map(|p| p.id.starts_with("desktop-"))
+                    .unwrap_or(false);
+                if local_pending {
+                    // Phone poll responses must not clear or replace a desktop approval card.
+                    return;
                 }
-                Ok(None) => {
-                    if !self.approval_busy {
-                        self.pending_approval = None;
-                        self.approval_error = None;
+                match result {
+                    Ok(Some(info)) => {
+                        let same = self
+                            .pending_approval
+                            .as_ref()
+                            .map(|p| p.id == info.id)
+                            .unwrap_or(false);
+                        if !same {
+                            self.pending_approval = Some(info);
+                            self.approval_busy = false;
+                            self.approval_error = None;
+                        }
                     }
+                    Ok(None) => {
+                        if !self.approval_busy {
+                            self.pending_approval = None;
+                            self.approval_error = None;
+                        }
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             },
             UiEvent::ApprovalDecision {
                 id,
@@ -1852,6 +1992,29 @@ except Exception:
                     });
                 }
             }
+            AgentEvent::Plan { subgoals, revision } => {
+                let body = subgoals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let mark = match g.status.as_str() {
+                            "done" => "x",
+                            "active" => ">",
+                            "blocked" => "!",
+                            _ => " ",
+                        };
+                        format!("{} [{mark}] {} — done when: {}", i + 1, g.title, g.done_when)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.timeline.push(TimelineEntry {
+                    kind: EntryKind::Info,
+                    title: format!("Plan · revision {revision}"),
+                    body,
+                    detail: String::new(),
+                    ok: None,
+                });
+            }
             AgentEvent::CodeResult {
                 step,
                 code,
@@ -1912,6 +2075,21 @@ except Exception:
             AgentEvent::Timing { sample, summary } => {
                 self.apply_timing(&sample, &summary);
                 self.refresh_preview();
+            }
+            AgentEvent::ApprovalRequested { approval } => {
+                self.pending_approval = Some(approval);
+                self.approval_busy = false;
+                self.approval_error = None;
+            }
+            AgentEvent::ApprovalResolved { id } => {
+                if self
+                    .pending_approval
+                    .as_ref()
+                    .map(|p| p.id == id)
+                    .unwrap_or(false)
+                {
+                    self.pending_approval = None;
+                }
             }
             AgentEvent::Complete { success, message } => {
                 self.status = if success {

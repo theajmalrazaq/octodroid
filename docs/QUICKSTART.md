@@ -45,7 +45,9 @@ Open **Settings** and pick a provider preset (OpenAI, Groq, Google Gemini, OpenR
 - Keys are stored locally in `~/.config/octodroid/config.json` with mode `0600`.
 - Hosted providers also read standard environment variables (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TOKENROUTER_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`).
 - Local/custom providers can run without a key.
-- Adjust model, vision screenshots, fast on-device OCR, max steps, temperature, custom instructions, and safe-automation guardrails on the same page.
+- Choose a vision mode (`off`, `on`, or `only`), fast on-device OCR, explicit budgets (max steps, max actions, wall-clock seconds, observation node budget), provider cooldown, completion verification, temperature, custom instructions, and safety confirmations on the same page.
+- Add named model profiles under **Model profiles**: assign a planner profile, an executor profile, and ordered fallback profiles for automatic failover on 429/503/timeouts. Optional TypeSafe Jev can be configured in its own card.
+- The **Run traces** card shows the trace folder and last trace path.
 
 ## 5. Drive the phone
 
@@ -53,9 +55,22 @@ On **Agent**, you get a chat-style workspace: type a message such as:
 
 > Open Settings, scroll to Battery, turn on Battery Saver, then go back home.
 
-Press **Send** (or Enter). The chat thread shows your message, then Octodroid's thinking and deterministic action batches with expandable details. The right sidebar streams the phone screen live while the agent works, alongside timing metrics (TTFT, tokens/s, steps, actions, elapsed). Use **New chat** to start a fresh conversation.
+Press **Send** (or Enter). The chat thread shows your message, the plan, thoughts, deterministic actions, approvals, and expandable screen observations. The agent plans subgoals with `done_when` conditions, acts on fresh observations, re-observes after effectful calls, and verifies completion. The right sidebar streams the phone screen live while the agent works, alongside timing metrics (TTFT, tokens/s, steps, actions, elapsed) and the saved trace filename. Use **New chat** to start a fresh conversation.
+
+Risky, irreversible, or ambiguous actions show a single desktop **Approve / Reject** card; Stop cancels immediately. Explicit goals authorize ordinary sends/installs, while payments, destructive deletes, and mutating ADB shell commands always confirm once.
 
 Built-in skills on the **Skills** page shape the agent's behavior and can be toggled on or off at any time.
+
+## 6. Run traces and benchmarks
+
+Every run writes a JSONL trace under `~/.config/octodroid/runs/`. To evaluate the real agent loop on Redroid with metrics and a gate:
+
+```bash
+./desktop/target/release/octodroid --benchmark benchmarks/redroid-smoke.json
+./desktop/target/release/octodroid --benchmark benchmarks/redroid-smoke.json --benchmark-strict
+```
+
+Add `--benchmark-device <name>` or `--benchmark-output <path>` as needed. The report includes success, wall time, steps, actions, tokens, trace paths, and optional estimated cost when `pricing` is configured in the suite.
 
 ## Repository layout
 

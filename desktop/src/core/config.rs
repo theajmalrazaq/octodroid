@@ -6,6 +6,28 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A named model endpoint profile. Profiles can be assigned to planner/executor
+/// roles and used as automatic fallbacks when the active provider rate-limits or fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelProfile {
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl Default for ModelProfile {
+    fn default() -> Self {
+        Self {
+            name: "primary".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LlmSettings {
@@ -13,13 +35,25 @@ pub struct LlmSettings {
     pub base_url: String,
     pub model: String,
     pub vision: bool,
+    /// `off`, `on`, or `only`. Empty means migrate from the legacy `vision` flag.
+    pub vision_mode: String,
     pub fast_ocr: bool,
     pub max_steps: u32,
+    /// Explicit resource budgets. 0 disables a budget; these are never hidden caps.
+    pub max_actions: u32,
+    pub max_wall_seconds: u64,
+    pub observation_node_budget: usize,
+    pub provider_pause_seconds: u64,
+    pub verify_completion: bool,
     pub temperature: f32,
     pub jev_enabled: bool,
     pub jev_base_url: String,
     pub jev_model: String,
     pub jev_min_confidence: f32,
+    pub profiles: Vec<ModelProfile>,
+    pub planner_profile: String,
+    pub executor_profile: String,
+    pub fallback_profiles: Vec<String>,
     pub keys: BTreeMap<String, String>,
 }
 
@@ -30,13 +64,23 @@ impl Default for LlmSettings {
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
             vision: false,
+            vision_mode: String::new(),
             fast_ocr: false,
             max_steps: 30,
+            max_actions: 250,
+            max_wall_seconds: 1800,
+            observation_node_budget: 0,
+            provider_pause_seconds: 180,
+            verify_completion: true,
             temperature: 0.0,
             jev_enabled: false,
             jev_base_url: "https://api.typesafe.ai".to_string(),
             jev_model: "jev-latest".to_string(),
             jev_min_confidence: 0.7,
+            profiles: Vec::new(),
+            planner_profile: String::new(),
+            executor_profile: String::new(),
+            fallback_profiles: Vec::new(),
             keys: BTreeMap::new(),
         }
     }
@@ -55,6 +99,93 @@ impl LlmSettings {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_default()
+    }
+
+    pub fn api_key_for_provider(&self, provider: &str) -> String {
+        if let Some(key) = self.keys.get(provider).filter(|k| !k.trim().is_empty()) {
+            return key.trim().to_string();
+        }
+        if provider == "custom" {
+            return self.keys.get("custom").cloned().unwrap_or_default();
+        }
+        env_var_name(provider)
+            .and_then(|name| env::var(name).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Vision mode `off` / `on` / `only`, migrating the legacy boolean when needed.
+    pub fn effective_vision_mode(&self) -> String {
+        match self.vision_mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off".to_string(),
+            "on" => "on".to_string(),
+            "only" => "only".to_string(),
+            _ => {
+                if self.vision {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn set_vision_mode(&mut self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "on" => "on",
+            "only" => "only",
+            _ => "off",
+        };
+        self.vision_mode = normalized.to_string();
+        self.vision = normalized != "off";
+    }
+
+    pub fn primary_profile(&self) -> ModelProfile {
+        ModelProfile {
+            name: "primary".to_string(),
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+        }
+    }
+
+    pub fn profile_named(&self, name: &str) -> Option<ModelProfile> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(needle))
+            .cloned()
+    }
+
+    pub fn resolved_profile(&self, name: &str) -> ModelProfile {
+        self.profile_named(name).unwrap_or_else(|| self.primary_profile())
+    }
+
+    pub fn api_key_for_profile(&self, profile: &ModelProfile) -> String {
+        self.api_key_for_provider(&profile.provider)
+    }
+
+    pub fn validate_profile(&self, profile: &ModelProfile) -> Result<(), String> {
+        if profile.base_url.trim().is_empty() {
+            return Err(format!("Profile '{}' needs a base URL", profile.name));
+        }
+        if profile.model.trim().is_empty() {
+            return Err(format!("Profile '{}' needs a model", profile.name));
+        }
+        let local = profile.base_url.contains("localhost")
+            || profile.base_url.contains("127.0.0.1")
+            || profile.provider == "custom";
+        if !local && self.api_key_for_provider(&profile.provider).is_empty() {
+            return Err(format!(
+                "Profile '{}' needs an API key for provider '{}'",
+                profile.name, profile.provider
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_api_key(&mut self, key: String) {
@@ -113,6 +244,20 @@ impl LlmSettings {
             || self.provider == "custom";
         if !local && self.api_key().is_empty() {
             return Err("API key is required for this provider".to_string());
+        }
+        for profile in &self.profiles {
+            if profile.name.trim().is_empty() {
+                return Err("Every model profile needs a name".to_string());
+            }
+            self.validate_profile(profile)?;
+        }
+        for name in [&self.planner_profile, &self.executor_profile]
+            .into_iter()
+            .chain(self.fallback_profiles.iter())
+        {
+            if !name.trim().is_empty() && self.profile_named(name).is_none() {
+                return Err(format!("Unknown model profile '{name}'"));
+            }
         }
         Ok(())
     }

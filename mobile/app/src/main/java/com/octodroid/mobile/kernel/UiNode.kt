@@ -76,3 +76,33 @@ data class ActionOutcome(
     val autoDismissed: String? = null,
     val timings: ActionTimings,
 )
+
+
+/**
+ * Deterministic identity for a rendered snapshot. Indexed actions carry the snapshotId
+ * they were planned against so the bridge can reject stale `#id` taps after the UI changes.
+ */
+fun snapshotIdOf(snapshot: ScreenSnapshot): String {
+    var hash = -0x340d631b7bdddcdbL // FNV-1a 64-bit offset basis
+    val prime = 0x100000001b3L
+    fun feed(value: String) {
+        for (ch in value) {
+            hash = hash xor ch.code.toLong()
+            hash *= prime
+        }
+        hash = hash xor 0x1fL
+        hash *= prime
+    }
+    feed(snapshot.packageName)
+    feed("${snapshot.screenWidth}x${snapshot.screenHeight}")
+    for (node in snapshot.nodes) {
+        feed(node.id.toString())
+        feed(node.cls)
+        feed(node.label)
+        feed(node.desc)
+        feed(node.resId)
+        feed("${node.bounds.left},${node.bounds.top},${node.bounds.right},${node.bounds.bottom}")
+        feed("${node.clickable}|${node.editable}|${node.scrollable}|${node.checked}|${node.focused}")
+    }
+    return java.lang.Long.toUnsignedString(hash, 16)
+}

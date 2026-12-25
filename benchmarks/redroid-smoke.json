@@ -1,0 +1,28 @@
+{
+  "name": "Redroid smoke",
+  "description": "Small end-to-end Redroid/AOSP smoke suite. Runs real agent turns against the paired device and checks observable final state.",
+  "minSuccessRate": 0.0,
+  "autoApproveRisky": false,
+  "tasks": [
+    {
+      "id": "open-settings",
+      "goal": "Open the Settings app and stop on the main Settings screen.",
+      "setupActions": [
+        { "action": "navigate_home" }
+      ],
+      "maxSteps": 12,
+      "expectPackage": "com.android.settings",
+      "expectText": "Settings"
+    },
+    {
+      "id": "open-display-settings",
+      "goal": "Open the Settings app and open the Display settings screen.",
+      "setupActions": [
+        { "action": "navigate_home" }
+      ],
+      "maxSteps": 16,
+      "expectPackage": "com.android.settings",
+      "expectText": "Display"
+    }
+  ]
+}

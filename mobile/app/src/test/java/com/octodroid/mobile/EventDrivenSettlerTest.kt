@@ -56,9 +56,11 @@ class EventDrivenSettlerTest {
         // Trigger an event immediately, then let the quiet window exceed maxWaitMs.
         settler.onAccessibilityEvent("com.example.app", "CONTENT_CHANGED")
         val t0 = System.nanoTime() / 1_000_000L
-        val result = settler.awaitSettle(quietWindowMs = 300L, maxWaitMs = 50L, baselineSeq = baseline)
+        val result = settler.awaitSettle(quietWindowMs = 800L, maxWaitMs = 50L, baselineSeq = baseline)
         val elapsed = (System.nanoTime() / 1_000_000L) - t0
         assertEquals("deadline_after:CONTENT_CHANGED", result)
-        assertTrue("Expected elapsed < 150ms, got ${elapsed}ms", elapsed < 150L)
+        // Must finish near the 50ms deadline, not wait out the 800ms quiet window.
+        // Leave scheduling headroom for loaded CI runners.
+        assertTrue("Expected elapsed < 400ms, got ${elapsed}ms", elapsed < 400L)
     }
 }

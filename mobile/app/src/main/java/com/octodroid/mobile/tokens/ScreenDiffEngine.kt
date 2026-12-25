@@ -13,7 +13,7 @@ import com.octodroid.mobile.kernel.UiNode
  * - spatial/resource-id disambiguators when two nodes share a label
  */
 class ScreenDiffEngine(
-    private val maxNodes: Int = 60,
+    private val maxNodes: Int = Int.MAX_VALUE,
 ) {
     private var previousSnapshot: ScreenSnapshot? = null
 

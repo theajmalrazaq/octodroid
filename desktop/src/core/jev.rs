@@ -801,6 +801,7 @@ mod tests {
             screen_width: 1080,
             screen_height: 2400,
             truncated_count: 0,
+            snapshot_id: String::new(),
             nodes: vec![
                 UiNode {
                     id: 3,

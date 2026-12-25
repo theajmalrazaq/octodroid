@@ -289,7 +289,7 @@ fn read_device_token(serial: &str) -> Option<String> {
     }
 }
 
-fn health_started(serial: &str, host_port: u16, token: &str) -> (bool, Option<String>) {
+fn health_started(_serial: &str, host_port: u16, token: &str) -> (bool, Option<String>) {
     let url = format!("http://127.0.0.1:{host_port}");
     match super::http::http_request(&url, token, "GET", "/health", None) {
         Ok((status, body)) if status == 200 => {
@@ -603,6 +603,110 @@ pub fn uninstall_app(preferred_serial: Option<&str>, package: &str) -> Result<St
         return Err(out);
     }
     Ok(format!("Uninstalled {pkg} from {serial}."))
+}
+
+
+fn parse_dumpsys_package_info(raw: &str, package: &str) -> Value {
+    let mut version_name = String::new();
+    let mut version_code = String::new();
+    let mut first_install = String::new();
+    let mut last_update = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if version_name.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("versionName=") {
+                version_name = rest.split_whitespace().next().unwrap_or("").to_string();
+            }
+        }
+        if version_code.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("versionCode=") {
+                version_code = rest.split_whitespace().next().unwrap_or("").to_string();
+            }
+        }
+        if first_install.is_empty() {
+            if let Some(pos) = trimmed.find("firstInstallTime=") {
+                first_install = trimmed[pos + "firstInstallTime=".len()..].trim().to_string();
+            }
+        }
+        if last_update.is_empty() {
+            if let Some(pos) = trimmed.find("lastUpdateTime=") {
+                last_update = trimmed[pos + "lastUpdateTime=".len()..].trim().to_string();
+            }
+        }
+    }
+    serde_json::json!({
+        "package": package,
+        "versionName": version_name,
+        "versionCode": version_code,
+        "firstInstallTime": first_install,
+        "lastUpdateTime": last_update,
+    })
+}
+
+/// Return true when `package` appears in `pm list packages` on the device.
+pub fn is_package_installed(
+    preferred_serial: Option<&str>,
+    package: &str,
+) -> Result<bool, String> {
+    let pkg = package.trim();
+    if pkg.is_empty() {
+        return Err("Package name cannot be empty.".into());
+    }
+    let serial = resolve_adb_serial(preferred_serial)?;
+    let out = run_adb(Some(&serial), &["shell", "pm", "list", "packages", pkg])?;
+    Ok(parse_package_list(&out).iter().any(|p| p == pkg))
+}
+
+/// Read compact package metadata via `dumpsys package`.
+pub fn app_info(
+    preferred_serial: Option<&str>,
+    package: &str,
+) -> Result<(String, Value), String> {
+    let pkg = package.trim();
+    if pkg.is_empty() {
+        return Err("Package name cannot be empty.".into());
+    }
+    let serial = resolve_adb_serial(preferred_serial)?;
+    let raw = run_adb(Some(&serial), &["shell", "dumpsys", "package", pkg])?;
+    let info = parse_dumpsys_package_info(&raw, pkg);
+    Ok((serial, info))
+}
+
+/// Run a narrow allowlist of read-only / intent-launch ADB shell commands.
+/// Arbitrary shell strings are intentionally rejected.
+pub fn run_allowlisted_shell(
+    preferred_serial: Option<&str>,
+    args: &[String],
+) -> Result<(String, String), String> {
+    if args.is_empty() {
+        return Err("android_shell requires an argv array such as [\"getprop\"]".into());
+    }
+    let head = args[0].trim();
+    let second = args.get(1).map(|s| s.trim()).unwrap_or("");
+    let allowed = match head {
+        "getprop" | "wm" => args.len() <= 3,
+        "settings" => second == "get" && args.len() == 4,
+        "pm" => matches!(second, "list" | "path" | "version"),
+        "dumpsys" => matches!(second, "package" | "notification" | "window" | "activity" | "battery" | "wifi" | "connectivity"),
+        "am" => second == "start",
+        _ => false,
+    };
+    if !allowed {
+        return Err(format!(
+            "android_shell command not allowlisted: {}",
+            args.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    for token in args {
+        if token.contains('\0') || token.contains('\n') || token.contains('\r') {
+            return Err("android_shell arguments cannot contain control characters".into());
+        }
+    }
+    let serial = resolve_adb_serial(preferred_serial)?;
+    let mut adb_args: Vec<&str> = vec!["shell"];
+    adb_args.extend(args.iter().map(String::as_str));
+    let out = run_adb(Some(&serial), &adb_args)?;
+    Ok((serial, out))
 }
 
 /// One-click USB setup: installs/updates the Octodroid APK, grants permissions,

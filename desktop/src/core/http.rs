@@ -45,7 +45,7 @@ pub fn http_timeout_secs() -> u64 {
     env::var("OCTODROID_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(300)
+        .unwrap_or(60)
 }
 
 pub fn build_agent() -> ureq::Agent {
